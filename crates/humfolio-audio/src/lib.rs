@@ -5,7 +5,13 @@
 //! - Callback duration P99 monitor (< 25% of actual block duration)
 //! - Headphone pre-roll metronome bus isolated from vocal capture
 //! - Mutual-exclusion clock for Normal Playback vs Short A/B Comparison (`220 ms` gap)
-//! - CPAL native device enumeration & stream recovery
+//! - CPAL native device enumeration, playback stream, and microphone recorder
+
+pub mod player;
+pub mod recorder;
+
+pub use player::AudioPlayer;
+pub use recorder::{list_input_devices, AudioRecorder, RecordedTake};
 
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
