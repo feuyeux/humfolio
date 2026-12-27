@@ -1,4 +1,8 @@
-# Humfolio
+<p align="center">
+  <img src="assets/humfolio-logo.png" alt="Humfolio Logo" width="160" />
+</p>
+
+<h1 align="center">Humfolio</h1>
 
 **离线、免账户、跨平台清唱转谱与智能编曲桌面应用（Rust）**
 
@@ -38,7 +42,7 @@ flowchart LR
 | `crates/humfolio-audio` | CPAL 原生录放流（`AudioPlayer` / `AudioRecorder`）、无锁 SPSC 环形缓冲与 25% 回调预算监测、耳机预备拍总线、常规播放与 220 ms 短对比互斥时钟 |
 | `crates/humfolio-synth` | `RustySynth` SF2 与内置零外部许可离线多轨合成器、响度限制、纯伴奏总线硬守卫（`I-05`） |
 | `crates/humfolio-score` | 同源五线谱/音高图矢量 SVG、`svg2pdf` PDF（支持离线字体目录）、MusicXML 4.0（`divisions=480`, `tie/tied` + 独立回读）、MIDI Type 1（`480 PPQ` + `midly` 回读）、48 kHz / 24-bit / stereo WAV |
-| `crates/humfolio-desktop` | Dioxus Desktop `0.7.10` 四步离线桌面应用（WebView 本地白名单导航拦截、`rfd` 原生文件框、录音设备/预备拍/电平柱、备选和弦切换、分轨混音、收藏与 `v1/v2` 版本切换、快捷键、作品库与隐私诊断预览）及 `wp03_bench` 基准 |
+| `crates/humfolio-desktop` | Dioxus Desktop `0.7.10` 四步离线桌面应用（WebView 本地白名单导航拦截、`rfd` 原生文件框、实时录音反馈/波形点选与 `±0.1s` 微调、后台异步 `JobDialog` 进度与取消、SVG 点选/插入与实时播放游标、改拍号/改调号冲突二选一、`FollowVocal` 补拍对齐、备选和弦切换、分轨混音、收藏与 `v1/v2` 版本切换、快捷键、作品库与隐私诊断预览）及 `wp03_bench` 基准 |
 | `crates/humfolio-egui-probe` | `WP-03` 框架同场对照的 `egui + eframe` 校谱页对照应用（复用同一 `humfolio-core` 数据集） |
 | `docs/` | 完整规范文档：[01-产品需求.md](docs/01-产品需求.md)、[02-技术实现.md](docs/02-技术实现.md)、[03-交互原型.md](docs/03-交互原型.md) 与单文件交互原型 [prototype/index.html](docs/prototype/index.html) |
 | `scripts/audit_release.sh` | 发布前一键回归、特性核验、`clippy` 严检、`humfolio-core` 纯度审计、release 动态库检查与性能基准脚本 |
@@ -58,7 +62,7 @@ cargo run --release -p humfolio-desktop --bin humfolio-desktop
 ### 3.2 运行全套自动化测试与审计
 
 ```sh
-# 1. 全工作区单元/契约/端到端测试（30 项自动化测试）
+# 1. 全工作区单元/契约/端到端测试（32 项自动化测试）
 cargo test --workspace
 
 # 2. 含 tract-onnx 可选特性的编译验证
@@ -93,9 +97,15 @@ python3 -m http.server 8765 --bind 127.0.0.1 --directory docs/prototype
 
 ---
 
-## 4. 规范文档与后续计划
+## 4. 规范文档与外部发布门禁
 
 - 产品需求与发布门禁：[docs/01-产品需求.md](docs/01-产品需求.md)
 - 架构、默认决策（`D1–D10`）、Schema、状态机与工作包清单：[docs/02-技术实现.md](docs/02-技术实现.md)
 - 原型行为、原型-桌面差异防坑表与走查脚本：[docs/03-交互原型.md](docs/03-交互原型.md)
-- 剩余工程、真机、许可与真人盲测事项：[TODO.md](TODO.md)
+
+全部本地可完成的 P1 工程项已落地并通过严格门禁；以下为公开发布前仍需外部条件与真人验证的 `P0 / P2` 边界（遵循 `HR-01 / HR-05 / HR-06 / HR-08`）：
+
+- **P0 授权与模型权重**：`GAME v1.0.3 / SOME` 公开权重为 `CC-BY-NC-SA-4.0`，不得直接商业分发；正式发布前须定案合规权重与随包开源字体/SF2、冻结 SHA-256 并写入 SBOM，且复核各商店与注册表名称可用性（`D1`）。
+- **P0 跨平台真机验收**：Windows 11 x64（MSVC / WebView2 / WASAPI）、macOS arm64（Apple M2 签名公证 `.app/.dmg`）及后续 Ubuntu 24.04 LTS 上的 30 分钟长稳、20 轮热拔插、`WP-03` 实测帧间隔与 `K6` / 峰值 RSS。
+- **P0 外部软件回读与真人盲测**：MuseScore / DAW 回读、手机实录 VBR M4A 校准、240 段原创清唱盲测集（`K2a / K2b / K5`）、24 人成稿盲测（`K1 / K4`）及 7 语言母语真人测试（`K8`）。
+- **P2 首发达标后演进项**：复合拍号、超过 120 s 长录音分段、更多编曲风格与移动端外壳预研（`A01–A07` 与 `K1–K8` 达标前不开工）。

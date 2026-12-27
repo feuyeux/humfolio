@@ -6,8 +6,9 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use crate::{
-    Arrangement, ArrangementTrack, ChordQuality, ChordSlot, ChordSymbol, ErrorCode, HumfolioError,
-    KeyMode, KeySignature, Melody, Meter, Result, Style, TrackEvent, TrackRole, TICKS_PER_QUARTER,
+    ArrangeDensity, Arrangement, ArrangementTrack, ChordQuality, ChordSlot, ChordSymbol, ErrorCode,
+    HumfolioError, KeyMode, KeySignature, Melody, Meter, Result, Style, TrackEvent, TrackRole,
+    TICKS_PER_QUARTER,
 };
 
 pub const TEMPLATE_VERSION: &str = "1.0.0";
@@ -81,6 +82,15 @@ pub fn estimate_key_signature(melody: &Melody) -> KeySignature {
 
 /// Generate a complete or locally re-arranged `Arrangement` from an immutable `Melody` (`I-01 / T-S01`).
 pub fn generate_arrangement(melody: &Melody, params: &ArrangeParams<'_>) -> Result<Arrangement> {
+    generate_arrangement_with_density(melody, params, ArrangeDensity::Balanced)
+}
+
+/// Generate an `Arrangement` with an explicit rhythmic texture density (`Sparse` / `Balanced` / `Full`).
+pub fn generate_arrangement_with_density(
+    melody: &Melody,
+    params: &ArrangeParams<'_>,
+    density: ArrangeDensity,
+) -> Result<Arrangement> {
     // Hard I-01 invariant check upfront (caller can also double-verify after commit)
     melody.verify_unchanged(melody.notes())?;
 
@@ -249,6 +259,7 @@ pub fn generate_arrangement(melody: &Melody, params: &ArrangeParams<'_>) -> Resu
             "Piano",
             "trk_piano",
             params,
+            density,
             &target_set,
             can_freeze_parent_tracks,
         )],
@@ -260,6 +271,7 @@ pub fn generate_arrangement(melody: &Melody, params: &ArrangeParams<'_>) -> Resu
                 "Keyboard",
                 "trk_keyboard",
                 params,
+                density,
                 &target_set,
                 can_freeze_parent_tracks,
             ),
@@ -270,6 +282,7 @@ pub fn generate_arrangement(melody: &Melody, params: &ArrangeParams<'_>) -> Resu
                 "Bass",
                 "trk_bass",
                 params,
+                density,
                 &target_set,
                 can_freeze_parent_tracks,
             ),
@@ -280,6 +293,77 @@ pub fn generate_arrangement(melody: &Melody, params: &ArrangeParams<'_>) -> Resu
                 "Drums",
                 "trk_drums",
                 params,
+                density,
+                &target_set,
+                can_freeze_parent_tracks,
+            ),
+        ],
+        Style::AcousticGuitar => vec![
+            build_track_with_local_freeze(
+                melody,
+                &chords,
+                TrackRole::Guitar,
+                "Acoustic Guitar",
+                "trk_guitar",
+                params,
+                density,
+                &target_set,
+                can_freeze_parent_tracks,
+            ),
+            build_track_with_local_freeze(
+                melody,
+                &chords,
+                TrackRole::Bass,
+                "Bass",
+                "trk_bass",
+                params,
+                density,
+                &target_set,
+                can_freeze_parent_tracks,
+            ),
+            build_track_with_local_freeze(
+                melody,
+                &chords,
+                TrackRole::Strings,
+                "Strings Pad",
+                "trk_strings",
+                params,
+                density,
+                &target_set,
+                can_freeze_parent_tracks,
+            ),
+        ],
+        Style::WarmStrings => vec![
+            build_track_with_local_freeze(
+                melody,
+                &chords,
+                TrackRole::Piano,
+                "Piano",
+                "trk_piano",
+                params,
+                density,
+                &target_set,
+                can_freeze_parent_tracks,
+            ),
+            build_track_with_local_freeze(
+                melody,
+                &chords,
+                TrackRole::Strings,
+                "Strings Ensemble",
+                "trk_strings",
+                params,
+                density,
+                &target_set,
+                can_freeze_parent_tracks,
+            ),
+            build_track_with_local_freeze(
+                melody,
+                &chords,
+                TrackRole::Bass,
+                "Bass",
+                "trk_bass",
+                params,
+                density,
                 &target_set,
                 can_freeze_parent_tracks,
             ),
@@ -365,6 +449,7 @@ pub fn swap_bar_chord_with_alternative(
                 &track.name,
                 &track.track_id,
                 &params,
+                ArrangeDensity::Balanced,
                 &target_set,
                 true,
             )
@@ -399,6 +484,7 @@ fn build_track_with_local_freeze(
     name: &str,
     track_id: &str,
     params: &ArrangeParams<'_>,
+    density: ArrangeDensity,
     target_set: &BTreeSet<u32>,
     freeze_parent: bool,
 ) -> ArrangementTrack {
@@ -430,13 +516,21 @@ fn build_track_with_local_freeze(
 
         let bar_events = match role {
             TrackRole::Piano => {
-                render_piano_ballad_bar(slot, melody.meter(), is_phrase_end, bar_seed)
+                render_piano_ballad_bar(slot, melody.meter(), is_phrase_end, density, bar_seed)
             }
             TrackRole::Keyboard => {
-                render_pop_keyboard_bar(slot, melody.meter(), is_phrase_end, bar_seed)
+                render_pop_keyboard_bar(slot, melody.meter(), is_phrase_end, density, bar_seed)
             }
-            TrackRole::Bass => render_pop_bass_bar(slot, next_chord, melody.meter(), bar_seed),
-            TrackRole::Drums => render_pop_drums_bar(slot, melody.meter(), is_phrase_end, bar_seed),
+            TrackRole::Guitar => {
+                render_acoustic_guitar_bar(slot, melody.meter(), is_phrase_end, density, bar_seed)
+            }
+            TrackRole::Strings => render_strings_pad_bar(slot, melody.meter(), density, bar_seed),
+            TrackRole::Bass => {
+                render_pop_bass_bar(slot, next_chord, melody.meter(), density, bar_seed)
+            }
+            TrackRole::Drums => {
+                render_pop_drums_bar(slot, melody.meter(), is_phrase_end, density, bar_seed)
+            }
             TrackRole::MelodyGuide => Vec::new(),
         };
         events.extend(bar_events);
@@ -451,6 +545,8 @@ fn build_track_with_local_freeze(
             match role {
                 TrackRole::Drums => -3.0,
                 TrackRole::Bass => -2.0,
+                TrackRole::Strings => -4.5,
+                TrackRole::Guitar => -2.0,
                 _ => -1.5,
             },
             |pt| pt.gain_db,
@@ -470,6 +566,7 @@ fn render_piano_ballad_bar(
     slot: &ChordSlot,
     meter: Meter,
     is_phrase_end: bool,
+    density: ArrangeDensity,
     seed: u64,
 ) -> Vec<TrackEvent> {
     let mut ev = Vec::new();
@@ -492,7 +589,7 @@ fn render_piano_ballad_bar(
     let vel_jitter = ((seed % 7) as i16) - 3;
     let vel = |base: i16| (base + vel_jitter).clamp(42, 108) as u8;
 
-    // Left-hand root + 5th anchor on downbeat
+    // Left-hand root anchor on downbeat (plus fifth in Full density)
     ev.push(TrackEvent {
         bar_index: slot.bar_index,
         pitch: root_bass,
@@ -500,26 +597,37 @@ fn render_piano_ballad_bar(
         duration_tick: bar_ticks.min(960),
         velocity: vel(74),
     });
+    if density == ArrangeDensity::Full {
+        ev.push(TrackEvent {
+            bar_index: slot.bar_index,
+            pitch: root_bass + 7,
+            onset_tick: slot.onset_tick + 960.min(bar_ticks / 2),
+            duration_tick: bar_ticks / 2,
+            velocity: vel(62),
+        });
+    }
 
-    if is_phrase_end {
-        // Long phrase ending: reduce density to gentle rolled triad (`01 R08`)
+    if is_phrase_end || density == ArrangeDensity::Sparse {
+        // Gentle rolled triad at phrase ends or sparse mode
         for (i, &p) in voicing.iter().take(3).enumerate() {
             let offset = (i as u64) * 120;
             ev.push(TrackEvent {
                 bar_index: slot.bar_index,
                 pitch: p,
                 onset_tick: slot.onset_tick + offset,
-                duration_tick: bar_ticks.saturating_sub(offset).min(960),
+                duration_tick: bar_ticks.saturating_sub(offset).min(1440),
                 velocity: vel(64),
             });
         }
         return ev;
     }
 
-    // Arpeggio pattern tailored to 3/4 vs 4/4
-    let steps: &[usize] = match meter {
-        Meter::FourFour => &[0, 1, 2, 1, 0, 2, 1, 2],
-        Meter::ThreeFour => &[0, 1, 2, 1, 2, 1],
+    // Alternate arpeggio pattern slightly by seed so re-rolling creates audible variation
+    let steps: &[usize] = match (meter, seed % 2) {
+        (Meter::FourFour, 0) => &[0, 1, 2, 1, 0, 2, 1, 2],
+        (Meter::FourFour, _) => &[0, 2, 1, 2, 0, 1, 2, 1],
+        (Meter::ThreeFour, 0) => &[0, 1, 2, 1, 2, 1],
+        (Meter::ThreeFour, _) => &[0, 2, 1, 0, 2, 1],
     };
     let step_dur = 240u64;
     for (idx, &vi) in steps.iter().enumerate() {
@@ -530,8 +638,139 @@ fn render_piano_ballad_bar(
                 bar_index: slot.bar_index,
                 pitch: p,
                 onset_tick: onset,
-                duration_tick: step_dur,
-                velocity: vel(if idx == 0 { 70 } else { 58 }),
+                duration_tick: if density == ArrangeDensity::Full {
+                    step_dur * 2
+                } else {
+                    step_dur
+                }
+                .min(bar_ticks - (idx as u64) * step_dur),
+                velocity: vel(if idx == 0 { 72 } else { 58 }),
+            });
+        }
+    }
+    ev
+}
+
+/// Acoustic guitar: warm fingerpicked arpeggio in 3/4 & 4/4, gentle strum on phrase endings.
+#[expect(
+    clippy::fn_params_excessive_bools,
+    reason = "the bar renderer takes the phrase-end flag used by the arrangement contract"
+)]
+fn render_acoustic_guitar_bar(
+    slot: &ChordSlot,
+    meter: Meter,
+    is_phrase_end: bool,
+    density: ArrangeDensity,
+    seed: u64,
+) -> Vec<TrackEvent> {
+    let mut ev = Vec::new();
+    let bar_ticks = meter.bar_ticks();
+    let root = 40 + (slot.chord.root_pc % 12); // E2..D#3 guitar bass range
+    let pcs = slot.chord.pitch_classes();
+    let strings: Vec<u8> = [root]
+        .into_iter()
+        .chain(pcs.iter().map(|&pc| 52 + ((pc + 8) % 12)))
+        .collect();
+    let vel_j = ((seed % 7) as i16) - 3;
+    let vel = |base: i16| (base + vel_j).clamp(44, 108) as u8;
+
+    if is_phrase_end {
+        for (i, &p) in strings.iter().take(4).enumerate() {
+            let off = (i as u64) * 45;
+            ev.push(TrackEvent {
+                bar_index: slot.bar_index,
+                pitch: p,
+                onset_tick: slot.onset_tick + off,
+                duration_tick: bar_ticks.saturating_sub(off).min(1440),
+                velocity: vel(68),
+            });
+        }
+        return ev;
+    }
+
+    let pattern: &[usize] = match (meter, density, seed % 2) {
+        (Meter::FourFour, ArrangeDensity::Sparse, _) => &[0, 2, 1, 3],
+        (Meter::FourFour, _, 0) => &[0, 2, 3, 2, 1, 2, 3, 2],
+        (Meter::FourFour, _, _) => &[0, 1, 2, 3, 2, 1, 2, 3],
+        (Meter::ThreeFour, ArrangeDensity::Sparse, _) => &[0, 2, 1],
+        (Meter::ThreeFour, _, _) => &[0, 2, 3, 1, 3, 2],
+    };
+    let step_dur = if density == ArrangeDensity::Sparse {
+        480u64
+    } else {
+        240u64
+    };
+    for (idx, &si) in pattern.iter().enumerate() {
+        let off = (idx as u64) * step_dur;
+        if off >= bar_ticks {
+            break;
+        }
+        let p = strings[si % strings.len()];
+        ev.push(TrackEvent {
+            bar_index: slot.bar_index,
+            pitch: p,
+            onset_tick: slot.onset_tick + off,
+            duration_tick: (step_dur * 2).min(bar_ticks - off),
+            velocity: vel(if idx == 0 { 76 } else { 62 }),
+        });
+    }
+    if density == ArrangeDensity::Full && meter == Meter::FourFour {
+        // Gentle strum accent on beat 3
+        for (i, &p) in strings.iter().skip(1).take(3).enumerate() {
+            let off = 960 + (i as u64) * 30;
+            if off < bar_ticks {
+                ev.push(TrackEvent {
+                    bar_index: slot.bar_index,
+                    pitch: p,
+                    onset_tick: slot.onset_tick + off,
+                    duration_tick: 480.min(bar_ticks - off),
+                    velocity: vel(56),
+                });
+            }
+        }
+    }
+    ev
+}
+
+/// Sustained strings ensemble pad voicing keeping out of high vocal register.
+fn render_strings_pad_bar(
+    slot: &ChordSlot,
+    meter: Meter,
+    density: ArrangeDensity,
+    seed: u64,
+) -> Vec<TrackEvent> {
+    let mut ev = Vec::new();
+    let bar_ticks = meter.bar_ticks();
+    let vel_j = ((seed % 5) as i16) - 2;
+    let base_vel = match density {
+        ArrangeDensity::Sparse => 46,
+        ArrangeDensity::Balanced => 56,
+        ArrangeDensity::Full => 64,
+    };
+    let pcs = slot.chord.pitch_classes();
+    let voices = match density {
+        ArrangeDensity::Sparse => 2,
+        ArrangeDensity::Balanced => 3,
+        ArrangeDensity::Full => pcs.len().min(4),
+    };
+    for &pc in pcs.iter().take(voices) {
+        let pitch = 55 + ((pc + 5) % 12); // G3..F#4 warm mid register
+        ev.push(TrackEvent {
+            bar_index: slot.bar_index,
+            pitch,
+            onset_tick: slot.onset_tick,
+            duration_tick: bar_ticks,
+            velocity: (base_vel + vel_j).clamp(36, 90) as u8,
+        });
+    }
+    if density == ArrangeDensity::Full {
+        if let Some(&root_pc) = pcs.first() {
+            ev.push(TrackEvent {
+                bar_index: slot.bar_index,
+                pitch: 48 + root_pc,
+                onset_tick: slot.onset_tick,
+                duration_tick: bar_ticks,
+                velocity: (base_vel - 6 + vel_j).clamp(34, 84) as u8,
             });
         }
     }
@@ -547,6 +786,7 @@ fn render_pop_keyboard_bar(
     slot: &ChordSlot,
     meter: Meter,
     is_phrase_end: bool,
+    density: ArrangeDensity,
     seed: u64,
 ) -> Vec<TrackEvent> {
     let mut ev = Vec::new();
@@ -557,11 +797,17 @@ fn render_pop_keyboard_bar(
         .map(|pc| 54 + ((pc + 6) % 12)) // mid-register avoiding high vocal clash
         .collect();
     let vel_j = ((seed % 7) as i16) - 3;
-    let hits: &[(u64, u64)] = match (meter, is_phrase_end) {
-        (Meter::FourFour, false) => &[(0, 360), (720, 240), (1200, 480)],
-        (Meter::FourFour, true) => &[(0, 960)],
-        (Meter::ThreeFour, false) => &[(0, 360), (720, 480)],
-        (Meter::ThreeFour, true) => &[(0, 720)],
+    let hits: &[(u64, u64)] = match (meter, is_phrase_end, density) {
+        (Meter::FourFour, true, _) => &[(0, 960)],
+        (Meter::FourFour, false, ArrangeDensity::Sparse) => &[(0, 720), (960, 480)],
+        (Meter::FourFour, false, ArrangeDensity::Full) => {
+            &[(0, 360), (480, 240), (720, 240), (1200, 360), (1680, 240)]
+        }
+        (Meter::FourFour, false, ArrangeDensity::Balanced) => &[(0, 360), (720, 240), (1200, 480)],
+        (Meter::ThreeFour, true, _) => &[(0, 720)],
+        (Meter::ThreeFour, false, ArrangeDensity::Sparse) => &[(0, 960)],
+        (Meter::ThreeFour, false, ArrangeDensity::Full) => &[(0, 360), (480, 360), (960, 360)],
+        (Meter::ThreeFour, false, ArrangeDensity::Balanced) => &[(0, 360), (720, 480)],
     };
     for &(off, dur) in hits {
         for &p in &voicing {
@@ -582,6 +828,7 @@ fn render_pop_bass_bar(
     slot: &ChordSlot,
     next_chord: Option<ChordSymbol>,
     meter: Meter,
+    density: ArrangeDensity,
     seed: u64,
 ) -> Vec<TrackEvent> {
     let mut ev = Vec::new();
@@ -591,6 +838,15 @@ fn render_pop_bass_bar(
     let v = (80 + vel_j).clamp(55, 105) as u8;
 
     match meter {
+        Meter::FourFour if density == ArrangeDensity::Sparse => {
+            ev.push(TrackEvent {
+                bar_index: slot.bar_index,
+                pitch: root,
+                onset_tick: slot.onset_tick,
+                duration_tick: 1440,
+                velocity: v,
+            });
+        }
         Meter::FourFour => {
             ev.push(TrackEvent {
                 bar_index: slot.bar_index,
@@ -606,6 +862,15 @@ fn render_pop_bass_bar(
                 duration_tick: 480,
                 velocity: v.saturating_sub(6),
             });
+            if density == ArrangeDensity::Full {
+                ev.push(TrackEvent {
+                    bar_index: slot.bar_index,
+                    pitch: root + 12,
+                    onset_tick: slot.onset_tick + 1200,
+                    duration_tick: 240,
+                    velocity: v.saturating_sub(10),
+                });
+            }
             let lead = next_chord
                 .map(|nc| 36 + ((nc.root_pc + 11) % 12))
                 .unwrap_or(root);
@@ -653,6 +918,7 @@ fn render_pop_drums_bar(
     slot: &ChordSlot,
     meter: Meter,
     is_phrase_end: bool,
+    density: ArrangeDensity,
     seed: u64,
 ) -> Vec<TrackEvent> {
     const KICK: u8 = 36;
@@ -677,11 +943,17 @@ fn render_pop_drums_bar(
 
     match meter {
         Meter::FourFour => {
-            for step in 0..8u64 {
+            let hh_step = if density == ArrangeDensity::Sparse {
+                480u64
+            } else {
+                240u64
+            };
+            let hh_count = bar_ticks / hh_step;
+            for step in 0..hh_count {
                 push(
                     &mut ev,
                     CLOSED_HH,
-                    step * 240,
+                    step * hh_step,
                     120,
                     if step.is_multiple_of(2) { 68 } else { 52 },
                 );
@@ -689,6 +961,9 @@ fn render_pop_drums_bar(
             push(&mut ev, KICK, 0, 180, 92);
             push(&mut ev, SNARE, 480, 180, 82);
             push(&mut ev, KICK, 960, 180, 86);
+            if density == ArrangeDensity::Full {
+                push(&mut ev, KICK, 1200, 150, 74);
+            }
             push(&mut ev, SNARE, 1440, 180, 84);
             if is_phrase_end {
                 // Short fill strictly ending at bar_ticks (1920), never crossing next downbeat
@@ -828,9 +1103,9 @@ fn chord_melody_fit(
 fn style_opening_prior(chord: ChordSymbol, key: KeySignature, style: Style) -> f64 {
     let rel = (chord.root_pc + 12 - key.tonic_pc) % 12;
     match (style, rel) {
-        (_, 0) => 1.5,               // Tonic opening
-        (Style::LightPop, 9) => 0.8, // vi opening common in pop
-        (Style::PianoBallad, 5) => 0.6,
+        (_, 0) => 1.5, // Tonic opening
+        (Style::LightPop | Style::AcousticGuitar, 9) => 0.8,
+        (Style::PianoBallad | Style::WarmStrings, 5) => 0.6,
         _ => 0.0,
     }
 }
@@ -852,6 +1127,8 @@ fn chord_transition(prev: ChordSymbol, next: ChordSymbol, key: KeySignature, sty
     let style_prior = match style {
         Style::PianoBallad => 0.2,
         Style::LightPop => 0.25,
+        Style::AcousticGuitar => 0.22,
+        Style::WarmStrings => 0.18,
     };
     style_prior + v_to_i_bonus - bass_leap_cost - frequent_change_cost
 }

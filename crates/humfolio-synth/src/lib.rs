@@ -12,12 +12,14 @@
     reason = "Synthesis sample indices and gain arithmetic stay within validated 48 kHz bounds and non-negative lengths."
 )]
 
+use std::fs;
 use std::io::Cursor;
+use std::path::Path;
 use std::sync::Arc;
 
 use humfolio_core::{
-    steady_tick_to_frame, Arrangement, ArrangementTrack, BeatMap, ErrorCode, HumfolioError, Melody,
-    PlaybackMode, Result, TrackRole, SAMPLE_RATE,
+    steady_tick_to_frame, Arrangement, ArrangementTrack, BeatMap, ErrorCode, HumfolioError,
+    LeadTimbre, Melody, PlaybackMode, Result, TrackRole, SAMPLE_RATE,
 };
 use rustysynth::{SoundFont, Synthesizer, SynthesizerSettings};
 
@@ -61,6 +63,17 @@ impl Sf2Bank {
         })?;
         Ok(Self { sf: Arc::new(sf) })
     }
+
+    /// Load a local `.sf2` SoundFont bank from disk (offline-only).
+    pub fn from_path(path: &Path) -> Result<Self> {
+        let bytes = fs::read(path).map_err(|e| {
+            HumfolioError::new(
+                ErrorCode::ExportFailed,
+                format!("failed to read SF2 file {}: {e}", path.display()),
+            )
+        })?;
+        Self::from_bytes(&bytes)
+    }
 }
 
 /// Render an arrangement offline to stereo `48 kHz f32` PCM (`02 §7.5 / §10.1 T-S02`).
@@ -84,6 +97,74 @@ pub fn render_arrangement_offline(
     vocal_channels: u16,
     sf2: Option<&Sf2Bank>,
     steady_bpm_override: Option<u16>,
+) -> Result<RenderedAudio> {
+    render_arrangement_offline_with_lead(
+        melody,
+        arrangement,
+        mode,
+        bus,
+        beat_map,
+        vocal_pcm_48k,
+        vocal_channels,
+        sf2,
+        steady_bpm_override,
+        LeadTimbre::Piano,
+    )
+}
+
+/// Render ONLY the locked lead melody using the selected instrument timbre (audition helper; never pure backing).
+pub fn render_melody_only_offline(
+    melody: &Melody,
+    mode: PlaybackMode,
+    beat_map: Option<&BeatMap>,
+    lead_timbre: LeadTimbre,
+    sf2: Option<&Sf2Bank>,
+    steady_bpm_override: Option<u16>,
+) -> Result<RenderedAudio> {
+    let empty_arr = Arrangement {
+        arrangement_id: "melody_only".into(),
+        project_id: melody.project_id().to_string(),
+        melody_id: melody.melody_id().to_string(),
+        parent_arrangement_id: None,
+        style: humfolio_core::Style::PianoBallad,
+        seed: 0,
+        template_version: "1.0.0".into(),
+        chords: vec![],
+        fixed_bars: vec![],
+        tracks: vec![],
+        favorited: false,
+        created_at: 0,
+    };
+    render_arrangement_offline_with_lead(
+        melody,
+        &empty_arr,
+        mode,
+        MixBusMode::GuideAudition,
+        beat_map,
+        None,
+        1,
+        sf2,
+        steady_bpm_override,
+        lead_timbre,
+    )
+}
+
+/// Same as `render_arrangement_offline`, with an explicit instrument timbre for the audition-only `MelodyGuide`.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "the offline renderer mirrors the normative mix inputs plus audition lead timbre"
+)]
+pub fn render_arrangement_offline_with_lead(
+    melody: &Melody,
+    arrangement: &Arrangement,
+    mode: PlaybackMode,
+    bus: MixBusMode,
+    beat_map: Option<&BeatMap>,
+    vocal_pcm_48k: Option<&[f32]>,
+    vocal_channels: u16,
+    sf2: Option<&Sf2Bank>,
+    steady_bpm_override: Option<u16>,
+    lead_timbre: LeadTimbre,
 ) -> Result<RenderedAudio> {
     if arrangement.melody_id != melody.melody_id() {
         return Err(HumfolioError::new(
@@ -183,19 +264,19 @@ pub fn render_arrangement_offline(
             continue;
         }
         if let Some(bank) = sf2 {
-            render_track_rustysynth(tr, bank, &tick_to_frame, &mut stereo)?;
+            render_track_rustysynth(tr, bank, &tick_to_frame, &mut stereo, None)?;
         } else {
-            render_track_builtin(tr, &tick_to_frame, &mut stereo);
+            render_track_builtin(tr, &tick_to_frame, &mut stereo, None);
         }
     }
 
-    // Add guide melody piano in GuideAudition mode
+    // Add guide melody instrument in GuideAudition mode
     if bus == MixBusMode::GuideAudition {
         let guide_track = ArrangementTrack {
             track_id: "guide".into(),
             name: "Melody Guide".into(),
             role: TrackRole::MelodyGuide,
-            gain_db: 0.0,
+            gain_db: 0.5,
             muted: false,
             events: melody
                 .notes()
@@ -205,14 +286,20 @@ pub fn render_arrangement_offline(
                     pitch: n.pitch,
                     onset_tick: n.onset_tick,
                     duration_tick: n.duration_tick,
-                    velocity: 92,
+                    velocity: 98,
                 })
                 .collect(),
         };
         if let Some(bank) = sf2 {
-            render_track_rustysynth(&guide_track, bank, &tick_to_frame, &mut stereo)?;
+            render_track_rustysynth(
+                &guide_track,
+                bank,
+                &tick_to_frame,
+                &mut stereo,
+                Some(lead_timbre),
+            )?;
         } else {
-            render_track_builtin(&guide_track, &tick_to_frame, &mut stereo);
+            render_track_builtin(&guide_track, &tick_to_frame, &mut stereo, Some(lead_timbre));
         }
     }
 
@@ -273,6 +360,7 @@ fn render_track_rustysynth(
     bank: &Sf2Bank,
     tick_to_frame: &impl Fn(u64) -> u64,
     stereo: &mut [f32],
+    lead_timbre: Option<LeadTimbre>,
 ) -> Result<()> {
     let settings = SynthesizerSettings::new(SAMPLE_RATE as i32);
     let mut synth = Synthesizer::new(&bank.sf, &settings).map_err(|e| {
@@ -283,7 +371,12 @@ fn render_track_rustysynth(
     })?;
     let ch = i32::from(track.role.midi_channel());
     if track.role != TrackRole::Drums {
-        synth.process_midi_message(ch, 0xC0, i32::from(track.role.gm_program()), 0);
+        let prog = if track.role == TrackRole::MelodyGuide {
+            lead_timbre.unwrap_or_default().gm_program()
+        } else {
+            track.role.gm_program()
+        };
+        synth.process_midi_message(ch, 0xC0, i32::from(prog), 0);
     }
     let gain = 10.0f32.powf(track.gain_db / 20.0);
 
@@ -330,15 +423,28 @@ fn render_track_builtin(
     track: &ArrangementTrack,
     tick_to_frame: &impl Fn(u64) -> u64,
     stereo: &mut [f32],
+    lead_timbre: Option<LeadTimbre>,
 ) {
     let total_frames = stereo.len() / 2;
     let gain = 10.0f32.powf(track.gain_db / 20.0) * 0.22;
     let (pan_l, pan_r) = match track.role {
-        TrackRole::Piano => (0.95f32, 1.05f32),
+        TrackRole::Piano => (0.94f32, 1.06f32),
         TrackRole::Keyboard => (1.08f32, 0.92f32),
+        TrackRole::Guitar => (1.12f32, 0.88f32),
+        TrackRole::Strings => (1.04f32, 1.04f32),
         TrackRole::Bass => (1.0f32, 1.0f32),
         TrackRole::Drums => (0.96f32, 1.04f32),
         TrackRole::MelodyGuide => (1.0f32, 1.0f32),
+    };
+    let effective_role = if track.role == TrackRole::MelodyGuide {
+        match lead_timbre.unwrap_or_default() {
+            LeadTimbre::Piano => TrackRole::Piano,
+            LeadTimbre::ElectricPiano => TrackRole::Keyboard,
+            LeadTimbre::Strings => TrackRole::Strings,
+            LeadTimbre::Flute => TrackRole::MelodyGuide, // handled as flute branch below
+        }
+    } else {
+        track.role
     };
 
     for ev in &track.events {
@@ -355,43 +461,109 @@ fn render_track_builtin(
         }
 
         let end = (tick_to_frame(ev.onset_tick + ev.duration_tick) as usize).min(total_frames);
-        let release = match track.role {
-            TrackRole::Piano | TrackRole::MelodyGuide => (SAMPLE_RATE as usize) / 4, // 250 ms
+        let release = match effective_role {
+            TrackRole::Piano => (SAMPLE_RATE as usize) / 4, // 250 ms
             TrackRole::Keyboard => (SAMPLE_RATE as usize) / 5,
+            TrackRole::Guitar => (SAMPLE_RATE as usize) / 3,
+            TrackRole::Strings => (SAMPLE_RATE as usize) * 9 / 20, // 450 ms swell tail
             TrackRole::Bass => (SAMPLE_RATE as usize) / 10,
+            TrackRole::MelodyGuide => (SAMPLE_RATE as usize) / 7, // flute tail
             TrackRole::Drums => 0,
         };
         let render_end = (end + release).min(total_frames);
         let freq = 440.0 * 2.0f64.powf((f64::from(ev.pitch) - 69.0) / 12.0);
-        let attack = 360usize; // 7.5 ms
+        let attack = match effective_role {
+            TrackRole::Strings => (SAMPLE_RATE as usize) * 18 / 100, // 180 ms bowed attack
+            TrackRole::MelodyGuide => (SAMPLE_RATE as usize) * 45 / 1000, // 45 ms flute tonguing
+            TrackRole::Guitar => 180usize,
+            _ => 340usize,
+        };
         let note_len = end.saturating_sub(start).max(1);
+        let mut breath_rng: u32 = 0x9e37_79b9 ^ (start as u32) ^ (u32::from(ev.pitch) << 8);
 
         for f in start..render_end {
             let k = f - start;
             let t = k as f64 / SAMPLE_RATE as f64;
+            let sustain_decay = match effective_role {
+                TrackRole::Strings | TrackRole::MelodyGuide => 0.15,
+                TrackRole::Guitar => 2.8,
+                TrackRole::Keyboard => 1.3,
+                TrackRole::Bass => 2.1,
+                _ => 1.6,
+            };
             let env = if k < attack {
-                k as f64 / attack as f64
+                k as f64 / attack.max(1) as f64
             } else if k < note_len {
-                (-1.6 * (k - attack) as f64 / SAMPLE_RATE as f64).exp()
+                (-sustain_decay * (k - attack) as f64 / SAMPLE_RATE as f64).exp()
             } else {
                 let rel_k = (k - note_len) as f64;
-                let base_e = (-1.6 * note_len as f64 / SAMPLE_RATE as f64).exp();
+                let base_e = (-sustain_decay * note_len.saturating_sub(attack) as f64
+                    / SAMPLE_RATE as f64)
+                    .exp();
                 base_e * (1.0 - rel_k / release.max(1) as f64).max(0.0)
             };
             let phase = std::f64::consts::TAU * freq * t;
-            let sample = match track.role {
-                TrackRole::Bass => (0.75 * phase.sin() + 0.25 * (2.0 * phase).sin()) * env,
-                TrackRole::Keyboard => {
-                    (0.65 * phase.sin() + 0.22 * (2.0 * phase).sin() + 0.10 * (3.0 * phase).sin())
+            let sample = match effective_role {
+                TrackRole::Bass => {
+                    (0.72 * phase.sin()
+                        + 0.24 * (2.0 * phase).sin()
+                        + 0.08 * (3.0 * phase).sin() * (-5.0 * t).exp())
                         * env
                 }
+                TrackRole::Keyboard => {
+                    // Warm Rhodes-like electric piano with soft bell overtone + gentle 4.5 Hz tremolo
+                    let trem = 0.88 + 0.12 * (std::f64::consts::TAU * 4.5 * t).sin();
+                    let tine = (-6.5 * t).exp();
+                    (0.66 * phase.sin()
+                        + 0.20 * (2.0 * phase).sin() * tine
+                        + 0.14 * (4.0 * phase).sin() * tine * tine)
+                        * env
+                        * trem
+                }
+                TrackRole::Guitar => {
+                    // Plucked acoustic guitar: bright overtones decaying quickly into warm body
+                    let b1 = (-3.2 * t).exp();
+                    let b2 = (-7.0 * t).exp();
+                    (0.56 * phase.sin()
+                        + 0.26 * (2.0 * phase).sin() * b1
+                        + 0.16 * (3.0 * phase).sin() * b2
+                        + 0.10 * (4.0 * phase).sin() * b2 * b2
+                        + 0.06 * (5.0 * phase).sin() * b2 * b2)
+                        * env
+                }
+                TrackRole::Strings => {
+                    // Three slightly detuned bowed ensemble voices for chorus warmth
+                    let p_lo = std::f64::consts::TAU * (freq * 0.9965) * t;
+                    let p_hi = std::f64::consts::TAU * (freq * 1.0035) * t;
+                    let voice =
+                        |p: f64| 0.58 * p.sin() + 0.24 * (2.0 * p).sin() + 0.12 * (3.0 * p).sin();
+                    (voice(phase) * 0.42 + voice(p_lo) * 0.29 + voice(p_hi) * 0.29) * env * 0.72
+                }
+                TrackRole::MelodyGuide => {
+                    // Expressive flute lead: pure tone + soft vibrato after onset + subtle breath air
+                    breath_rng = breath_rng
+                        .wrapping_mul(1_664_525)
+                        .wrapping_add(1_013_904_223);
+                    let noise = (f64::from(breath_rng >> 16) / 32768.0) - 1.0;
+                    let vib_depth = (t / 0.22).clamp(0.0, 1.0) * 0.0055;
+                    let vib = 1.0 + vib_depth * (std::f64::consts::TAU * 5.2 * t).sin();
+                    let pv = std::f64::consts::TAU * (freq * vib) * t;
+                    (0.76 * pv.sin()
+                        + 0.16 * (2.0 * pv).sin()
+                        + 0.05 * (3.0 * pv).sin()
+                        + 0.03 * noise)
+                        * env
+                        * 0.92
+                }
                 _ => {
-                    // Acoustic piano timbre: fundamental + 2nd/3rd/4th harmonics with faster upper decay
-                    let h_decay = (-4.5 * t).exp();
-                    (0.62 * phase.sin()
+                    // Acoustic grand piano: rich harmonic stack + brief hammer click
+                    let h_decay = (-4.2 * t).exp();
+                    let hammer = (-60.0 * t).exp() * 0.09;
+                    (0.60 * phase.sin()
                         + 0.24 * (2.0 * phase).sin() * h_decay
-                        + 0.10 * (3.0 * phase).sin() * h_decay * h_decay
-                        + 0.04 * (4.0 * phase).sin() * h_decay * h_decay)
+                        + 0.11 * (3.0 * phase).sin() * h_decay * h_decay
+                        + 0.05 * (4.0 * phase).sin() * h_decay * h_decay
+                        + hammer * (5.0 * phase).sin())
                         * env
                 }
             } as f32;

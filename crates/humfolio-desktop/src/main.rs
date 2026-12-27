@@ -6,30 +6,42 @@
 //! 7-language unified brand (`Humfolio`), CPAL audio playback/recording, keyboard shortcuts,
 //! and native file dialogs.
 
+mod arrange_view;
+mod arrange_viz;
+mod brand;
 mod modals;
+mod record_view;
 mod styles;
 mod views;
 
-use dioxus::desktop::{Config, WindowBuilder};
+use dioxus::desktop::tao::window::Icon;
+use dioxus::desktop::{icon_from_memory, Config, WindowBuilder};
 use dioxus::prelude::*;
 use humfolio_core::{EditOp, Locale, BRAND_NAME};
 use humfolio_desktop::{is_allowed_local_webview_url, AppController, StepPage};
 use humfolio_project::DataDir;
 
+use arrange_view::render_arrange_step;
+use arrange_viz::render_arrangement_timeline_svg;
+use brand::{topbar_logo_data_uri, APP_ICON_PNG};
 use modals::render_modals;
+use record_view::render_record_step;
 use styles::APP_CSS;
-use views::{
-    render_arrange_step, render_edit_step, render_export_step, render_record_step, UiSnapshot,
-};
+use views::{render_edit_step, render_export_step, UiSnapshot};
 
 fn main() {
-    let cfg = Config::new()
+    let mut cfg = Config::new()
         .with_window(
             WindowBuilder::new()
                 .with_title(BRAND_NAME)
                 .with_resizable(true),
         )
         .with_navigation_handler(is_allowed_local_webview_url);
+
+    match icon_from_memory::<Icon>(APP_ICON_PNG) {
+        Ok(icon) => cfg = cfg.with_icon(icon),
+        Err(error) => eprintln!("Humfolio could not decode embedded window icon: {error}"),
+    }
 
     dioxus::LaunchBuilder::desktop().with_cfg(cfg).launch(App);
 }
@@ -51,27 +63,70 @@ fn App() -> Element {
                 "Cannot resolve the Humfolio data directory: {error}"
             ))
         });
-        let mut c = AppController::open(dd, vec!["zh-Hans".into(), "en".into()])
+        let c = AppController::open(dd, vec!["zh-Hans".into(), "en".into()])
             .unwrap_or_else(|error| fail_startup(&format!("Cannot initialize Humfolio: {error}")));
-        if let Err(error) = c.load_builtin_demo() {
-            eprintln!("Humfolio could not load the built-in demo: {error}");
-        }
         c
     });
+    let logo_uri = use_hook(topbar_logo_data_uri);
     let mut status_msg = use_signal(String::new);
+    let mut live_tick = use_signal(|| 0u64);
     let mut show_library = use_signal(|| false);
     let mut show_diag = use_signal(|| false);
+    let mut show_rebeat = use_signal(|| false);
+    let mut show_tap_beat = use_signal(|| false);
+    let show_staff_in_arrange = use_signal(|| false);
+    let show_all_doubts = use_signal(|| false);
+    let show_note_list = use_signal(|| false);
     let save_title_input = use_signal(|| "My Humfolio Song".to_string());
 
-    let (active_locale, step, rev, title, saved, has_locked, ui) = {
+    // Live UI ticker (~12.5 Hz) strictly while recording, playing, or running a background job,
+    // plus one trailing tick when returning to idle so buttons/playhead reset cleanly.
+    use_future(move || async move {
+        let mut was_active = false;
+        loop {
+            tokio::time::sleep(std::time::Duration::from_millis(80)).await;
+            let (active, has_job) = {
+                let c = ctrl.read();
+                (
+                    c.is_recording() || c.is_playing_audio() || c.has_active_job(),
+                    c.has_active_job(),
+                )
+            };
+            if has_job {
+                let done = ctrl.write().poll_async_job();
+                if let Some(res) = done {
+                    match res {
+                        Ok(_) => status_msg.set("Score generated".into()),
+                        Err(e) => status_msg.set(format!("{e}")),
+                    }
+                }
+            }
+            if active || was_active {
+                live_tick += 1;
+            }
+            was_active = active;
+        }
+    });
+    let _tick = *live_tick.read();
+
+    let (active_locale, step, rev, title, saved, has_draft, has_locked, ui) = {
         let c = ctrl.read();
         let snap = c.current_snapshot().ok();
         let rev = snap.as_ref().map_or(0, |s| s.project.rev);
         let title = snap.as_ref().map_or_else(
-            || c.catalog().demo_title.to_string(),
+            || {
+                if c.active_locale() == Locale::Zh {
+                    "未命名项目".to_string()
+                } else {
+                    "Untitled Project".to_string()
+                }
+            },
             |s| s.project.title.clone(),
         );
         let saved = snap.as_ref().is_some_and(|s| s.project.saved);
+        let has_draft = snap
+            .as_ref()
+            .is_some_and(|s| s.project.active_draft_id.is_some());
         let draft_notes = snap
             .as_ref()
             .and_then(|s| {
@@ -136,20 +191,59 @@ fn App() -> Element {
             .unwrap_or_default();
         let diag_json = serde_json::to_string_pretty(&c.diagnostic_summary()).unwrap_or_default();
 
+        let active_loc = c.active_locale();
+        let active_mel = snap.as_ref().and_then(|s| {
+            active_melody_id
+                .as_deref()
+                .and_then(|mid| s.melodies.iter().find(|m| m.melody_id() == mid))
+        });
+        let arrange_timeline_svg = match (active_mel, active_arr) {
+            (Some(mel), Some(arr)) => render_arrangement_timeline_svg(
+                mel,
+                arr,
+                c.playhead_tick(),
+                c.selected_bar,
+                &c.pinned_bars,
+                active_loc,
+            ),
+            _ => String::new(),
+        };
+        let arrange_staff_svg = match (snap.as_ref(), active_mel) {
+            (Some(s), Some(mel)) => {
+                let chord_slice = active_arr.map(|a| a.chords.as_slice());
+                humfolio_score::render_staff_svg(mel, chord_slice, &s.project.title, 4)
+                    .unwrap_or_default()
+            }
+            _ => String::new(),
+        };
+        let is_recording = c.is_recording();
+        let rec_peaks = if is_recording {
+            c.recording_live_peaks()
+        } else {
+            Vec::new()
+        };
         let ui = UiSnapshot {
             cat: c.catalog(),
             prefs_view: c.prefs().view,
             show_names: c.prefs().show_note_names,
             svg_markup: c.render_current_score_svg((0, 15_360)),
             selected_id: c.session.selected_event_id.clone(),
-            is_recording: c.is_recording(),
+            is_recording,
             is_playing: c.is_playing_audio(),
             playhead_sec: c.playhead_sec(),
             rec_sec: c.recording_elapsed_sec(),
+            rec_wall_sec: c.recording_wall_sec(),
             rec_rms: c.recording_level_rms(),
+            rec_peak_rms: c.recording_peak_rms(),
+            rec_device_name: c.recording_device_name(),
+            rec_stream_lost: c.recording_stream_lost(),
+            rec_stream_error: c.recording_stream_error(),
+            rec_feedback: c.recording_feedback.clone(),
+            rec_live_peaks: rec_peaks,
+            waveform_source_label: c.waveform_source_label.clone(),
             preroll_enabled: c.preroll_enabled,
             selected_input_device: c.selected_input_device.clone(),
-            input_devices: c.list_input_devices(),
+            input_devices: c.input_devices.clone(),
             bpm: c.selected_bpm,
             meter: c.selected_meter,
             trim_s: c.trim_start_sec,
@@ -169,12 +263,31 @@ fn App() -> Element {
             pinned_bars: c.pinned_bars.clone(),
             selected_bar: c.selected_bar,
             active_style: c.active_style,
+            arrange_density: c.arrange_density,
+            lead_timbre: c.lead_timbre,
+            transcription_sensitivity: c.transcription_sensitivity,
+            sf2_label: c.active_sf2_label.clone(),
+            arrange_timeline_svg,
+            arrange_staff_svg,
+            has_vocal_clip: c.active_prepared_clip.is_some(),
             playback_mode: c.playback_mode,
             has_reliable_beat_map,
+            active_job: c.active_job_view(),
+            has_audio: c.active_decoded.is_some(),
+            total_dur_sec: c.active_duration_sec(),
             saved_projects: c.list_saved_projects(),
             diag_json,
         };
-        (c.active_locale(), c.step, rev, title, saved, has_locked, ui)
+        (
+            c.active_locale(),
+            c.step,
+            rev,
+            title,
+            saved,
+            has_draft,
+            has_locked,
+            ui,
+        )
     };
 
     rsx! {
@@ -183,10 +296,12 @@ fn App() -> Element {
             class: "shell",
             tabindex: "0",
             onkeydown: move |ev| {
-                if *show_library.read() || *show_diag.read() {
+                if *show_library.read() || *show_diag.read() || *show_rebeat.read() || *show_tap_beat.read() {
                     if ev.key() == Key::Escape {
                         show_library.set(false);
                         show_diag.set(false);
+                        show_rebeat.set(false);
+                        show_tap_beat.set(false);
                     }
                     return;
                 }
@@ -222,7 +337,10 @@ fn App() -> Element {
                 }
             },
             header { class: "topbar",
-                div { class: "brand", "{BRAND_NAME}" }
+                div { class: "brand",
+                    img { class: "brand-logo", src: "{logo_uri}", alt: "{BRAND_NAME}", width: "32", height: "32" }
+                    span { "{BRAND_NAME}" }
+                }
                 nav { class: "steps", aria_label: "Workflow Steps",
                     button {
                         class: if step == StepPage::Record { "step active" } else { "step" },
@@ -233,6 +351,7 @@ fn App() -> Element {
                     button {
                         class: if step == StepPage::Edit { "step active" } else { "step" },
                         aria_current: if step == StepPage::Edit { "step" } else { "false" },
+                        disabled: !has_draft,
                         onclick: move |_| ctrl.write().step = StepPage::Edit,
                         "2. {ui.cat.step_edit}"
                     }
@@ -286,16 +405,16 @@ fn App() -> Element {
                     {render_record_step(ctrl, status_msg, save_title_input, &ui)}
                 }
                 if step == StepPage::Edit {
-                    {render_edit_step(ctrl, status_msg, &ui)}
+                    {render_edit_step(ctrl, status_msg, show_rebeat, show_all_doubts, show_note_list, &ui)}
                 }
                 if step == StepPage::Arrange {
-                    {render_arrange_step(ctrl, status_msg, &ui)}
+                    {render_arrange_step(ctrl, status_msg, show_tap_beat, show_staff_in_arrange, &ui)}
                 }
                 if step == StepPage::Export {
                     {render_export_step(ctrl, status_msg, &ui)}
                 }
 
-                {render_modals(ctrl, status_msg, show_library, show_diag, save_title_input, &ui)}
+                {render_modals(ctrl, status_msg, show_library, show_diag, show_rebeat, show_tap_beat, save_title_input, &ui)}
             }
         }
     }

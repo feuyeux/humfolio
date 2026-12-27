@@ -8,7 +8,7 @@ use std::sync::atomic::AtomicBool;
 use std::sync::Arc;
 
 use humfolio_core::arrange::{
-    generate_arrangement, swap_bar_chord_with_alternative, ArrangeParams,
+    generate_arrangement_with_density, swap_bar_chord_with_alternative, ArrangeParams,
 };
 use humfolio_core::quantize::{quantize_raw_notes, QuantizeOptions};
 use humfolio_core::{
@@ -37,7 +37,12 @@ impl AppController {
         self.trim_start_sec = 0.0;
         self.trim_end_sec = dur.min(120.0);
         self.active_decoded = Some(decoded);
+        self.active_prepared_clip = None;
         self.active_source_path = Some(path.to_path_buf());
+        self.waveform_source_label = path.file_name().and_then(|s| s.to_str()).map_or_else(
+            || format!("audio ({dur:.1}s)"),
+            |n| format!("{n} ({dur:.1}s)"),
+        );
         Ok(dur)
     }
 
@@ -161,6 +166,7 @@ impl AppController {
             frame_count: total_frames,
         };
         self.active_waveform = Some(build_waveform_summary(&decoded.interleaved, 1, 120));
+        self.waveform_source_label = format!("{title} (20.0s)");
         self.trim_start_sec = 0.0;
         self.trim_end_sec = 20.0;
         let prep = prepare_clip_selection(
@@ -371,7 +377,7 @@ impl AppController {
         let job = self.service.submit_arrange(project_id, req)?;
         self.service.mark_job_running(&job.job_id, 0.5)?;
         let arr_id = format!("arr_{}", Uuid::new_v4().simple());
-        let arr = generate_arrangement(
+        let arr = generate_arrangement_with_density(
             melody,
             &ArrangeParams {
                 arrangement_id: arr_id,
@@ -382,10 +388,88 @@ impl AppController {
                 parent,
                 created_at: 1,
             },
+            self.arrange_density,
         )?;
         self.service
             .complete_arrange_job(&job.job_id, arr.clone(), melody.notes())?;
         Ok(arr)
+    }
+
+    /// Switch arrangement style cleanly and return any error for visible UI feedback.
+    pub fn switch_arrange_style(&mut self, style: Style, seed: u64) -> Result<Arrangement> {
+        let snap = self.current_snapshot()?;
+        let pid = snap.project.project_id.clone();
+        let mel_id =
+            snap.project.active_melody_id.clone().ok_or_else(|| {
+                HumfolioError::new(ErrorCode::InvalidTransition, "no locked melody")
+            })?;
+        let mel = snap
+            .melodies
+            .iter()
+            .find(|m| m.melody_id() == mel_id)
+            .cloned()
+            .ok_or_else(|| HumfolioError::new(ErrorCode::InvalidTransition, "melody missing"))?;
+        let arr = self.run_arrange_for_locked(
+            &pid,
+            snap.project.rev,
+            &mel,
+            style,
+            seed,
+            self.pinned_bars.clone(),
+            vec![],
+            None,
+        )?;
+        self.active_style = style;
+        Ok(arr)
+    }
+
+    /// Re-generate the active arrangement using `seed` while keeping pinned bars when matching style.
+    pub fn regenerate_arrangement(&mut self, seed: u64) -> Result<Arrangement> {
+        let snap = self.current_snapshot()?;
+        let pid = snap.project.project_id.clone();
+        let mel_id =
+            snap.project.active_melody_id.clone().ok_or_else(|| {
+                HumfolioError::new(ErrorCode::InvalidTransition, "no locked melody")
+            })?;
+        let mel = snap
+            .melodies
+            .iter()
+            .find(|m| m.melody_id() == mel_id)
+            .cloned()
+            .ok_or_else(|| HumfolioError::new(ErrorCode::InvalidTransition, "melody missing"))?;
+        let parent = snap
+            .project
+            .active_arrangement_id
+            .as_deref()
+            .and_then(|aid| snap.arrangements.iter().find(|a| a.arrangement_id == aid))
+            .cloned();
+        let target_bars = if !self.pinned_bars.is_empty()
+            && parent
+                .as_ref()
+                .is_some_and(|p| p.style == self.active_style)
+        {
+            let total = parent.as_ref().map_or(0usize, |p| p.chords.len());
+            (1..=total as u32)
+                .filter(|b| !self.pinned_bars.contains(b))
+                .collect()
+        } else {
+            vec![]
+        };
+        let use_parent = if target_bars.is_empty() {
+            None
+        } else {
+            parent.as_ref()
+        };
+        self.run_arrange_for_locked(
+            &pid,
+            snap.project.rev,
+            &mel,
+            self.active_style,
+            seed,
+            self.pinned_bars.clone(),
+            target_bars,
+            use_parent,
+        )
     }
 
     /// Re-arrange only `target_bar` while preserving `pinned_bars` and all exterior bars (`01 R08 / T-S01`).
@@ -631,7 +715,7 @@ pub(crate) fn mono_or_stereo_to_stereo(input: &[f32], ch: u16) -> Vec<f32> {
     out
 }
 
-fn f32_slice_to_bytes(samples: &[f32]) -> Vec<u8> {
+pub(crate) fn f32_slice_to_bytes(samples: &[f32]) -> Vec<u8> {
     let mut out = Vec::with_capacity(samples.len() * 4);
     for &s in samples {
         out.extend_from_slice(&s.to_le_bytes());

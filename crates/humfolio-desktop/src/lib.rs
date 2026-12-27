@@ -9,11 +9,14 @@
     reason = "Desktop rendering and waveform arithmetic uses bounded non-negative frame counts and validated tempo ranges."
 )]
 
+pub mod async_job;
 pub mod export;
+pub mod interactions;
 pub mod state;
 pub mod workflow;
 
-pub use state::{AppController, DiagnosticSummary, StepPage};
+pub use async_job::JobStatusView;
+pub use state::{AppController, DiagnosticSummary, RecordingFeedback, StepPage};
 
 /// Strict WebView navigation allowlist (`02 §9 / I-09`):
 /// blocks all remote `http://` / `https://` navigations and external downloads.

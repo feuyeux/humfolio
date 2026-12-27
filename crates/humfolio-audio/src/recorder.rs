@@ -6,10 +6,11 @@
 //! - Stop drains tail blocks and immediately drops the CPAL input stream.
 //! - Stream interruption preserves all captured blocks and signals `stream_interrupted` for device rebuild (`DEVICE_LOST`).
 
-use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use std::collections::VecDeque;
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
 use cpal::{SampleFormat, Stream, StreamConfig};
@@ -24,8 +25,11 @@ pub struct RecordedTake {
     pub channels: u16,
     pub native_sample_rate: u64,
     pub frame_count: u64,
+    pub peak_rms: f32,
+    pub device_name: String,
     pub dropped_samples: u64,
     pub stream_interrupted: bool,
+    pub stream_error: Option<String>,
 }
 
 /// Active microphone recorder handle. Dropping releases the OS audio device immediately (`01 R01`).
@@ -38,10 +42,16 @@ pub struct AudioRecorder {
     drainer: Option<JoinHandle<()>>,
     stop_flag: Arc<AtomicBool>,
     stream_lost: Arc<AtomicBool>,
+    stream_error: Arc<Mutex<Option<String>>>,
     live_rms_bits: Arc<AtomicU32>,
+    max_rms_bits: Arc<AtomicU32>,
+    captured_frames: Arc<AtomicU64>,
+    live_peaks: Arc<Mutex<VecDeque<(f32, f32)>>>,
     captured: Arc<Mutex<Vec<f32>>>,
+    device_name: String,
     native_sr: u64,
     channels: u16,
+    started_at: Instant,
     dropped_counter: Arc<crate::RtTelemetry>,
 }
 
@@ -94,6 +104,7 @@ impl AudioRecorder {
             })?,
         };
 
+        let device_name = device.name().unwrap_or_else(|_| "Microphone".to_string());
         let supported = device.default_input_config().map_err(|e| {
             HumfolioError::new(
                 ErrorCode::MicDenied,
@@ -102,28 +113,40 @@ impl AudioRecorder {
         })?;
         let native_sr = u64::from(supported.sample_rate().0);
         let channels = supported.channels();
+        let ch_usize = usize::from(channels.max(1));
         let sample_fmt = supported.sample_format();
         let config: StreamConfig = supported.into();
 
         // Pre-allocate ~500 ms capture ring buffer (`02 §5.2`)
-        let cap_samples = ((native_sr as usize * usize::from(channels.max(1))) / 2).max(16_384);
+        let cap_samples = ((native_sr as usize * ch_usize) / 2).max(16_384);
         let (mut rt_cap, mut consumer) = create_capture_ring(cap_samples);
         let dropped_counter = Arc::clone(consumer.telemetry());
 
         let stop_flag = Arc::new(AtomicBool::new(false));
         let stream_lost = Arc::new(AtomicBool::new(false));
+        let stream_error = Arc::new(Mutex::new(None::<String>));
         let live_rms_bits = Arc::new(AtomicU32::new(0));
+        let max_rms_bits = Arc::new(AtomicU32::new(0));
+        let captured_frames = Arc::new(AtomicU64::new(0));
+        let live_peaks = Arc::new(Mutex::new(VecDeque::<(f32, f32)>::with_capacity(96)));
         let captured = Arc::new(Mutex::new(Vec::<f32>::with_capacity(
-            native_sr as usize * usize::from(channels.max(1)) * 10,
+            native_sr as usize * ch_usize * 10,
         )));
 
         let d_stop = Arc::clone(&stop_flag);
         let d_buf = Arc::clone(&captured);
         let d_rms = Arc::clone(&live_rms_bits);
-        let max_samples = native_sr as usize * usize::from(channels.max(1)) * 120; // 120 s hard cap (`01 R01`)
+        let d_max_rms = Arc::clone(&max_rms_bits);
+        let d_frames = Arc::clone(&captured_frames);
+        let d_peaks = Arc::clone(&live_peaks);
+        let max_samples = native_sr as usize * ch_usize * 120; // 120 s hard cap (`01 R01`)
+        let peak_bin_samples = ((native_sr as usize * ch_usize) / 12).max(ch_usize * 512);
 
         let drainer = thread::spawn(move || {
             let mut local = Vec::with_capacity(4096);
+            let mut bin_lo = 0.0f32;
+            let mut bin_hi = 0.0f32;
+            let mut bin_count = 0usize;
             loop {
                 local.clear();
                 let n = consumer.drain_into(&mut local);
@@ -135,13 +158,46 @@ impl AudioRecorder {
                         / n as f64)
                         .sqrt() as f32;
                     d_rms.store(rms.to_bits(), Ordering::Relaxed);
+                    let prev_max = f32::from_bits(d_max_rms.load(Ordering::Relaxed));
+                    if rms > prev_max {
+                        d_max_rms.store(rms.to_bits(), Ordering::Relaxed);
+                    }
+                    for &s in &local[..n] {
+                        if s < bin_lo {
+                            bin_lo = s;
+                        }
+                        if s > bin_hi {
+                            bin_hi = s;
+                        }
+                        bin_count += 1;
+                        if bin_count >= peak_bin_samples {
+                            if let Ok(mut peaks) = d_peaks.lock() {
+                                if peaks.len() >= 90 {
+                                    peaks.pop_front();
+                                }
+                                peaks.push_back((bin_lo, bin_hi));
+                            }
+                            bin_lo = 0.0;
+                            bin_hi = 0.0;
+                            bin_count = 0;
+                        }
+                    }
                     if let Ok(mut guard) = d_buf.lock() {
                         let rem = max_samples.saturating_sub(guard.len());
                         if rem > 0 {
                             guard.extend_from_slice(&local[..n.min(rem)]);
+                            d_frames.store((guard.len() / ch_usize) as u64, Ordering::Relaxed);
                         }
                     }
                 } else if d_stop.load(Ordering::Relaxed) {
+                    if bin_count > 0 {
+                        if let Ok(mut peaks) = d_peaks.lock() {
+                            if peaks.len() >= 90 {
+                                peaks.pop_front();
+                            }
+                            peaks.push_back((bin_lo, bin_hi));
+                        }
+                    }
                     break;
                 } else {
                     thread::sleep(Duration::from_millis(5));
@@ -150,7 +206,11 @@ impl AudioRecorder {
         });
 
         let err_lost = Arc::clone(&stream_lost);
-        let err_cb = move |_err: cpal::StreamError| {
+        let err_msg = Arc::clone(&stream_error);
+        let err_cb = move |err: cpal::StreamError| {
+            if let Ok(mut g) = err_msg.lock() {
+                *g = Some(err.to_string());
+            }
             err_lost.store(true, Ordering::Relaxed);
         };
 
@@ -173,6 +233,25 @@ impl AudioRecorder {
                             let n = (data.len() - pos).min(scratch.len());
                             for i in 0..n {
                                 scratch[i] = f32::from(data[pos + i]) / 32768.0;
+                            }
+                            let _ = rt_cap.push_captured_block(&scratch[..n]);
+                            pos += n;
+                        }
+                    },
+                    err_cb,
+                    None,
+                )
+            }
+            SampleFormat::I32 => {
+                let mut scratch = vec![0.0f32; 8192];
+                device.build_input_stream(
+                    &config,
+                    move |data: &[i32], _| {
+                        let mut pos = 0;
+                        while pos < data.len() {
+                            let n = (data.len() - pos).min(scratch.len());
+                            for i in 0..n {
+                                scratch[i] = (f64::from(data[pos + i]) / 2_147_483_648.0) as f32;
                             }
                             let _ = rt_cap.push_captured_block(&scratch[..n]);
                             pos += n;
@@ -227,12 +306,22 @@ impl AudioRecorder {
             drainer: Some(drainer),
             stop_flag,
             stream_lost,
+            stream_error,
             live_rms_bits,
+            max_rms_bits,
+            captured_frames,
+            live_peaks,
             captured,
+            device_name,
             native_sr,
             channels,
+            started_at: Instant::now(),
             dropped_counter,
         })
+    }
+
+    pub fn device_name(&self) -> &str {
+        &self.device_name
     }
 
     /// Real-time microphone level RMS in `[0.0, 1.0]` for UI level meter (`01 R01`).
@@ -240,13 +329,33 @@ impl AudioRecorder {
         f32::from_bits(self.live_rms_bits.load(Ordering::Relaxed))
     }
 
+    /// Highest RMS level observed since recording began (used to detect muted/silent input).
+    pub fn live_peak_rms(&self) -> f32 {
+        f32::from_bits(self.max_rms_bits.load(Ordering::Relaxed))
+    }
+
+    /// Rolling recent `(min, max)` peak bins for live recording waveform feedback.
+    pub fn live_waveform_peaks(&self) -> Vec<(f32, f32)> {
+        self.live_peaks
+            .lock()
+            .map(|g| g.iter().copied().collect())
+            .unwrap_or_default()
+    }
+
     pub fn is_stream_lost(&self) -> bool {
         self.stream_lost.load(Ordering::Relaxed)
     }
 
+    pub fn last_stream_error(&self) -> Option<String> {
+        self.stream_error.lock().ok().and_then(|g| g.clone())
+    }
+
+    pub fn wall_elapsed_sec(&self) -> f64 {
+        self.started_at.elapsed().as_secs_f64()
+    }
+
     pub fn captured_duration_sec(&self) -> f64 {
-        let samples = self.captured.lock().map(|g| g.len()).unwrap_or(0);
-        let frames = samples / usize::from(self.channels.max(1));
+        let frames = self.captured_frames.load(Ordering::Relaxed);
         frames as f64 / self.native_sr.max(1) as f64
     }
 
@@ -271,17 +380,22 @@ impl AudioRecorder {
             resample_linear_interleaved(&raw, ch, self.native_sr, SAMPLE_RATE)
         };
         let frame_count = (pcm_48k.len() / ch) as u64;
+        let peak_rms = f32::from_bits(self.max_rms_bits.load(Ordering::Relaxed));
         let dropped_samples = self
             .dropped_counter
             .snapshot(256, self.native_sr)
             .capture_dropped_frames;
+        let stream_error = self.stream_error.lock().ok().and_then(|g| g.clone());
         RecordedTake {
             pcm_48k,
             channels: self.channels.max(1),
             native_sample_rate: self.native_sr,
             frame_count,
+            peak_rms,
+            device_name: self.device_name.clone(),
             dropped_samples,
             stream_interrupted: self.stream_lost.load(Ordering::Relaxed),
+            stream_error,
         }
     }
 }

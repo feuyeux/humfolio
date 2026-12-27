@@ -20,7 +20,9 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 
-use humfolio_core::{ErrorCode, HumfolioError, NoteSource, RawNote, Result, SAMPLE_RATE};
+use humfolio_core::{
+    DoubtReason, ErrorCode, HumfolioError, NoteSource, RawNote, Result, SAMPLE_RATE,
+};
 use humfolio_media::PreparedClip;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -139,10 +141,68 @@ pub trait Transcriber: Send + Sync {
     ) -> Result<TranscriptionOutput>;
 }
 
+/// Sensitivity preset for local YIN vocal-to-melody transcription.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TranscriptionSensitivity {
+    /// Rejects quiet noise aggressively; best for noisy rooms or hummed drafts.
+    Gentle,
+    /// Balanced default for clean singing and humming.
+    #[default]
+    Balanced,
+    /// Captures softer voices and quicker ornamental notes.
+    Sensitive,
+}
+
+impl TranscriptionSensitivity {
+    pub const ALL: [Self; 3] = [Self::Gentle, Self::Balanced, Self::Sensitive];
+
+    pub const fn yin_threshold(self) -> f32 {
+        match self {
+            Self::Gentle => 0.14,
+            Self::Balanced => 0.18,
+            Self::Sensitive => 0.24,
+        }
+    }
+
+    pub const fn rms_gate(self) -> f32 {
+        match self {
+            Self::Gentle => 0.008,
+            Self::Balanced => 0.003,
+            Self::Sensitive => 0.0015,
+        }
+    }
+
+    pub const fn min_note_frames(self) -> usize {
+        match self {
+            Self::Gentle => 7,    // 70 ms
+            Self::Balanced => 5,  // 50 ms
+            Self::Sensitive => 4, // 40 ms
+        }
+    }
+
+    pub const fn pitch_change_st(self) -> f32 {
+        match self {
+            Self::Gentle => 0.72,
+            Self::Balanced => 0.65,
+            Self::Sensitive => 0.55,
+        }
+    }
+
+    pub const fn gap_bridge_frames(self) -> usize {
+        match self {
+            Self::Gentle => 3, // 30 ms consonant bridge
+            Self::Balanced => 2,
+            Self::Sensitive => 1,
+        }
+    }
+}
+
 /// Pure-Rust YIN CMNDF + parabolic interpolation + onset segmentation transcriber.
 ///
 /// Extends the verified `pitch_probe.rs` core (`16 kHz, hop=160, win=640`) with sub-sample interpolation
-/// (< 5 cents accuracy on steady tones), energy hysteresis, and note boundary tracking.
+/// (< 5 cents accuracy on steady tones), short unvoiced gap bridging, 3-frame median spike removal,
+/// trimmed-core pitch estimation, and confidence-based `DoubtReason` tagging.
 #[derive(Clone, Debug, Default)]
 pub struct LocalYinTranscriber;
 
@@ -154,6 +214,13 @@ impl LocalYinTranscriber {
     const MAX_LAG: usize = 320; // 50 Hz (~G1)
 
     fn yin_f0_hz(window: &[f32]) -> Option<f32> {
+        Self::yin_f0_hz_with_sensitivity(window, TranscriptionSensitivity::Balanced)
+    }
+
+    fn yin_f0_hz_with_sensitivity(
+        window: &[f32],
+        sensitivity: TranscriptionSensitivity,
+    ) -> Option<f32> {
         if window.len() < Self::WIN + Self::MAX_LAG {
             return None;
         }
@@ -163,7 +230,7 @@ impl LocalYinTranscriber {
             .sum::<f64>()
             / Self::WIN as f64)
             .sqrt() as f32;
-        if rms < 0.003 {
+        if rms < sensitivity.rms_gate() {
             return None;
         }
 
@@ -181,13 +248,23 @@ impl LocalYinTranscriber {
             }
         }
 
-        // First local minimum below threshold 0.18
+        let thresh = sensitivity.yin_threshold();
+        // First local minimum below threshold avoids octave-down sub-harmonic lock
         let mut best_lag = 0usize;
+        let mut global_min_lag = 0usize;
+        let mut global_min_val = f32::INFINITY;
         for lag in Self::MIN_LAG..Self::MAX_LAG {
-            if cmndf[lag] < 0.18 && cmndf[lag] <= cmndf[lag - 1] && cmndf[lag] < cmndf[lag + 1] {
+            if cmndf[lag] < global_min_val {
+                global_min_val = cmndf[lag];
+                global_min_lag = lag;
+            }
+            if cmndf[lag] < thresh && cmndf[lag] <= cmndf[lag - 1] && cmndf[lag] < cmndf[lag + 1] {
                 best_lag = lag;
                 break;
             }
+        }
+        if best_lag == 0 && global_min_val < thresh * 1.25 {
+            best_lag = global_min_lag;
         }
         if best_lag == 0 {
             return None;
@@ -209,6 +286,219 @@ impl LocalYinTranscriber {
 
     fn hz_to_midi(hz: f32) -> f32 {
         69.0 + 12.0 * (hz / 440.0).log2()
+    }
+
+    /// Bridge tiny consonant/breath unvoiced gaps when neighboring pitches agree.
+    fn bridge_short_gaps(frame_midi: &mut [Option<f32>], max_gap: usize) {
+        if max_gap == 0 || frame_midi.len() < 3 {
+            return;
+        }
+        let mut i = 1usize;
+        while i + 1 < frame_midi.len() {
+            if frame_midi[i].is_some() {
+                i += 1;
+                continue;
+            }
+            let Some(prev_m) = frame_midi[i - 1] else {
+                i += 1;
+                continue;
+            };
+            let mut j = i;
+            while j < frame_midi.len() && frame_midi[j].is_none() && j - i <= max_gap {
+                j += 1;
+            }
+            if j < frame_midi.len() && j - i <= max_gap {
+                if let Some(next_m) = frame_midi[j] {
+                    if (next_m - prev_m).abs() <= 0.65 {
+                        let fill = 0.5 * (prev_m + next_m);
+                        for slot in &mut frame_midi[i..j] {
+                            *slot = Some(fill);
+                        }
+                    }
+                }
+            }
+            i = j.max(i + 1);
+        }
+    }
+
+    /// 3-frame median smoothing to suppress isolated octave-error spikes.
+    fn median_smooth_midi(frame_midi: &[Option<f32>]) -> Vec<Option<f32>> {
+        let n = frame_midi.len();
+        if n < 3 {
+            return frame_midi.to_vec();
+        }
+        let mut out = frame_midi.to_vec();
+        for i in 1..(n - 1) {
+            if let (Some(a), Some(b), Some(c)) =
+                (frame_midi[i - 1], frame_midi[i], frame_midi[i + 1])
+            {
+                let mut triple = [a, b, c];
+                triple.sort_by(f32::total_cmp);
+                out[i] = Some(triple[1]);
+            }
+        }
+        out
+    }
+
+    /// Transcribe vocal audio to raw melodic notes using explicit sensitivity controls.
+    pub fn transcribe_with_sensitivity(
+        &self,
+        clip: &PreparedClip,
+        cfg: &ModelConfig,
+        sensitivity: TranscriptionSensitivity,
+        cancel: &AtomicBool,
+    ) -> Result<TranscriptionOutput> {
+        self.self_check(cfg)?;
+        let audio = &clip.analysis_mono_16k;
+        if audio.len() < Self::WIN + Self::MAX_LAG {
+            return Err(HumfolioError::new(
+                ErrorCode::NoVoice,
+                "audio too short for pitch analysis",
+            ));
+        }
+
+        let mut frame_f0_hz = Vec::new();
+        let mut frame_midi: Vec<Option<f32>> = Vec::new();
+        let mut frame_rms: Vec<f32> = Vec::new();
+
+        for w in audio.windows(Self::WIN + Self::MAX_LAG).step_by(Self::HOP) {
+            if cancel.load(Ordering::Relaxed) {
+                return Err(HumfolioError::new(
+                    ErrorCode::InvalidTransition,
+                    "transcription cancelled",
+                ));
+            }
+            let rms = (w[..Self::WIN]
+                .iter()
+                .map(|&s| f64::from(s) * f64::from(s))
+                .sum::<f64>()
+                / Self::WIN as f64)
+                .sqrt() as f32;
+            frame_rms.push(rms);
+            if let Some(hz) = Self::yin_f0_hz_with_sensitivity(w, sensitivity) {
+                frame_f0_hz.push(hz);
+                frame_midi.push(Some(Self::hz_to_midi(hz)));
+            } else {
+                frame_f0_hz.push(0.0);
+                frame_midi.push(None);
+            }
+        }
+
+        // Clean isolated spikes and tiny consonant gaps before note segmentation
+        Self::bridge_short_gaps(&mut frame_midi, sensitivity.gap_bridge_frames());
+        let smoothed_midi = Self::median_smooth_midi(&frame_midi);
+
+        // Segment contiguous voiced frames with pitch stability and energy re-onset dip detection
+        let mut raw_notes = Vec::new();
+        let hop_sec = Self::HOP as f64 / Self::FS as f64;
+        let min_note_frames = sensitivity.min_note_frames();
+        let pitch_change = sensitivity.pitch_change_st();
+        let mut i = 0usize;
+        let mut note_seq = 1usize;
+        let mut prev_note_pitch: Option<u8> = None;
+
+        while i < smoothed_midi.len() {
+            let Some(start_m) = smoothed_midi[i] else {
+                i += 1;
+                continue;
+            };
+            let start_idx = i;
+            let mut pitches = vec![start_m];
+            let mut anchor_midi = start_m.round();
+            let mut prev_rms = frame_rms[i];
+            i += 1;
+
+            while i < smoothed_midi.len() {
+                let Some(m) = smoothed_midi[i] else {
+                    break;
+                };
+                if (m - anchor_midi).abs() > pitch_change {
+                    break;
+                }
+                // Re-attack energy jump splits repeated same-pitch syllables (`02 §7.2`)
+                if i >= start_idx + min_note_frames
+                    && prev_rms > 1e-4
+                    && frame_rms[i] > prev_rms * 2.1
+                    && frame_rms[i - 1] < frame_rms[start_idx] * 0.45
+                {
+                    break;
+                }
+                pitches.push(m);
+                let mut sorted = pitches.clone();
+                sorted.sort_by(f32::total_cmp);
+                anchor_midi = sorted[sorted.len() / 2].round();
+                prev_rms = frame_rms[i];
+                i += 1;
+            }
+
+            let len_hops = i - start_idx;
+            if len_hops >= min_note_frames {
+                // Trim first/last glide frame on sustained notes so portamento does not bend pitch
+                let core = if pitches.len() >= 8 {
+                    &pitches[1..pitches.len() - 1]
+                } else {
+                    &pitches[..]
+                };
+                let mut sorted = core.to_vec();
+                sorted.sort_by(f32::total_cmp);
+                let med_pitch = sorted[sorted.len() / 2];
+                let midi_u8 = med_pitch.round().clamp(0.0, 127.0) as u8;
+
+                // Estimate intra-note pitch instability & octave jump doubt tags
+                let var = core
+                    .iter()
+                    .map(|&p| (p - med_pitch) * (p - med_pitch))
+                    .sum::<f32>()
+                    / core.len().max(1) as f32;
+                let std_st = var.sqrt();
+                let mut doubt_reasons = Vec::new();
+                if std_st > 0.35 {
+                    doubt_reasons.push(DoubtReason::PitchUnstable);
+                }
+                if let Some(prev_p) = prev_note_pitch {
+                    if prev_p.abs_diff(midi_u8) >= 11 && len_hops < 12 {
+                        doubt_reasons.push(DoubtReason::OctaveJump);
+                    }
+                }
+
+                let start_sec = start_idx as f64 * hop_sec;
+                let end_sec = i as f64 * hop_sec;
+                // Map back to 48 kHz project zero by adding trimmed leading silence (`I-02`)
+                let (start_frame, _) = clip
+                    .source_clip
+                    .map_model_time(clip.trimmed_leading_silence_frames, start_sec)?;
+                let (end_frame, _) = clip
+                    .source_clip
+                    .map_model_time(clip.trimmed_leading_silence_frames, end_sec)?;
+                if end_frame > start_frame {
+                    raw_notes.push(RawNote {
+                        event_id: format!("raw_{note_seq}"),
+                        start_frame,
+                        end_frame: end_frame.min(clip.source_clip.frame_count),
+                        midi_pitch: midi_u8,
+                        continuous_pitch: med_pitch,
+                        pitch_curve_ref: None,
+                        source: NoteSource::Model,
+                        doubt_reasons,
+                    });
+                    prev_note_pitch = Some(midi_u8);
+                    note_seq += 1;
+                }
+            }
+        }
+
+        if raw_notes.is_empty() {
+            return Err(HumfolioError::new(
+                ErrorCode::NoVoice,
+                "no sustained melodic notes extracted",
+            ));
+        }
+
+        Ok(TranscriptionOutput {
+            raw_notes,
+            backend_used: ExecutorBackend::LocalYinDsp,
+            frame_f0_hz,
+        })
     }
 }
 
@@ -258,127 +548,7 @@ impl Transcriber for LocalYinTranscriber {
         cfg: &ModelConfig,
         cancel: &AtomicBool,
     ) -> Result<TranscriptionOutput> {
-        self.self_check(cfg)?;
-        let audio = &clip.analysis_mono_16k;
-        if audio.len() < Self::WIN + Self::MAX_LAG {
-            return Err(HumfolioError::new(
-                ErrorCode::NoVoice,
-                "audio too short for pitch analysis",
-            ));
-        }
-
-        let mut frame_f0_hz = Vec::new();
-        let mut frame_midi: Vec<Option<f32>> = Vec::new();
-        let mut frame_rms: Vec<f32> = Vec::new();
-
-        for w in audio.windows(Self::WIN + Self::MAX_LAG).step_by(Self::HOP) {
-            if cancel.load(Ordering::Relaxed) {
-                return Err(HumfolioError::new(
-                    ErrorCode::InvalidTransition,
-                    "transcription cancelled",
-                ));
-            }
-            let rms = (w[..Self::WIN]
-                .iter()
-                .map(|&s| f64::from(s) * f64::from(s))
-                .sum::<f64>()
-                / Self::WIN as f64)
-                .sqrt() as f32;
-            frame_rms.push(rms);
-            if let Some(hz) = Self::yin_f0_hz(w) {
-                frame_f0_hz.push(hz);
-                frame_midi.push(Some(Self::hz_to_midi(hz)));
-            } else {
-                frame_f0_hz.push(0.0);
-                frame_midi.push(None);
-            }
-        }
-
-        // Segment contiguous voiced frames with pitch stability (+/- 0.55 st) and energy re-onset dip detection
-        let mut raw_notes = Vec::new();
-        let hop_sec = Self::HOP as f64 / Self::FS as f64;
-        let min_note_frames = 5usize; // 50 ms minimum note
-        let mut i = 0usize;
-        let mut note_seq = 1usize;
-
-        while i < frame_midi.len() {
-            let Some(start_m) = frame_midi[i] else {
-                i += 1;
-                continue;
-            };
-            let start_idx = i;
-            let mut pitches = vec![start_m];
-            let mut anchor_midi = start_m.round();
-            let mut prev_rms = frame_rms[i];
-            i += 1;
-
-            while i < frame_midi.len() {
-                let Some(m) = frame_midi[i] else {
-                    break;
-                };
-                // Pitch change > 0.65 semitones starts a new note
-                if (m - anchor_midi).abs() > 0.65 {
-                    break;
-                }
-                // Re-attack energy jump (> 1.8x after an energy valley) splits repeated same-pitch notes (`02 §7.2`)
-                if i >= start_idx + min_note_frames
-                    && prev_rms > 1e-4
-                    && frame_rms[i] > prev_rms * 2.1
-                    && frame_rms[i - 1] < frame_rms[start_idx] * 0.45
-                {
-                    break;
-                }
-                pitches.push(m);
-                let mut sorted = pitches.clone();
-                sorted.sort_by(f32::total_cmp);
-                anchor_midi = sorted[sorted.len() / 2].round();
-                prev_rms = frame_rms[i];
-                i += 1;
-            }
-
-            let len_hops = i - start_idx;
-            if len_hops >= min_note_frames {
-                let mut sorted = pitches.clone();
-                sorted.sort_by(f32::total_cmp);
-                let med_pitch = sorted[sorted.len() / 2];
-                let midi_u8 = med_pitch.round().clamp(0.0, 127.0) as u8;
-                let start_sec = start_idx as f64 * hop_sec;
-                let end_sec = i as f64 * hop_sec;
-                // Map back to 48 kHz project zero by adding trimmed leading silence (`I-02`)
-                let (start_frame, _) = clip
-                    .source_clip
-                    .map_model_time(clip.trimmed_leading_silence_frames, start_sec)?;
-                let (end_frame, _) = clip
-                    .source_clip
-                    .map_model_time(clip.trimmed_leading_silence_frames, end_sec)?;
-                if end_frame > start_frame {
-                    raw_notes.push(RawNote {
-                        event_id: format!("raw_{note_seq}"),
-                        start_frame,
-                        end_frame: end_frame.min(clip.source_clip.frame_count),
-                        midi_pitch: midi_u8,
-                        continuous_pitch: med_pitch,
-                        pitch_curve_ref: None,
-                        source: NoteSource::Model,
-                        doubt_reasons: Vec::new(),
-                    });
-                    note_seq += 1;
-                }
-            }
-        }
-
-        if raw_notes.is_empty() {
-            return Err(HumfolioError::new(
-                ErrorCode::NoVoice,
-                "no sustained melodic notes extracted",
-            ));
-        }
-
-        Ok(TranscriptionOutput {
-            raw_notes,
-            backend_used: ExecutorBackend::LocalYinDsp,
-            frame_f0_hz,
-        })
+        self.transcribe_with_sensitivity(clip, cfg, TranscriptionSensitivity::Balanced, cancel)
     }
 }
 

@@ -284,6 +284,37 @@ pub fn render_pitch_roll_svg(
     width: usize,
     height: usize,
 ) -> String {
+    render_pitch_roll_svg_with_playhead(
+        notes,
+        meter,
+        pickup_ticks,
+        key_sig,
+        show_note_names,
+        selected_event_id,
+        visible_tick_range,
+        width,
+        height,
+        None,
+    )
+}
+
+/// Render visible-window PitchRoll SVG with an optional single-layer playhead cursor line (`02 §2.2`).
+#[expect(
+    clippy::too_many_arguments,
+    reason = "the pitch-roll renderer mirrors the score view options contract"
+)]
+pub fn render_pitch_roll_svg_with_playhead(
+    notes: &[ScoreNote],
+    meter: Meter,
+    pickup_ticks: u64,
+    key_sig: KeySignature,
+    show_note_names: bool,
+    selected_event_id: Option<&str>,
+    visible_tick_range: (u64, u64),
+    width: usize,
+    height: usize,
+    playhead_tick: Option<u64>,
+) -> String {
     let (v_start, v_end) = visible_tick_range;
     let span = v_end.saturating_sub(v_start).max(meter.bar_ticks()) as f64;
     let min_p = notes
@@ -356,12 +387,34 @@ pub fn render_pitch_roll_svg(
         );
         if show_note_names {
             let label = key_sig.spell_pitch(n.pitch);
+            let est_w = (label.len() as f64) * 6.2 + 6.0;
+            if bw >= est_w {
+                let _ = writeln!(
+                    svg,
+                    r##"<text x="{:.1}" y="{:.1}" font-family="sans-serif" font-size="10" fill="#ffffff">{}</text>"##,
+                    x0 + 4.0,
+                    y + (row_h * 0.62).max(9.0),
+                    xml_escape(&label)
+                );
+            } else if is_selected || bw >= 10.0 {
+                // Narrow note bar: place dark label above bar so it stays readable against #f8fafc
+                let ty = (y - 2.0).max(9.0);
+                let _ = writeln!(
+                    svg,
+                    r##"<text x="{:.1}" y="{ty:.1}" font-family="sans-serif" font-size="9" font-weight="600" fill="#334155">{}</text>"##,
+                    x0,
+                    xml_escape(&label)
+                );
+            }
+        }
+    }
+
+    if let Some(tick) = playhead_tick {
+        if tick >= v_start && tick <= v_end {
+            let px = ((tick - v_start) as f64 / span) * (width as f64);
             let _ = writeln!(
                 svg,
-                r##"<text x="{:.1}" y="{:.1}" font-family="sans-serif" font-size="10" fill="#ffffff">{}</text>"##,
-                x0 + 4.0,
-                y + (row_h * 0.62).max(9.0),
-                xml_escape(&label)
+                r##"<line id="playhead" x1="{px:.1}" y1="0" x2="{px:.1}" y2="{height}" stroke="#dc2626" stroke-width="2" pointer-events="none"/>"##
             );
         }
     }

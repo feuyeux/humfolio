@@ -98,7 +98,7 @@ impl AppController {
                     beat_map,
                     None,
                     1,
-                    None,
+                    self.active_sf2.as_deref(),
                     None,
                 )?;
                 encode_wav_24bit_stereo(&pcm)?
@@ -119,7 +119,7 @@ impl AppController {
                     beat_map,
                     vocal.map(|v| v.0),
                     vocal.map_or(1, |v| v.1),
-                    None,
+                    self.active_sf2.as_deref(),
                     None,
                 )?;
                 encode_wav_24bit_stereo(&pcm)?

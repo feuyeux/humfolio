@@ -667,6 +667,55 @@ impl BeatMap {
 pub enum Style {
     PianoBallad,
     LightPop,
+    AcousticGuitar,
+    WarmStrings,
+}
+
+impl Style {
+    pub const ALL: [Self; 4] = [
+        Self::PianoBallad,
+        Self::LightPop,
+        Self::AcousticGuitar,
+        Self::WarmStrings,
+    ];
+}
+
+/// Arrangement rhythmic texture density (`Sparse` / `Balanced` / `Full`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ArrangeDensity {
+    Sparse,
+    #[default]
+    Balanced,
+    Full,
+}
+
+impl ArrangeDensity {
+    pub const ALL: [Self; 3] = [Self::Sparse, Self::Balanced, Self::Full];
+}
+
+/// Audition-only instrument timbre for the locked lead `Melody` guide (`I-05`: never exported in pure backing).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum LeadTimbre {
+    #[default]
+    Piano,
+    ElectricPiano,
+    Strings,
+    Flute,
+}
+
+impl LeadTimbre {
+    pub const ALL: [Self; 4] = [Self::Piano, Self::ElectricPiano, Self::Strings, Self::Flute];
+
+    pub const fn gm_program(self) -> u8 {
+        match self {
+            Self::Piano => 0,
+            Self::ElectricPiano => 4,
+            Self::Strings => 48,
+            Self::Flute => 73,
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -753,6 +802,8 @@ pub enum TrackRole {
     MelodyGuide,
     Piano,
     Keyboard,
+    Guitar,
+    Strings,
     Bass,
     Drums,
 }
@@ -769,6 +820,8 @@ impl TrackRole {
             Self::Piano => 1,
             Self::Keyboard => 2,
             Self::Bass => 3,
+            Self::Guitar => 4,
+            Self::Strings => 5,
             Self::Drums => 9, // GM percussion channel 10 (0-indexed 9)
         }
     }
@@ -778,6 +831,8 @@ impl TrackRole {
             Self::MelodyGuide => 0, // Acoustic Grand Piano
             Self::Piano => 0,       // Acoustic Grand Piano
             Self::Keyboard => 4,    // Electric Piano 1
+            Self::Guitar => 25,     // Acoustic Guitar (steel)
+            Self::Strings => 48,    // String Ensemble 1
             Self::Bass => 33,       // Electric Bass (finger)
             Self::Drums => 0,
         }

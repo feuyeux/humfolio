@@ -25,11 +25,11 @@ pub use edit::{DraftEditor, EditOp, EditResult, OverlapResolution};
 pub use error::{ErrorCode, HumfolioError, Result};
 pub use i18n::{resolve_locale, truncate_graphemes, Locale, MessageCatalog};
 pub use model::{
-    Arrangement, ArrangementTrack, BeatAnchor, BeatMap, BeatMapQuality, ChordQuality, ChordSlot,
-    ChordSymbol, DoubtReason, Draft, EditorSession, ExportFormat, ExportRecord, JobKind, JobRecord,
-    JobState, KeyMode, KeySignature, Melody, Meter, NoteSource, OriginKind, PlaybackMode, Project,
-    ProjectStatus, RawNote, ScoreNote, ScoreView, SourceClip, Style, TrackEvent, TrackRole,
-    UiPreferences,
+    ArrangeDensity, Arrangement, ArrangementTrack, BeatAnchor, BeatMap, BeatMapQuality,
+    ChordQuality, ChordSlot, ChordSymbol, DoubtReason, Draft, EditorSession, ExportFormat,
+    ExportRecord, JobKind, JobRecord, JobState, KeyMode, KeySignature, LeadTimbre, Melody, Meter,
+    NoteSource, OriginKind, PlaybackMode, Project, ProjectStatus, RawNote, ScoreNote, ScoreView,
+    SourceClip, Style, TrackEvent, TrackRole, UiPreferences,
 };
 pub use score_math::{
     build_measure_layout, merge_tied_fragments, split_note_at_bars, MeasureItem, ScoreFragment,

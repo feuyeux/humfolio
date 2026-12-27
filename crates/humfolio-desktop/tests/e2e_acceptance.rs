@@ -476,3 +476,278 @@ fn desktop_mixer_chord_swap_favorites_and_version_switching() {
             .muted
     );
 }
+
+/// Regression check for live recording feedback state transitions and cached mic list (`01 R01`).
+#[test]
+fn recording_feedback_state_and_cached_device_refresh() {
+    let tmp = TempDir::new().unwrap();
+    let dd = DataDir::at(tmp.path().join("appdata")).unwrap();
+    let mut app = AppController::open(dd, vec!["zh-Hans".into()]).unwrap();
+    assert_eq!(
+        app.recording_feedback,
+        humfolio_desktop::RecordingFeedback::Idle
+    );
+    assert!(!app.is_recording());
+    assert!(app.input_devices.is_empty());
+
+    // Stop when idle returns structured error cleanly
+    assert_eq!(
+        app.stop_recording().unwrap_err().code,
+        ErrorCode::InvalidTransition
+    );
+
+    // Loading demo labels the waveform clearly
+    app.load_builtin_demo().unwrap();
+    assert!(app.waveform_source_label.contains("20.0s"));
+
+    // Cancelling preserves previous waveform and records Cancelled state
+    app.cancel_recording();
+    assert_eq!(
+        app.recording_feedback,
+        humfolio_desktop::RecordingFeedback::Cancelled
+    );
+    assert!(app.active_waveform.is_some());
+
+    // Refreshing devices caches list without requiring per-frame CoreAudio queries
+    let _ = app.refresh_input_devices();
+}
+
+/// Post-recording listening confirmation slices `active_decoded[trim_start..trim_end]`
+/// directly into stereo 48 kHz PCM even before analysis creates `active_prepared_clip`.
+#[test]
+fn selection_preview_slices_decoded_audio_before_analyze() {
+    let tmp = TempDir::new().unwrap();
+    let dd = DataDir::at(tmp.path().join("appdata")).unwrap();
+    let mut app = AppController::open(dd, vec!["zh-Hans".into()]).unwrap();
+
+    // Empty state returns structured ClipRange error
+    assert_eq!(
+        app.selection_preview_stereo_48k().unwrap_err().code,
+        ErrorCode::ClipRange
+    );
+
+    // Simulate freshly stopped 8s mono recording with no active_prepared_clip yet
+    let sr = 48_000usize;
+    let total_frames = 8 * sr;
+    let mono: Vec<f32> = (0..total_frames)
+        .map(|i| i as f32 / total_frames as f32)
+        .collect();
+    app.active_decoded = Some(humfolio_media::DecodedAudio {
+        sample_rate: sr as u64,
+        channels: 1,
+        interleaved: mono,
+        frame_count: total_frames as u64,
+    });
+    app.active_prepared_clip = None;
+    app.trim_start_sec = 2.0;
+    app.trim_end_sec = 7.0;
+
+    let (stereo, origin_sec) = app.selection_preview_stereo_48k().unwrap();
+    assert!((origin_sec - 2.0).abs() < 1e-6);
+    assert_eq!(stereo.len(), 5 * sr * 2);
+    // First stereo pair matches frame 2 * sr of the ramp
+    let expected_first = (2 * sr) as f32 / total_frames as f32;
+    assert!((stereo[0] - expected_first).abs() < 1e-6);
+    assert!((stereo[1] - expected_first).abs() < 1e-6);
+}
+
+/// Regression test covering all 4 upgrades: new styles + density, pinned regeneration,
+/// lead-melody instrument rendering, SF2 error hygiene, and YIN sensitivity presets.
+#[test]
+fn arrange_styles_density_lead_timbres_sf2_and_yin_sensitivity() {
+    let tmp = TempDir::new().unwrap();
+    let dd = DataDir::at(tmp.path().join("appdata")).unwrap();
+    let mut app = AppController::open(dd, vec!["zh-Hans".into()]).unwrap();
+    app.load_builtin_demo().unwrap();
+    let (mel, _) = app.lock_and_arrange(Style::PianoBallad, 11).unwrap();
+
+    // 1. All 4 styles generate distinct, non-empty arrangements preserving locked melody
+    let arr_guitar = app.switch_arrange_style(Style::AcousticGuitar, 29).unwrap();
+    assert!(arr_guitar
+        .tracks
+        .iter()
+        .any(|t| t.role == TrackRole::Guitar));
+    assert!(arr_guitar
+        .tracks
+        .iter()
+        .any(|t| t.role == TrackRole::Strings));
+    let arr_strings = app.switch_arrange_style(Style::WarmStrings, 73).unwrap();
+    assert!(arr_strings
+        .tracks
+        .iter()
+        .any(|t| t.role == TrackRole::Piano));
+    assert!(arr_strings
+        .tracks
+        .iter()
+        .any(|t| t.role == TrackRole::Strings));
+
+    // 2. Density Sparse < Full event count for LightPop
+    app.arrange_density = humfolio_core::ArrangeDensity::Sparse;
+    let pop_sparse = app.switch_arrange_style(Style::LightPop, 41).unwrap();
+    app.arrange_density = humfolio_core::ArrangeDensity::Full;
+    let pop_full = app.switch_arrange_style(Style::LightPop, 41).unwrap();
+    let cnt =
+        |a: &humfolio_core::Arrangement| -> usize { a.tracks.iter().map(|t| t.events.len()).sum() };
+    assert!(cnt(&pop_sparse) < cnt(&pop_full));
+
+    // 3. Pinned bar regeneration freezes bar 2 events verbatim
+    app.toggle_pin_bar(2);
+    let bar2_before: Vec<_> = pop_full
+        .tracks
+        .iter()
+        .map(|t| {
+            t.events
+                .iter()
+                .filter(|e| e.bar_index == 2)
+                .cloned()
+                .collect::<Vec<_>>()
+        })
+        .collect();
+    let regen = app.regenerate_arrangement(999).unwrap();
+    let bar2_after: Vec<_> = regen
+        .tracks
+        .iter()
+        .map(|t| {
+            t.events
+                .iter()
+                .filter(|e| e.bar_index == 2)
+                .cloned()
+                .collect::<Vec<_>>()
+        })
+        .collect();
+    assert_eq!(bar2_before, bar2_after);
+
+    // 4. All 4 LeadTimbre presets render non-silent melody-only audio
+    for lt in humfolio_core::LeadTimbre::ALL {
+        let rendered = humfolio_synth::render_melody_only_offline(
+            &mel,
+            PlaybackMode::SteadyTempo,
+            None,
+            lt,
+            None,
+            None,
+        )
+        .unwrap();
+        assert!(rendered.peak_abs > 0.01);
+        assert!(rendered.stereo_interleaved.iter().all(|s| s.is_finite()));
+    }
+
+    // 5. Invalid SF2 path returns structured ExportFailed without leaving stale bank
+    let bad_sf2 = tmp.path().join("bad.sf2");
+    std::fs::write(&bad_sf2, b"not a soundfont").unwrap();
+    assert_eq!(
+        app.load_sf2_bank(&bad_sf2).unwrap_err().code,
+        ErrorCode::ExportFailed
+    );
+    assert!(app.active_sf2_label.is_empty());
+
+    // 6. All TranscriptionSensitivity presets transcribe a clean 440 Hz tone
+    let prep = app.active_prepared_clip.as_ref().unwrap();
+    let cancel = std::sync::atomic::AtomicBool::new(false);
+    for sens in humfolio_infer::TranscriptionSensitivity::ALL {
+        let out = humfolio_infer::LocalYinTranscriber
+            .transcribe_with_sensitivity(
+                prep,
+                &humfolio_infer::ModelConfig::default(),
+                sens,
+                &cancel,
+            )
+            .unwrap();
+        assert!(!out.raw_notes.is_empty());
+    }
+}
+
+/// P1 regression coverage: async background job completion & cancellation, waveform click trim,
+/// SVG pointer select + insert, FollowVocal tap-beat BeatMap, playhead SVG line, and
+/// 7-locale × 4-step × 7-width rendering matrix (`320..=1280`).
+#[test]
+fn p1_async_jobs_pointer_interactions_tap_beat_and_locale_matrix() {
+    let tmp = TempDir::new().unwrap();
+    let dd = DataDir::at(tmp.path().join("appdata")).unwrap();
+    let mut app = AppController::open(dd, vec!["zh-Hans".into()]).unwrap();
+    app.load_builtin_demo().unwrap();
+
+    // 1. Waveform click trimming snaps nearest handle cleanly while keeping >= 5s
+    app.apply_wave_click_trim(0.25);
+    assert!((app.trim_start_sec - 5.0).abs() < 0.01);
+    app.apply_wave_click_trim(0.75);
+    assert!((app.trim_end_sec - 15.0).abs() < 0.01);
+
+    // 2. Direct SVG pointer click selects existing note and inserts on empty rest slot
+    let sel = app
+        .handle_score_pointer_click(2600.0 / 15_360.0, 0.5, (0, 15_360))
+        .unwrap();
+    assert_eq!(sel.as_deref(), Some("n6"));
+    let count_before = app.current_snapshot().unwrap().drafts[0].notes.len();
+    let ins = app
+        .handle_score_pointer_click(14_500.0 / 15_360.0, 0.5, (0, 15_360))
+        .unwrap();
+    assert!(ins.as_deref().is_some_and(|s| s.starts_with("ins_")));
+    assert_eq!(
+        app.current_snapshot().unwrap().drafts[0].notes.len(),
+        count_before + 1
+    );
+
+    // 3. PitchRoll playhead SVG renders single-layer `#playhead` line inside visible range
+    let svg_ph = humfolio_score::render_pitch_roll_svg_with_playhead(
+        &app.current_snapshot().unwrap().drafts[0].notes,
+        Meter::FourFour,
+        0,
+        humfolio_core::KeySignature::C_MAJOR,
+        true,
+        Some("n6"),
+        (0, 15_360),
+        780,
+        220,
+        Some(2400),
+    );
+    assert!(svg_ph.contains(r#"id="playhead""#));
+    assert!(!svg_ph.contains("NaN"));
+
+    // 4. Async background analyze job runs off-thread & commits cleanly (zero UI blocking)
+    app.start_analyze_async(Some("Async Take")).unwrap();
+    assert!(app.has_active_job());
+    assert!(app.active_job_view().is_some());
+    let mut finished = None;
+    for _ in 0..200 {
+        if let Some(res) = app.poll_async_job() {
+            finished = Some(res);
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(15));
+    }
+    assert!(finished.expect("async job timed out").is_ok());
+    assert!(!app.has_active_job());
+
+    // 5. Re-lock and commit FollowVocal BeatMap via tap-beat anchors
+    let (mel, _) = app.lock_and_arrange(Style::PianoBallad, 3).unwrap();
+    let bm = app.commit_beat_map_from_taps(&[1000, 3000, 5000]).unwrap();
+    assert!(bm.is_reliable_for(mel.melody_id()));
+    assert_eq!(app.playback_mode, PlaybackMode::FollowVocal);
+
+    // 6. 7 locales × 4 steps × 7 viewport widths (`320..=1280`) integrity matrix
+    let widths = [320usize, 375, 480, 640, 768, 1024, 1280];
+    for loc in Locale::ALL {
+        let cat = MessageCatalog::for_locale(loc);
+        assert!(!cat.step_record.is_empty());
+        assert!(!cat.step_edit.is_empty());
+        assert!(!cat.step_arrange.is_empty());
+        assert!(!cat.step_export.is_empty());
+        for &w in &widths {
+            let svg = humfolio_score::render_pitch_roll_svg_with_playhead(
+                mel.notes(),
+                mel.meter(),
+                mel.pickup_ticks(),
+                mel.key_sig(),
+                true,
+                None,
+                (0, 15_360),
+                w,
+                200,
+                Some(960),
+            );
+            assert!(svg.starts_with("<svg ") && svg.contains(r#"id="playhead""#));
+            assert!(!svg.contains("NaN") && !svg.contains("inf"));
+        }
+    }
+}

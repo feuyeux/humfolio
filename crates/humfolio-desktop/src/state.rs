@@ -6,7 +6,7 @@
 //! 3. `ProjectService` (authoritative project/clip/draft/melody/arrangement/export transactions)
 
 use std::collections::BTreeSet;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use humfolio_audio::{
@@ -14,17 +14,23 @@ use humfolio_audio::{
     AudioPlayer, AudioRecorder, AuditionSource, TransportClock,
 };
 use humfolio_core::{
-    resolve_locale, Arrangement, Draft, EditorSession, ErrorCode, HumfolioError, Locale, Melody,
-    MessageCatalog, Meter, PlaybackMode, Project, Result, ScoreNote, ScoreView, Style,
-    UiPreferences, SAMPLE_RATE,
+    resolve_locale, ArrangeDensity, Arrangement, Draft, EditorSession, ErrorCode, HumfolioError,
+    LeadTimbre, Locale, Melody, MessageCatalog, Meter, PlaybackMode, Project, Result, ScoreNote,
+    ScoreView, Style, UiPreferences, SAMPLE_RATE,
 };
-use humfolio_infer::{LocalYinTranscriber, SubprocessWorkerClient, WorkerSupervisor};
+use humfolio_infer::{
+    LocalYinTranscriber, SubprocessWorkerClient, TranscriptionSensitivity, WorkerSupervisor,
+};
 use humfolio_media::{build_waveform_summary, DecodedAudio, PreparedClip, WaveformSummary};
 use humfolio_project::{DataDir, ProjectService, ProjectSnapshot};
-use humfolio_score::{render_pitch_roll_svg, render_staff_svg};
-use humfolio_synth::{render_arrangement_offline, MixBusMode};
+use humfolio_score::{render_pitch_roll_svg_with_playhead, render_staff_svg};
+use humfolio_synth::{
+    render_arrangement_offline, render_arrangement_offline_with_lead, render_melody_only_offline,
+    MixBusMode, Sf2Bank,
+};
 use serde::{Deserialize, Serialize};
 
+use crate::async_job::ActiveAsyncJob;
 use crate::workflow::mono_or_stereo_to_stereo;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -33,6 +39,35 @@ pub enum StepPage {
     Edit,
     Arrange,
     Export,
+}
+
+/// Persistent recording outcome shown directly inside the Record card so the user always sees
+/// whether audio was actually captured, how long it is, and why a take failed or was silent.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub enum RecordingFeedback {
+    #[default]
+    Idle,
+    Recording,
+    CapturedReady {
+        dur_sec: f64,
+        peak_rms: f32,
+        device_name: String,
+    },
+    CapturedTooShort {
+        dur_sec: f64,
+        peak_rms: f32,
+        device_name: String,
+    },
+    CapturedSilent {
+        dur_sec: f64,
+        device_name: String,
+    },
+    CaptureEmpty {
+        device_name: String,
+        stream_error: Option<String>,
+    },
+    Cancelled,
+    Failed(String),
 }
 
 /// Privacy-safe user-previewable diagnostic export (`01 R12 / I-09`):
@@ -73,6 +108,11 @@ pub struct AppController {
     pub active_prepared_clip: Option<PreparedClip>,
     pub playback_mode: PlaybackMode,
     pub active_style: Style,
+    pub arrange_density: ArrangeDensity,
+    pub lead_timbre: LeadTimbre,
+    pub transcription_sensitivity: TranscriptionSensitivity,
+    pub(crate) active_sf2: Option<Arc<Sf2Bank>>,
+    pub active_sf2_label: String,
     pub audition_source: AuditionSource,
     pub selected_bpm: u16,
     pub selected_meter: Meter,
@@ -82,17 +122,23 @@ pub struct AppController {
     pub selected_bar: u32,
     pub preroll_enabled: bool,
     pub selected_input_device: Option<String>,
+    pub input_devices: Vec<AudioDeviceInfo>,
+    pub recording_feedback: RecordingFeedback,
+    pub waveform_source_label: String,
     pub recent_errors: Vec<ErrorCode>,
     pub last_error: Option<HumfolioError>,
     pub(crate) player: Option<AudioPlayer>,
     pub(crate) recorder: Option<AudioRecorder>,
+    pub(crate) playback_origin_sec: f64,
     pub(crate) worker: WorkerSupervisor,
     pub(crate) subprocess_worker: Option<SubprocessWorkerClient>,
+    pub(crate) active_job: Option<ActiveAsyncJob>,
 }
 
 impl AppController {
     pub fn open(data_dir: DataDir, os_locales: Vec<String>) -> Result<Self> {
         let prefs = data_dir.load_ui_preferences();
+        let (active_sf2, active_sf2_label) = discover_local_sf2(&data_dir);
         let (service, _sweep) = ProjectService::open(data_dir)?;
         Ok(Self {
             service,
@@ -110,6 +156,11 @@ impl AppController {
             active_prepared_clip: None,
             playback_mode: PlaybackMode::SteadyTempo,
             active_style: Style::PianoBallad,
+            arrange_density: ArrangeDensity::Balanced,
+            lead_timbre: LeadTimbre::Piano,
+            transcription_sensitivity: TranscriptionSensitivity::Balanced,
+            active_sf2,
+            active_sf2_label,
             audition_source: AuditionSource::PianoGuide,
             selected_bpm: 96,
             selected_meter: Meter::FourFour,
@@ -119,12 +170,17 @@ impl AppController {
             selected_bar: 1,
             preroll_enabled: false,
             selected_input_device: None,
+            input_devices: Vec::new(),
+            recording_feedback: RecordingFeedback::Idle,
+            waveform_source_label: String::new(),
             recent_errors: Vec::new(),
             last_error: None,
             player: None,
             recorder: None,
+            playback_origin_sec: 0.0,
             worker: WorkerSupervisor::new(Arc::new(LocalYinTranscriber)),
             subprocess_worker: SubprocessWorkerClient::discover_sibling(),
+            active_job: None,
         })
     }
 
@@ -157,9 +213,15 @@ impl AppController {
     }
 
     pub fn playhead_sec(&self) -> f64 {
-        self.player
+        self.player.as_ref().map_or(0.0, |p| {
+            self.playback_origin_sec + p.current_frame_48k() as f64 / SAMPLE_RATE as f64
+        })
+    }
+
+    pub fn active_duration_sec(&self) -> f64 {
+        self.active_decoded
             .as_ref()
-            .map_or(0.0, |p| p.current_frame_48k() as f64 / SAMPLE_RATE as f64)
+            .map_or(20.0, |d| d.frame_count as f64 / SAMPLE_RATE as f64)
     }
 
     pub fn recording_level_rms(&self) -> f32 {
@@ -172,6 +234,52 @@ impl AppController {
         self.recorder
             .as_ref()
             .map_or(0.0, AudioRecorder::captured_duration_sec)
+    }
+
+    pub fn recording_wall_sec(&self) -> f64 {
+        self.recorder
+            .as_ref()
+            .map_or(0.0, AudioRecorder::wall_elapsed_sec)
+    }
+
+    pub fn recording_peak_rms(&self) -> f32 {
+        self.recorder
+            .as_ref()
+            .map_or(0.0, AudioRecorder::live_peak_rms)
+    }
+
+    pub fn recording_device_name(&self) -> String {
+        self.recorder
+            .as_ref()
+            .map(|r| r.device_name().to_string())
+            .or_else(|| self.selected_input_device.clone())
+            .unwrap_or_else(|| "Default Microphone".to_string())
+    }
+
+    pub fn recording_live_peaks(&self) -> Vec<(f32, f32)> {
+        self.recorder
+            .as_ref()
+            .map_or_else(Vec::new, AudioRecorder::live_waveform_peaks)
+    }
+
+    pub fn recording_stream_lost(&self) -> bool {
+        self.recorder
+            .as_ref()
+            .is_some_and(AudioRecorder::is_stream_lost)
+    }
+
+    pub fn recording_stream_error(&self) -> Option<String> {
+        self.recorder
+            .as_ref()
+            .and_then(AudioRecorder::last_stream_error)
+    }
+
+    /// Explicitly refresh cached audio input devices without querying CoreAudio on every render frame.
+    pub fn refresh_input_devices(&mut self) -> Result<usize> {
+        let devs = list_input_devices()?;
+        let count = devs.len();
+        self.input_devices = devs;
+        Ok(count)
     }
 
     pub fn record_error(&mut self, err: &HumfolioError) {
@@ -255,6 +363,11 @@ impl AppController {
     /// Start real microphone capture via CPAL (`01 R01` — permission requested ONLY here).
     pub fn start_recording(&mut self) -> Result<()> {
         self.stop_audio();
+        if self.input_devices.is_empty() {
+            if let Ok(devs) = list_input_devices() {
+                self.input_devices = devs;
+            }
+        }
         if self.preroll_enabled {
             let click_mono =
                 render_preroll_click_48k(self.selected_bpm, self.selected_meter.beats_per_bar());
@@ -267,9 +380,18 @@ impl AppController {
                 self.player = Some(p);
             }
         }
-        let rec = AudioRecorder::start(self.selected_input_device.as_deref())?;
-        self.recorder = Some(rec);
-        Ok(())
+        match AudioRecorder::start(self.selected_input_device.as_deref()) {
+            Ok(rec) => {
+                self.recording_feedback = RecordingFeedback::Recording;
+                self.recorder = Some(rec);
+                Ok(())
+            }
+            Err(err) => {
+                self.recording_feedback = RecordingFeedback::Failed(err.message.clone());
+                self.record_error(&err);
+                Err(err)
+            }
+        }
     }
 
     /// Stop recording, release microphone immediately, and load take for trimming (`01 R01`).
@@ -280,27 +402,66 @@ impl AppController {
         })?;
         let take = rec.stop_and_take();
         let dur_sec = take.frame_count as f64 / SAMPLE_RATE as f64;
+        if take.frame_count == 0 {
+            self.active_waveform = None;
+            self.waveform_source_label = "0.0s (no samples)".to_string();
+            self.recording_feedback = RecordingFeedback::CaptureEmpty {
+                device_name: take.device_name,
+                stream_error: take.stream_error,
+            };
+            let err = HumfolioError::new(
+                ErrorCode::MicDenied,
+                "no audio frames captured (0.0s); check microphone permission or input device",
+            );
+            self.record_error(&err);
+            return Err(err);
+        }
+
+        // Always update the visible waveform so the user sees what was actually recorded.
+        self.active_waveform = Some(build_waveform_summary(
+            &take.pcm_48k,
+            usize::from(take.channels),
+            120,
+        ));
+        self.waveform_source_label = format!("{} ({dur_sec:.1}s)", take.device_name);
+
         if take.frame_count < 5 * SAMPLE_RATE {
-            return Err(HumfolioError::new(
+            self.recording_feedback = RecordingFeedback::CapturedTooShort {
+                dur_sec,
+                peak_rms: take.peak_rms,
+                device_name: take.device_name,
+            };
+            let err = HumfolioError::new(
                 ErrorCode::ClipRange,
                 format!("recording too short ({dur_sec:.1}s < 5.0s minimum)"),
-            ));
+            );
+            self.record_error(&err);
+            return Err(err);
         }
+
         let decoded = DecodedAudio {
             sample_rate: SAMPLE_RATE,
             channels: take.channels,
             interleaved: take.pcm_48k,
             frame_count: take.frame_count,
         };
-        self.active_waveform = Some(build_waveform_summary(
-            &decoded.interleaved,
-            usize::from(decoded.channels),
-            120,
-        ));
         self.trim_start_sec = 0.0;
         self.trim_end_sec = dur_sec.min(120.0);
         self.active_decoded = Some(decoded);
+        self.active_prepared_clip = None;
         self.active_source_path = None;
+        if take.peak_rms < 0.003 {
+            self.recording_feedback = RecordingFeedback::CapturedSilent {
+                dur_sec,
+                device_name: take.device_name,
+            };
+        } else {
+            self.recording_feedback = RecordingFeedback::CapturedReady {
+                dur_sec,
+                peak_rms: take.peak_rms,
+                device_name: take.device_name,
+            };
+        }
         Ok(dur_sec)
     }
 
@@ -308,6 +469,7 @@ impl AppController {
     pub fn cancel_recording(&mut self) {
         self.stop_audio();
         self.recorder.take();
+        self.recording_feedback = RecordingFeedback::Cancelled;
     }
 
     pub fn list_input_devices(&self) -> Vec<AudioDeviceInfo> {
@@ -340,8 +502,176 @@ impl AppController {
         self.play_audible_preview(source)
     }
 
+    /// Slice the active decoded recording/import to `[trim_start_sec, trim_end_sec]` as stereo 48 kHz PCM.
+    pub fn selection_preview_stereo_48k(&self) -> Result<(Vec<f32>, f64)> {
+        let decoded = self.active_decoded.as_ref().ok_or_else(|| {
+            HumfolioError::new(
+                ErrorCode::ClipRange,
+                "no recording or imported audio loaded",
+            )
+        })?;
+        let ch = usize::from(decoded.channels.max(1));
+        let total_frames = decoded.interleaved.len() / ch;
+        let start_f = ((self.trim_start_sec.max(0.0) * SAMPLE_RATE as f64).round() as usize)
+            .min(total_frames);
+        let end_f =
+            ((self.trim_end_sec.max(0.0) * SAMPLE_RATE as f64).round() as usize).min(total_frames);
+        if end_f <= start_f {
+            return Err(HumfolioError::new(
+                ErrorCode::ClipRange,
+                "selected audio range is empty",
+            ));
+        }
+        let slice = &decoded.interleaved[start_f * ch..end_f * ch];
+        let stereo = mono_or_stereo_to_stereo(slice, decoded.channels);
+        let origin_sec = start_f as f64 / SAMPLE_RATE as f64;
+        Ok((stereo, origin_sec))
+    }
+
+    /// Play back the currently selected `[trim_start_sec, trim_end_sec]` segment for listening confirmation.
+    pub fn play_selection_preview(&mut self) -> Result<()> {
+        self.stop_audio();
+        let (stereo, origin_sec) = self.selection_preview_stereo_48k()?;
+        self.audition_source = AuditionSource::VocalRaw;
+        self.play_normal(AuditionSource::VocalRaw);
+        self.playback_origin_sec = origin_sec;
+        match AudioPlayer::start_stereo_48k(Arc::new(stereo), 0, None, None) {
+            Ok(player) => {
+                self.player = Some(player);
+                Ok(())
+            }
+            Err(err) => {
+                self.stop_audio();
+                self.record_error(&err);
+                Err(err)
+            }
+        }
+    }
+
+    /// Load a local `.sf2` SoundFont bank for both audition playback and WAV export.
+    pub fn load_sf2_bank(&mut self, path: &Path) -> Result<String> {
+        let bank = Sf2Bank::from_path(path)?;
+        let label = path
+            .file_name()
+            .and_then(|s| s.to_str())
+            .map_or_else(|| "Custom SoundFont.sf2".to_string(), str::to_string);
+        self.active_sf2 = Some(Arc::new(bank));
+        self.active_sf2_label = label.clone();
+        Ok(label)
+    }
+
+    /// Clear any loaded `.sf2` bank and revert to the upgraded built-in synthesizer.
+    pub fn clear_sf2_bank(&mut self) {
+        self.active_sf2 = None;
+        self.active_sf2_label.clear();
+    }
+
+    /// Select the next unconfirmed doubt note in the active draft (wrapping around).
+    pub fn select_next_doubt(&mut self) -> Option<String> {
+        let snap = self.current_snapshot().ok()?;
+        let did = snap.project.active_draft_id.as_deref()?;
+        let draft = snap.drafts.iter().find(|d| d.draft_id == did)?;
+        let doubts: Vec<&str> = draft
+            .notes
+            .iter()
+            .filter(|n| !n.doubt_reasons.is_empty() && !n.confirmed_doubt)
+            .map(|n| n.event_id.as_str())
+            .collect();
+        if doubts.is_empty() {
+            return None;
+        }
+        let next_idx = self
+            .session
+            .selected_event_id
+            .as_deref()
+            .and_then(|cur| doubts.iter().position(|&id| id == cur))
+            .map_or(0, |i| (i + 1) % doubts.len());
+        let chosen = doubts[next_idx].to_string();
+        self.session.selected_event_id = Some(chosen.clone());
+        self.multi_selected_ids.clear();
+        self.multi_selected_ids.insert(chosen.clone());
+        Some(chosen)
+    }
+
+    /// Mark every currently flagged doubt note in the active draft as confirmed.
+    pub fn confirm_all_doubts(&mut self) -> Result<usize> {
+        let snap = self.current_snapshot()?;
+        let did =
+            snap.project.active_draft_id.as_deref().ok_or_else(|| {
+                HumfolioError::new(ErrorCode::InvalidTransition, "no active draft")
+            })?;
+        let ids: Vec<String> = snap
+            .drafts
+            .iter()
+            .find(|d| d.draft_id == did)
+            .map(|d| {
+                d.notes
+                    .iter()
+                    .filter(|n| !n.doubt_reasons.is_empty() && !n.confirmed_doubt)
+                    .map(|n| n.event_id.clone())
+                    .collect()
+            })
+            .unwrap_or_default();
+        let count = ids.len();
+        for event_id in ids {
+            self.apply_edit(humfolio_core::EditOp::ConfirmDoubt { event_id })?;
+        }
+        Ok(count)
+    }
+
+    /// Audition ONLY the locked lead melody rendered with `self.lead_timbre` (never modifies backing export).
+    pub fn play_melody_only(&mut self) -> Result<()> {
+        self.stop_audio();
+        let snap = self.current_snapshot()?;
+        let mel = if let Some(mid) = snap.project.active_melody_id.as_deref() {
+            snap.melodies.iter().find(|m| m.melody_id() == mid).cloned()
+        } else if let Some(did) = snap.project.active_draft_id.as_deref() {
+            snap.drafts
+                .iter()
+                .find(|d| d.draft_id == did)
+                .and_then(|d| Melody::lock_from_draft(d, "audition".into(), 0, 0).ok())
+        } else {
+            None
+        }
+        .ok_or_else(|| {
+            HumfolioError::new(ErrorCode::InvalidTransition, "no melody ready to audition")
+        })?;
+        let bm = snap
+            .beat_maps
+            .iter()
+            .rev()
+            .find(|b| b.is_reliable_for(mel.melody_id()));
+        let rendered = render_melody_only_offline(
+            &mel,
+            self.playback_mode,
+            bm,
+            self.lead_timbre,
+            self.active_sf2.as_deref(),
+            None,
+        )?;
+        self.audition_source = AuditionSource::PianoGuide;
+        self.play_normal(AuditionSource::PianoGuide);
+        match AudioPlayer::start_stereo_48k(Arc::new(rendered.stereo_interleaved), 0, None, None) {
+            Ok(player) => {
+                self.player = Some(player);
+                Ok(())
+            }
+            Err(err) => {
+                self.stop_audio();
+                self.record_error(&err);
+                Err(err)
+            }
+        }
+    }
+
     /// Play audible preview through real CPAL `AudioPlayer` (stops prior playback cleanly).
     pub fn play_audible_preview(&mut self, source: AuditionSource) -> Result<()> {
+        if source == AuditionSource::VocalRaw
+            && (self.step == StepPage::Record || self.active_prepared_clip.is_none())
+            && self.active_decoded.is_some()
+        {
+            return self.play_selection_preview();
+        }
         self.stop_audio();
         self.audition_source = source;
         self.play_normal(source);
@@ -396,12 +726,17 @@ impl AppController {
                     AuditionSource::VocalWithBacking => MixBusMode::VocalMix,
                     _ => MixBusMode::GuideAudition,
                 };
-                let bm = snap.beat_maps.last();
+                let bm = snap
+                    .beat_maps
+                    .iter()
+                    .rev()
+                    .find(|b| b.is_reliable_for(mel.melody_id()))
+                    .or_else(|| snap.beat_maps.last());
                 let vocal = self
                     .active_prepared_clip
                     .as_ref()
                     .map(|p| (p.clip_pcm_48k.as_slice(), p.source_clip.channels));
-                let rendered = render_arrangement_offline(
+                let rendered = render_arrangement_offline_with_lead(
                     &mel,
                     &arr,
                     self.playback_mode,
@@ -413,8 +748,9 @@ impl AppController {
                         None
                     },
                     vocal.map_or(1, |v| v.1),
+                    self.active_sf2.as_deref(),
                     None,
-                    None,
+                    self.lead_timbre,
                 )?;
                 rendered.stereo_interleaved
             }
@@ -506,7 +842,7 @@ impl AppController {
             None,
             None,
             1,
-            None,
+            self.active_sf2.as_deref(),
             None,
         )?;
         let ch = self
@@ -528,6 +864,7 @@ impl AppController {
         if let Some(p) = self.player.take() {
             p.stop();
         }
+        self.playback_origin_sec = 0.0;
         self.clock.stop();
         self.session.playing = false;
         self.session.ab_comparing = false;
@@ -605,7 +942,7 @@ impl AppController {
         }
         if let Some(did) = snap.project.active_draft_id.as_deref() {
             if let Some(d) = snap.drafts.iter().find(|x| x.draft_id == did) {
-                return render_pitch_roll_svg(
+                return render_pitch_roll_svg_with_playhead(
                     &d.notes,
                     d.meter,
                     d.pickup_ticks,
@@ -615,6 +952,7 @@ impl AppController {
                     visible_tick_range,
                     780,
                     220,
+                    self.playhead_tick(),
                 );
             }
         }
@@ -627,4 +965,31 @@ impl AppController {
         self.session.ab_comparing = false;
         self.clock.start_normal(source, self.session.loop_range);
     }
+}
+
+fn discover_local_sf2(data_dir: &DataDir) -> (Option<Arc<Sf2Bank>>, String) {
+    let dir = data_dir.root().join("soundfonts");
+    let Ok(entries) = std::fs::read_dir(&dir) else {
+        return (None, String::new());
+    };
+    let mut paths: Vec<PathBuf> = entries
+        .filter_map(|e| e.ok().map(|x| x.path()))
+        .filter(|p| {
+            p.is_file()
+                && p.extension()
+                    .and_then(|e| e.to_str())
+                    .is_some_and(|e| e.eq_ignore_ascii_case("sf2"))
+        })
+        .collect();
+    paths.sort();
+    for path in paths {
+        if let Ok(bank) = Sf2Bank::from_path(&path) {
+            let label = path
+                .file_name()
+                .and_then(|s| s.to_str())
+                .map_or_else(|| "Local SoundFont.sf2".to_string(), str::to_string);
+            return (Some(Arc::new(bank)), label);
+        }
+    }
+    (None, String::new())
 }
