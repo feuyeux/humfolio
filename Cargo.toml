@@ -34,6 +34,7 @@ midly = "0.5.3"
 quick-xml = "0.37.5"
 svg2pdf = "0.13.0"
 dioxus = { version = "0.7.10", features = ["desktop"] }
+rfd = "0.17.2"
 humfolio-core = { path = "crates/humfolio-core" }
 humfolio-project = { path = "crates/humfolio-project" }
 humfolio-media = { path = "crates/humfolio-media" }
@@ -41,3 +42,34 @@ humfolio-infer = { path = "crates/humfolio-infer" }
 humfolio-audio = { path = "crates/humfolio-audio" }
 humfolio-synth = { path = "crates/humfolio-synth" }
 humfolio-score = { path = "crates/humfolio-score" }
+
+# Copy into Cargo.toml (or [workspace.lints] in a workspace)
+
+[workspace.lints.rust]
+unsafe_code = "warn"
+missing_debug_implementations = "warn"
+
+[workspace.lints.clippy]
+# Safety & explicitness
+undocumented_unsafe_blocks = "deny"
+allow_attributes = "warn"
+allow_attributes_without_reason = "deny"
+redundant_clone = "warn"
+
+# No panics in production paths (tests exempted via clippy.toml)
+unwrap_used = "deny"
+expect_used = "deny"
+panic = "deny"
+
+# Prevent silent lossy casts
+cast_possible_truncation = "warn"
+cast_precision_loss = "warn"
+cast_sign_loss = "warn"
+cast_lossless = "warn"
+
+# Readability, async safety & hygiene
+await_holding_lock = "deny"
+large_futures = "warn"
+fn_params_excessive_bools = "deny"
+dbg_macro = "deny"
+todo = "warn"
