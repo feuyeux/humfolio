@@ -1,0 +1,1098 @@
+<!doctype html>
+<html lang="zh-CN"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><meta name="referrer" content="no-referrer"><link rel="icon" href="data:,"><title>Humfolio</title>
+<style>
+:root{--purple:#6742df;--deep:#5030c3;--ink:#242331;--mute:#737283;--line:#e5e4ed;--wash:#f1edff;--paper:#fff;--green:#2b826e;--shadow:0 3px 9px #26204704,0 1px 3px #26204705}
+*{box-sizing:border-box} body{margin:0;color:var(--ink);background:#f7f7fb;font:14px/1.55 "PingFang SC","Microsoft YaHei",system-ui,sans-serif;-webkit-font-smoothing:antialiased}button,input,select{font:inherit;color:inherit}button,select{cursor:pointer}button{background:transparent;border:0;display:inline-flex;align-items:center;justify-content:center;gap:8px;padding:0;white-space:nowrap;font-weight:550;transition:background .15s,color .15s,border-color .15s,box-shadow .15s}button:disabled{cursor:default;opacity:.4}button:hover:not(:disabled){color:var(--deep)}:focus-visible{outline:3px solid #a48aff;outline-offset:3px}svg{display:block;flex:none}h1,h2,h3,p{margin:0}h1{font-size:29px;letter-spacing:-.9px;line-height:1.35;font-weight:700}h2{font-size:18px;letter-spacing:-.4px}h3{font-size:15px}.muted,small{color:var(--mute);font-weight:400}small,.small{font-size:12px}.sub{color:var(--mute);margin-top:6px}.row,.between,.group{display:flex;align-items:center;gap:12px}.between{justify-content:space-between}.group{gap:6px}.wrap{flex-wrap:wrap}.sp{flex:1}.stack{display:grid;gap:16px}.num{font-family:ui-monospace,SFMono-Regular,Consolas,monospace;letter-spacing:-.3px;font-variant-numeric:tabular-nums}.violet{color:var(--purple)}.green{color:var(--green)}.edge{border-top:1px solid var(--line);padding-top:16px;margin-top:16px}.line{background:var(--line);height:20px;width:1px;margin:0 5px}.truncate{min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;display:block}.narrow{min-width:0}
+header{height:74px;background:#fff;border-bottom:1px solid var(--line)}.shell{height:100%;margin:auto;max-width:1540px;padding:0 clamp(24px,4vw,70px);display:grid;grid-template-columns:1fr auto 1fr;align-items:center}.brand{display:flex;align-items:center;gap:10px;justify-self:start;font-size:22px;font-weight:750;letter-spacing:-1px}.brand svg{width:37px;height:37px}.actions{justify-self:end;display:flex;gap:17px;align-items:center}.steps{display:flex;align-items:center;gap:15px}.steps button{gap:8px;font-size:14px;color:#797888}.steps b{display:grid;place-items:center;border-radius:50%;background:#eeedf3;color:#898797;width:25px;height:25px;font:600 13px system-ui}.steps button.active{color:var(--purple);font-weight:650}.steps button.active b{background:var(--purple);color:white}.steps button.past b{color:var(--purple);background:var(--wash)}.steps button:disabled{opacity:.78}.steps i{height:1px;background:#dedde7;width:clamp(24px,3.4vw,55px)}
+main{max-width:1160px;width:calc(100% - 96px);margin:34px auto 48px}main.first{max-width:1040px}.heading{margin-bottom:22px}.tag{font-size:12px;font-weight:550;padding:3px 9px;background:var(--wash);border-radius:6px;color:var(--purple);display:inline-flex;align-items:center;gap:5px;white-space:nowrap}.tag.ok{background:#edf8f4;color:var(--green)}.tag.gold{background:#fff1de;color:#9b640b}.card{background:#fff;border:1px solid var(--line);border-radius:18px;box-shadow:var(--shadow);min-width:0}.pad{padding:23px 26px}.btn{height:39px;padding:0 15px;border:1px solid #dedde7;background:white;border-radius:10px;gap:7px}.btn:hover:not(:disabled),.icon:hover:not(:disabled){background:#f6f4fe;border-color:#cec5f8}.btn.strong,.primary{border-color:transparent;color:white;background:var(--purple);box-shadow:0 2px 4px #5733d31a}.primary{padding:0 25px;min-height:46px;font-size:15px;font-weight:600;border-radius:12px}.primary:hover:not(:disabled),.btn.strong:hover:not(:disabled){background:var(--deep);color:white}.soft{color:var(--purple);background:var(--wash);border-color:transparent}.icon{width:34px;height:34px;border-radius:9px;flex:none;color:#666476}.icon.on{background:var(--wash);color:var(--purple)}.danger{color:#c0424b}.full{width:100%}.inputs{display:grid;grid-template-columns:1fr 1fr;gap:18px;margin-bottom:21px}.pick{position:relative;text-align:left;overflow:hidden;justify-content:flex-start;padding:24px 26px;gap:19px;min-height:120px;white-space:normal}.pick:hover:not(:disabled),.pick.over{border-color:#b4a6fc;box-shadow:0 5px 12px #3720730b}.pick b{display:block;font-size:18px;font-weight:650;margin-bottom:4px}.pick small{font-size:13px}.tile{display:grid;place-items:center;width:60px;height:60px;flex:none;border-radius:18px;background:#efeaff;color:var(--purple)}.pick.import .tile{color:#217e72;background:#e0f5f0}.pick .arrow{color:#8b889d;margin-left:auto}.pick .motif{position:absolute;right:28px;bottom:6px;opacity:.12}
+.source{padding:24px 27px 20px}.cover{border-radius:12px;overflow:hidden;flex:none}.source .cover{width:54px;height:54px}.source .cover svg{height:100%;width:100%}.asset{gap:14px}.asset h2{max-width:54vw;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}.wave{position:relative;margin:21px 0 0;height:154px;cursor:crosshair;touch-action:none;user-select:none}.wave canvas{width:100%;height:calc(100% - 27px);top:0;position:absolute;left:0;border-radius:8px}.axis{position:absolute;bottom:0;width:100%;height:19px;color:#858496;font-size:11.5px;pointer-events:none}.axis span{position:absolute;transform:translateX(-50%)}.axis span:first-child{transform:none}.axis span:last-child{transform:translateX(-100%)}.marker,.needle{position:absolute;top:0;height:calc(100% - 27px);pointer-events:none}.marker{width:3px;background:var(--purple);cursor:ew-resize;pointer-events:auto;touch-action:none}.marker:before{content:'';position:absolute;inset:0 -9px}.marker:after{content:'';position:absolute;top:50%;left:50%;transform:translate(-50%,-50%);width:13px;height:32px;background:linear-gradient(90deg,transparent 44%,#fff 44% 55%,transparent 55%) center / 100% 13px no-repeat,var(--purple);border-radius:5px}.needle{background:#392562;width:1.5px;z-index:2}.needle:before{content:'';position:absolute;left:-4px;top:-4px;width:10px;height:10px;background:#392562;clip-path:polygon(0 0,100% 0,100% 54%,50% 100%,0 54%)}.transport{margin-top:18px}.player{gap:9px}.play{border-radius:50%;width:44px;height:44px;background:var(--purple);color:#fff;box-shadow:0 3px 8px #5633ca1c}.play:hover:not(:disabled){color:#fff;background:var(--deep)}.time{margin-left:8px;color:#434151;font-size:13px}.time em{font-style:normal;color:#9895a7}.meta{gap:18px;color:#5a5868;font-size:13px}.meta label{display:inline-flex;gap:7px;align-items:center}select,.field{height:36px;border:1px solid #dfdeea;background:#fff;border-radius:8px;padding:0 9px;max-width:100%}.field{width:100%}select{font-size:13px}.bpm{width:60px;text-align:center;padding:0 3px}.foot{margin-top:22px}.note{background:#faf9fe;border-radius:10px;padding:13px 16px;font-size:13px;color:#675e88}.warning{background:#fff6e7;color:#8c5c20;border-radius:12px;padding:12px 15px;margin-top:12px}.split{display:grid;grid-template-columns:minmax(0,1fr) 302px;gap:18px;align-items:start}.panel{padding:21px}.bar{padding:16px 20px;margin-bottom:18px}.bar .wave{height:80px;margin-top:15px}.bar .wave canvas,.bar .needle{height:100%}.bar .play{height:38px;width:38px}.bar .transport{margin-top:0}.seg{display:flex;background:#f1f0f6;padding:4px;gap:2px;border-radius:10px}.seg button{font-size:13px;border-radius:7px;padding:6px 13px;color:#716e83;min-height:32px;flex:1}.seg .on{color:var(--purple);background:white;box-shadow:0 1px 4px #25174419}.paper{padding:18px 21px 20px}.score{margin:16px 0 0;display:grid;grid-template-columns:repeat(4,minmax(0,1fr));gap:11px 0;max-height:385px;overflow:auto;padding:0 1px 5px}.measure{position:relative;border:1px solid transparent;padding:0 0 5px;border-radius:8px;min-width:0}.measure.pickbar{background:#f7f5ff;border-color:#ebe5ff}.mhead{padding:4px 7px;color:#8b879f;font-size:11px;height:29px}.symbols{position:relative;height:67px;border-right:1px solid #b5b2be;margin:3px 0 0;overflow:hidden}.measure:nth-child(4n+1) .symbols{border-left:1px solid #b5b2be}.sym{position:absolute;top:0;height:100%;border-radius:6px;display:flex;flex-direction:column;gap:0;font:600 20px/1.12 Georgia,serif;min-width:6px}.sym.chosen{color:var(--purple);background:#e7dfff}.sym.flag{background:#ffebc9;color:#a86219}.sym.sound{color:white!important;background:var(--purple)!important}.sym:hover{background:#eee8ff}.sym i{position:absolute;left:50%;height:2px;width:35%;transform:translateX(-50%);background:currentColor;bottom:12px}.sym sup{font-size:11px;position:absolute;top:4px}.sym sub{font-size:10px;position:absolute;bottom:0}.staff{height:120px;border:0;background:repeating-linear-gradient(180deg,#aba7bb 0 1px,transparent 1px 10px) 0 39px/100% 41px no-repeat}.staff .sym{font-family:serif}.staff .sym.chosen,.staff .sym.sound{background-color:#c4b0ff66!important;color:#572de5!important}.staff .sym.flag{background:#ffcf7755}.headnote{position:absolute;width:12px;height:9px;border:1.6px solid currentColor;transform:rotate(-16deg);border-radius:50%}.headnote.filled{background:currentColor}.stem{width:1.4px;height:28px;position:absolute;background:currentColor}.score .num{font-size:11px}.ctrl{display:grid;grid-template-columns:1fr 1fr;gap:8px}.ctrl .btn{padding:0 5px;font-size:13px;height:36px}.bigpitch{font:600 35px/1.15 Georgia,serif;color:var(--purple)}.my{margin:16px 0}.chord{padding:3px 9px;border-radius:6px;background:var(--wash);color:var(--deep);font-size:13px}.stylecard{padding:11px;border:1.5px solid var(--line);width:100%;border-radius:13px;text-align:left;gap:11px;justify-content:flex-start}.stylecard.active,.option.active{border-color:#8d6ae9;background:#f7f5ff;color:var(--purple)}.stylecard .cover{height:51px;width:51px}.stylecard small,.option small{display:block;margin-top:3px;white-space:normal}.styled{display:grid;gap:10px;margin-top:14px}.mixer{display:grid;grid-template-columns:repeat(2,1fr);gap:5px 20px}.mix{padding:6px 8px;border-radius:9px;display:flex;align-items:center;gap:10px;min-width:0}.mix input{width:50px;flex:1}.mix.off{opacity:.5}input[type=range]{accent-color:var(--purple);cursor:pointer}.option{font-size:14px;white-space:normal;border:1.5px solid var(--line);border-radius:13px;justify-content:flex-start;text-align:left;gap:13px;padding:16px}.option .tile{width:43px;height:43px;border-radius:12px}.options{display:grid;grid-template-columns:1fr 1fr;gap:12px;margin-top:16px}.opt-summary{background:#f7f6fc;border-radius:10px;padding:14px 15px;display:grid;gap:12px;font-size:13px}.overlay{border:none;border-radius:20px;padding:27px;max-width:calc(100% - 36px);width:456px;color:var(--ink);box-shadow:0 25px 100px #19143e3b}.overlay::backdrop{background:#1e193754;backdrop-filter:blur(3px)}.overlay:focus{outline:none}.overlay h2{font-size:20px}.overlay p{line-height:1.75}.overlay .contents{margin-top:16px}.overlay .primary{min-height:42px;font-size:14px}.library{max-height:50vh;overflow:auto}.library .row{padding:12px 0;border-bottom:1px solid var(--line)}.library .truncate{text-align:left}.meter{height:86px;display:flex;align-items:center;justify-content:center;gap:4px}.meter i{background:#875cfa;width:5px;border-radius:4px}.recordTime{text-align:center;font-size:32px;font-weight:600;letter-spacing:1px}.progress{height:7px;background:var(--wash);border-radius:8px;margin:14px 0;overflow:hidden}.progress span{height:100%;display:block;background:var(--purple);transition:width .18s}#toast{position:fixed;bottom:28px;left:50%;transform:translateX(-50%);max-width:90%;width:max-content;background:#29263c;border-radius:12px;padding:12px 19px;color:white;box-shadow:0 5px 24px #20154920;z-index:10;pointer-events:none}#toast:empty{display:none}.playline{border-left:1px solid #d5d3df;padding-left:13px}.link{color:var(--purple);font-weight:600}.endbtn{margin-top:20px;display:flex;align-items:center;justify-content:space-between;gap:10px}.status{font-size:13px;color:#777486}.check{display:flex;align-items:center;gap:7px;cursor:pointer}input[type=checkbox]{accent-color:var(--purple);width:16px;height:16px}.cue{border-radius:11px;background:#fff6e6;padding:13px 14px;font-size:13px;color:#845319}.cue button{margin-top:8px;color:#935904;text-decoration:underline;text-underline-offset:3px}.paper h2{font-size:16px}.scrub{position:relative;flex:1;min-width:65px;max-width:320px}.failed{color:#a44045;font-size:13px}.tap{touch-action:manipulation}
+@media(min-width:1400px) and (min-height:840px){main{margin-top:49px}main.first{max-width:1090px}.source{padding:28px 30px}.inputs{margin-bottom:25px}.wave{height:187px}.pick{min-height:135px}.foot{margin-top:28px}}
+@media(max-width:1060px){.steps{gap:10px}.steps i{width:21px}.shell{padding:0 24px}main{width:calc(100% - 48px)}.split{grid-template-columns:minmax(0,1fr) 270px}.score{grid-template-columns:repeat(2,minmax(0,1fr))}.measure:nth-child(2n+1) .symbols{border-left:1px solid #b5b2be}.pick{padding:18px;gap:12px}.asset h2{max-width:42vw}.options{grid-template-columns:1fr}.mixer{grid-template-columns:1fr}.heading{gap:6px}.seg button{padding:5px 9px}}
+@media(max-width:830px){header{height:105px}.shell{grid-template-columns:1fr auto;grid-template-rows:58px 44px;padding:0 18px}.steps{grid-row:2;grid-column:span 2;justify-content:center;gap:9px}.steps i{flex:1;max-width:56px}.brand{font-size:20px}.brand svg{width:30px;height:30px}.split{grid-template-columns:1fr}.inputs{gap:12px}.pick{min-height:96px}.pick b{font-size:16px}.tile{width:45px;height:45px;border-radius:14px}.pick .arrow{display:none}.transport{flex-wrap:wrap}.score{max-height:310px}.paper{padding:15px}.stylecard{white-space:normal}.mixer,.styled{grid-template-columns:1fr 1fr}.heading{flex-wrap:wrap}.actions{gap:11px}.meta{flex-wrap:wrap;gap:9px}.actions .btn{padding:0 10px}.score .staff{height:116px}}
+@media(max-width:600px){main{width:calc(100% - 28px);margin:23px auto 35px}h1{font-size:23px}h2{font-size:16px}.heading{margin-bottom:14px}.sub{font-size:13px}.steps{gap:4px;justify-content:space-between}.steps i{max-width:15px}.steps button{font-size:12px;gap:4px}.steps b{width:19px;height:19px;font-size:11px}.pick{flex-direction:column;text-align:center;gap:8px;padding:14px 5px;min-height:108px}.pick small{font-size:11px}.pick b{margin:0;font-size:15px}.pick .tile{height:40px;width:40px}.tile svg{width:23px}.inputs{margin-bottom:15px}.source,.panel,.pad,.bar{padding:16px}.source .cover{width:41px;height:41px}.asset{gap:9px}.asset h2{max-width:37vw}.asset small{font-size:11px}.source .asset .tag,.wide{display:none}.source .asset .icon{width:20px}.wave{height:130px}.meta{justify-content:space-between;width:100%;font-size:12px}.meta select{padding:0 3px}.time{margin-left:0;font-size:12px}.player{gap:6px}.foot,.endbtn{flex-wrap:wrap;gap:12px}.foot .primary,.endbtn .primary{width:100%}.score{grid-template-columns:repeat(2,minmax(0,1fr));max-height:300px}.sym{font-size:17px}.seg button{font-size:12px;padding:5px 8px}.mixer,.styled,.options{grid-template-columns:1fr}.panel{min-width:0}.split{gap:12px}.tag{font-size:11px}.meta .btn{padding:0 8px}.bar .transport .seg{width:100%}.primary{padding:0 15px}.bar .wave{height:52px}.panel .primary{min-height:42px}.paper .between{flex-wrap:wrap;gap:7px}.measure .between{flex-wrap:nowrap}.paper .mhead{gap:0}.stylecard .cover{height:42px;width:42px}.overlay{padding:20px}.slim{font-size:12px}.source .between{gap:8px}}
+@media print{body{background:white}header,main,dialog,#toast{display:none!important}#sheetprint{display:block!important}#sheetprint .score{display:grid;grid-template-columns:repeat(4,1fr);max-height:none;overflow:visible}#sheetprint .measure{break-inside:avoid}#sheetprint .sym{color:#111;background:transparent}#sheetprint .chord{background:none;color:black}#sheetprint .score>div{margin-top:18px}#sheetprint h1{text-align:center;margin:25px}#sheetprint .staff{height:120px}}
+.library .cover{height:42px;width:42px}.pick.dragover{background:#f3f0ff;border-color:#7455e4}
+.asset .group{min-width:0}.asset .group h2{min-width:0}
+.source>.between>.row:last-child{flex-shrink:0}
+.source>.between .asset{flex:auto}
+.staff .sym{overflow:visible}
+.symbols.staff{border-right:1px solid #dad9e4}
+.statusLabel{color:var(--mute);font-size:12px}
+.page-action{color:var(--purple)}
+.save-state{font-size:12px;color:var(--mute);white-space:nowrap}
+.marked{color:#875a25}
+.seg button[aria-pressed=true]{font-weight:600}
+.sym.muted{font-size:17px}
+@media(min-width:831px) and (max-height:899px){
+ main:not(.first){margin:23px auto 36px}
+ main:not(.first) .heading{margin-bottom:15px}
+ main:not(.first) .bar{padding:13px 20px;margin-bottom:15px}
+ main:not(.first) .bar .wave{height:58px;margin-top:12px}
+ .split aside.panel{padding:17px 19px}
+ .split aside .my{margin:11px 0}
+ .split aside .edge{margin-top:12px;padding-top:12px}
+ .split aside .cue{padding:10px 13px}
+ .split aside .stylecard{padding:9px}
+ .split aside .stylecard .cover{width:46px;height:46px}
+ .split aside .primary{min-height:42px}
+ .split aside .note{padding:10px 12px}
+ .paper .edge{padding-top:11px;margin-top:12px}
+ .paper .score{margin-top:10px}
+ .score .symbols:not(.staff){height:62px}
+}
+@media(max-width:830px){
+ .heading .row{gap:7px}.heading .btn{height:34px;font-size:13px;padding:0 10px}
+ .heading .sub{white-space:normal;overflow-wrap:anywhere}
+ .save-state{order:3}
+ .panel .ctrl .btn{height:40px}
+ .score{scrollbar-width:thin}
+ .paper .between.edge>small{max-width:71%}
+ .paper .score{max-height:243px}
+ .mixer .mix{gap:6px}
+ .asset .group{gap:3px}.source .asset h2{max-width:30vw}
+}
+@media(max-width:600px){
+ .source>.between:first-child{flex-wrap:wrap}
+ .source>.between>.asset{max-width:100%}
+ .source>.between:first-child>.row:last-child{margin-left:auto;gap:9px}
+ .source .row .btn{padding:0 10px}
+ .source>.between:has(.link) .asset h2{max-width:52vw}
+ .asset h2{font-size:15px}
+ .paper .score{max-height:229px}
+ .bar .transport{gap:9px}
+ .paper .symbols:not(.staff){height:60px}
+ .paper .mhead{height:27px}
+}
+@media(max-width:370px){.steps i{display:none}.steps button{font-size:11px}.heading .row{flex-wrap:wrap}.seg button{padding:5px 6px;font-size:11px}.paper>.between:first-child .row{gap:5px}.meta{gap:5px}.source .asset h2{max-width:24vw}}
+@media print{.symbols.staff{border-color:#bbb}#sheetprint .score{max-height:none}}
+
+.opt-summary{grid-template-columns:minmax(0,1fr)}.opt-summary .between{min-width:0}.opt-summary .muted{flex:none}.opt-summary .truncate{min-width:0;max-width:100%;text-align:right}.split,.split>.stack,.split>.panel,.heading>.narrow{min-width:0}.library .row .sp{overflow:hidden;min-width:0}.library .row button.truncate{text-align:left;display:block;max-width:100%}#sheetprint h1{overflow-wrap:anywhere}
+
+
+/* Layout shared by all seven locales. */
+:root{--ink:#202138;--mute:#66687a;--purple:#6141dc;--wash:#f1edff;--line:#e2e3ef;--deep:#4727b2}
+body{font-family:-apple-system,BlinkMacSystemFont,"Segoe UI",system-ui,sans-serif;background:linear-gradient(160deg,#f2f1fd 0,#f8f9fc 48%,#f5f6fa 100%);min-height:100vh}
+:lang(ko){word-break:keep-all}
+html:lang(th) body{line-height:1.65;font-size:15px}
+.brand{font:750 22px/1.1 system-ui,sans-serif;letter-spacing:-.8px}
+h1{font-size:clamp(26px,2.2vw,33px);line-height:1.33}
+h2,h3{line-height:1.45}
+.brand svg{width:35px;height:35px}
+header{height:72px}
+.shell{max-width:1560px;grid-template-columns:minmax(130px,1fr) auto minmax(300px,1fr);padding:0 clamp(18px,3.2vw,55px);gap:12px}
+.steps{gap:12px}
+.steps b{flex-shrink:0}
+.steps button{font-size:13px;min-height:40px;color:#676a7a}
+.steps button:disabled{opacity:1;color:#77798b}
+.steps i{width:clamp(16px,2vw,42px)}
+.actions{gap:14px;justify-content:flex-end}
+.actions>i{border-left:1px solid #dfdfea;height:16px}
+.libraryBtn{gap:7px;font-size:13px;min-height:36px}
+.locale{display:flex;gap:7px;position:relative;align-items:center;font-weight:550;font-size:13px;min-height:38px;white-space:nowrap;cursor:pointer}
+.locale select{position:absolute;inset:0;width:100%;height:100%;opacity:0;font-size:16px}
+.locale:hover{color:var(--purple)}
+.locale:focus-within{outline:3px solid #b1a4f8;outline-offset:3px;border-radius:6px}
+.locale>svg:last-of-type{color:var(--mute)}
+.heading .sub,.heading h1{overflow-wrap:anywhere}
+.heading>.row{flex-shrink:0}
+.sub{font-size:15px}.heading .sub:has(bdi){font-size:13px}
+main.first{margin-top:clamp(25px,4.7vh,55px);max-width:1020px}
+main.first .heading{margin-bottom:24px}
+.inputs{gap:16px}
+.pick{min-height:110px;white-space:normal;line-height:1.42}
+.pick b{font-size:17px;letter-spacing:-.2px}
+.pick:hover{box-shadow:0 4px 24px #4736880d}
+.pick .tile{border-radius:17px}
+.source{padding:23px 26px 21px}
+.source .wave{height:143px}
+.source .cover{border-radius:13px}
+.source>.between:first-child>.row:last-child{flex-wrap:wrap;justify-content:flex-end}
+.viewOptions{display:flex;gap:13px;font-size:13px;font-weight:550}
+.viewOptions .seg,.paper .seg{background:#eaeaf3}
+.viewOptions .seg button,.paper .seg button{display:flex;align-items:center;gap:7px;min-height:33px;padding-inline:13px}
+.viewOptions .seg>button.on{color:#5733d0}
+.privacy{margin-top:15px;display:flex;align-items:center;gap:7px;font-size:12px;color:var(--mute)}
+.meta label{gap:7px}
+.meta label:has(select){display:flex}
+button{white-space:normal}
+.btn,.primary{line-height:1.35;white-space:normal;min-height:39px;height:auto;padding-block:7px}
+.primary{min-height:46px}
+.player,.steps button,.btn.slim,.actions button,.meta .tap{white-space:nowrap}
+.seg button{line-height:1.35;white-space:nowrap}
+.ctrl .btn{min-height:38px;height:auto;line-height:1.3}
+.myLast{margin-top:17px}
+.navnotes{gap:7px}.navnotes .icon{border:1px solid var(--line);height:35px;width:35px}
+.navnotes b{flex:1;text-align:center;letter-spacing:-1.2px;font-family:system-ui,sans-serif;font-size:31px}
+.hearing,#ab[aria-pressed=true]{background:var(--purple)!important;color:white!important}
+.paper>.between:first-child{flex-wrap:wrap;gap:10px}
+.paper .edge>.group:first-child{flex-wrap:wrap}
+.paper .edge>.group:last-child{flex-shrink:0}
+.nameMode{color:#656779;min-height:28px;padding:4px 8px;border-radius:7px;gap:5px;font-size:12px}
+.nameMode.on{background:var(--wash);color:var(--deep)}
+.paper .score{padding:0 2px 3px;scrollbar-width:thin;max-height:365px}
+.paper .rollGrid,.paper .score .symbols.rollGrid:not(.staff){height:116px;overflow:hidden;background:repeating-linear-gradient(to right,transparent 0 calc(var(--beat) - 1px),#e9e9f4 calc(var(--beat) - 1px) var(--beat)),repeating-linear-gradient(0deg,#f9f9fd 0 18px,#f1f2fa 18px 19px);border-left:0;border-right:1px solid #d8d8e9}
+.paper .measure .mhead{color:#6e6e84;font-size:12px}
+.paper .score .measure{min-width:0}
+.rollGrid .sym{background:transparent;overflow:visible;border-radius:0;padding:0;font:600 11px system-ui,sans-serif}
+.rollGrid .pitchBlock{position:absolute;left:1px;right:2px;border-radius:5px;height:19px;transform:translateY(-50%);background:#ad9bf6;color:#31216c;display:grid;place-items:center;line-height:1;box-shadow:0 1px 2px #4b309419}
+.rollGrid .pitchBlock.tiny{font-size:9px}
+.rollGrid .sym:hover,.rollGrid .chosen{background:#ebebfa}
+.rollGrid .chosen .pitchBlock,.rollGrid .sym:hover .pitchBlock{background:#6042dd;color:white}
+.rollGrid .sym.flag .pitchBlock{background:#ffd597;box-shadow:inset 0 0 0 1.3px #dc871a;color:#643209}
+.rollGrid .sym.flag .pitchBlock:after{content:'!';font-size:10px;position:absolute;top:-12px;right:3px;color:#8a4404}
+.rollGrid .sym.sound{background:#e6ddff!important}
+.rollGrid .sym.sound .pitchBlock{background:#5635db;color:white}
+.spaceNote{font-size:16px;color:#9394ad;font-weight:500}
+.sym:focus-visible{outline-offset:-2px}
+.compareCue{display:flex;align-items:center;gap:12px;background:#fff6e6;border:1px solid #f7deb7;color:#774008;padding:16px;margin:0;border-radius:14px}
+.compareCue .btn{margin:0;text-decoration:none;min-height:34px;padding-inline:13px;background:#fffcf6;color:#7c4814;border:1px solid #f3dab1}
+.compareCue .confirmCue{background:#884d16;color:white}
+.compareCue .confirmCue:hover:not(:disabled){background:#653404;color:white}
+.compareCue strong{white-space:nowrap}
+.compareCue p{margin-top:2px}
+.options .option,.stylecard{white-space:normal;text-align:left;overflow-wrap:anywhere}
+.opt-summary .between{display:grid;grid-template-columns:auto minmax(0,1fr)}
+.opt-summary .between>b{white-space:normal;overflow-wrap:anywhere}
+.library .truncate{max-width:100%;display:block;white-space:nowrap}
+#toast{overflow-wrap:anywhere}
+.mixer .mix{padding-inline:2px;gap:6px;white-space:nowrap;font-size:13px}
+@media(min-width:1400px) and (min-height:850px){main.first{max-width:1060px}.source .wave{height:177px}.pick{min-height:123px}}
+@media(max-width:1200px){.shell{grid-template-columns:auto 1fr auto;padding:0 22px}.steps{justify-content:center;gap:8px}.steps i{width:16px}.actions{gap:9px}.paper .seg button{padding:5px 9px}.steps button{font-size:12px}.libraryBtn span{display:none}.libraryBtn{width:34px}}
+@media(min-width:831px) and (max-width:1060px){.paper .between:first-child .seg{width:100%}.paper .edge{flex-wrap:wrap}.paper .edge>.group:last-child{margin-left:auto}.compareCue{align-items:flex-start;flex-wrap:wrap}.compareCue .group{width:100%;justify-content:flex-end}.panel>.between.my{flex-wrap:wrap}}
+@media(max-width:970px){header{height:111px}.shell{display:grid;grid-template-columns:1fr auto;grid-template-rows:58px 48px;gap:0;padding-inline:20px}.steps{grid-row:2;grid-column:span 2;gap:11px}.steps i{max-width:60px;flex:1}.steps button{font-size:13px}.brand svg{width:31px;height:31px}.brand{font-size:20px}.locale,.libraryBtn{min-height:40px}.libraryBtn>span{display:block}.libraryBtn{width:auto}.bar .transport{flex-wrap:wrap}.heading{flex-wrap:wrap}}
+@media(max-width:830px){.compareCue{flex-wrap:wrap}.paper .score{max-height:310px}.source .transport{justify-content:space-between;flex-wrap:wrap}.source .meta{gap:10px}.viewOptions{flex-wrap:wrap}.stack,.split,.paper{min-width:0}.editor .icon{width:41px;height:41px}.editor .ctrl .btn{min-height:41px}}
+@media(max-width:670px){
+ .shell{padding:0 15px}.actions{gap:8px}.actions>i,.libraryBtn span{display:none}.libraryBtn{width:34px}
+ .locale{gap:5px;font-size:12px}
+ .steps{gap:5px;justify-content:space-between}.steps button{font-size:12px;gap:4px}.steps b{width:20px;height:20px;font-size:11px}.steps i{max-width:18px}
+ main.first{margin-top:21px}.heading .sub{font-size:13px}.heading h1{font-size:24px}.heading{gap:12px}.heading .row{flex-wrap:wrap}
+ main.first .heading{margin-bottom:16px}.source{padding:16px}.source .wave{height:116px;margin-top:18px}
+ .pick{min-height:116px;flex-direction:column;gap:8px;padding:13px 6px;text-align:center}.pick b{font-size:15px}.pick small{font-size:11px}.pick .tile{width:38px;height:38px;border-radius:11px}.pick .arrow{display:none}
+ .source .asset h2{max-width:28vw}.source .asset small{max-width:50vw;display:block}
+ .meta{width:100%;justify-content:space-between;flex-wrap:wrap}.source .meta{gap:8px;font-size:12px}
+ .source .meta .bpm{width:50px;padding-inline:7px}.meta label{gap:4px}.source .tap,.meta select{padding-inline:8px}
+ .source .transport{margin-top:12px;gap:10px}.transport .player{justify-content:center;gap:8px}
+ .first .foot{gap:14px;margin-top:18px;flex-direction:column;align-items:stretch}
+ .viewOptions{gap:8px;justify-content:space-between;font-size:12px}
+ .viewOptions .seg>button,.paper .seg>button{font-size:12px;padding-inline:8px}
+ .first .primary{width:100%}.privacy{justify-content:center;margin:12px 0 0}
+ .paper .seg{width:100%}.paper .between:first-child>.row{width:100%;justify-content:space-between}
+ .paper .score{max-height:268px}
+ .paper .score .symbols.rollGrid:not(.staff){height:116px}
+ .paper .edge{flex-wrap:wrap}.paper .edge>.group:first-child{display:contents}.paper .edge>.group:first-child small{order:3;max-width:100%;width:100%}
+ .paper .edge>.group:last-child{margin-left:auto}
+ .bar .seg{width:100%}.bar .seg button{white-space:normal;overflow-wrap:anywhere;min-width:0}.bar .transport .player{margin-inline:auto}
+ .compareCue{padding:12px;gap:8px}.compareCue .group{width:100%;justify-content:flex-end}
+ .compareCue>div:first-child{display:none}
+ .rollGrid .pitchBlock{right:1px;font-size:10px}.rollGrid .pitchBlock.tiny{font-size:8px}
+ .endbtn{flex-wrap:wrap}.endbtn .btn{flex:1}
+ .split>.stack{gap:12px}
+}
+@media(max-width:480px){.steps{gap:3px}.steps i{display:none}.steps button{flex-direction:column;font-size:11px;flex:1;gap:3px;line-height:1.3}.steps button.active{font-weight:700}.steps button>span{white-space:normal}.brand{font-size:19px;gap:7px}.locale span{max-width:104px;text-overflow:ellipsis;overflow:hidden}.shell{padding-inline:13px}.actions{gap:5px}.inputs{gap:11px}.viewOptions .seg{flex:1}.viewOptions .seg button{gap:4px}.asset small{font-size:10px}}
+@media(max-width:389px){.viewOptions .seg{flex-basis:100%}.source .meta .tap{order:3;width:100%}.source .asset h2{max-width:24vw}.locale span{max-width:75px}.steps b{height:17px;width:17px}.steps button{font-size:10px}.transport .player{gap:4px}.source>.between>.row:last-child{margin-left:auto}}
+@media print{body{background:#fff}.score .symbols.staff{height:125px}.score button{font-weight:500}.score .mhead{color:black}}
+
+.listenTools{display:flex;gap:12px;align-items:center}
+.listenTools .seg{flex:1}
+.listenTools #ab{min-height:40px;min-width:160px;max-width:240px;font-size:13px}
+.lineOfMusic{display:flex;align-items:stretch;min-width:0}
+.lineOfMusic .symbols{flex:auto;min-width:0}
+.clef{display:none;width:25px;height:90px;flex:none;margin:18px 4px 0 0}
+.measure:nth-child(4n+1) .clef{display:block}
+.score .symbols.staff{border:0;background:repeating-linear-gradient(180deg,#9895a5 0 1px,transparent 1px 10px) 0 39px/100% 41px no-repeat}
+.score .symbols.staff::after{position:absolute;content:'';right:0;top:39px;height:41px;border-right:1px solid #9895a5}
+@media screen and (max-width:1060px){.measure:nth-child(2n+1) .clef{display:block}.listenTools{gap:6px}.listenTools #ab{padding-inline:11px}}
+@media screen and (max-width:830px){.listenTools{flex:1}.listenTools #ab{min-width:140px}.bar .transport{justify-content:center}}
+@media screen and (max-width:670px){
+ .listenTools{flex-basis:100%;justify-content:center;align-items:stretch}.listenTools #ab{flex:1;min-width:0;padding-inline:6px;line-height:1.25;font-size:12px}.listenTools .seg{width:auto;flex:1.25}
+ .listenTools .seg button{padding:5px;gap:4px}
+ .paper .score{max-height:310px}
+ .source .asset small{max-width:100%}
+ .paper .seg button{min-height:36px}
+ .editor .myLast{margin-top:13px}
+ .clef{width:19px;margin-right:1px}
+ .compareCue .group{flex-wrap:wrap}
+ main[data-step="1"] .bar .wave{height:40px;margin-top:12px}
+ main[data-step="1"] .bar{padding:12px 14px}
+}
+@media screen and (max-width:380px){.listenTools .seg svg{display:none}.bar .transport .listenTools .seg{flex:1.15}.listenTools #ab{font-size:11px}}
+@media print{#sheetprint .measure:nth-child(4n+1) .clef{display:block}}
+@media (max-width:480px){
+ .locale span{display:block;white-space:normal;line-height:1.18;max-width:80px;font-size:12px;text-align:start}
+ .locale{min-height:42px}
+ .locale svg:last-of-type{width:12px}
+ .source>.between:first-child{align-items:flex-start}
+ .source .asset .narrow{flex:1}
+ .source .asset h2{max-width:calc(100% - 25px)}
+ .asset h2{overflow-wrap:anywhere}
+ .source .asset{flex:1 1 139px}
+}
+@media(max-width:370px){.source .asset{flex-basis:100%}.locale span{max-width:68px}.source>.between:first-child>.row:last-child{margin-left:0;justify-content:flex-start}}
+
+</style></head><body>
+<header><div class="shell" id="head"></div></header>
+<main id="app"></main><dialog class="overlay" id="box"></dialog>
+<div id="toast" role="status" aria-live="polite"></div><div id="sheetprint" hidden></div>
+<input id="picker" hidden type="file" accept=".wav,.mp3,.m4a,.mp4,.ogg,.webm,audio/*">
+<script>
+
+'use strict';
+const labels={"brand": ["Humfolio", "Humfolio", "Humfolio", "Humfolio", "Humfolio", "Humfolio", "Humfolio"],
+"language": ["界面语言", "Language", "Idioma", "言語", "언어", "Bahasa", "ภาษา"],
+"steps": ["创作步骤", "Steps", "Pasos", "制作手順", "제작 단계", "Langkah", "ขั้นตอน"],
+"recordStep": ["录入", "Record", "Grabar", "録音", "녹음", "Rekam", "อัดเสียง"],
+"reviewStep": ["校谱", "Edit", "Editar", "編集", "편집", "Edit", "แก้ไข"],
+"arrangeStep": ["编曲", "Arrange", "Arreglar", "編曲", "편곡", "Aransemen", "เรียบเรียง"],
+"exportStep": ["导出", "Export", "Exportar", "書き出し", "내보내기", "Ekspor", "ส่งออก"],
+"library": ["作品库", "Library", "Biblioteca", "ライブラリ", "보관함", "Koleksi", "คลังเพลง"],
+"help": ["使用帮助", "Help", "Ayuda", "ヘルプ", "도움말", "Bantuan", "วิธีใช้"],
+"home": ["从一段清唱开始", "Start with your voice", "Empieza con tu voz", "歌声から始めよう", "목소리로 시작해 보세요", "Mulai dengan suaramu", "เริ่มจากเสียงของคุณ"],
+"intro": ["唱出或哼出一段旋律，听听配上伴奏的效果。", "Sing or hum a tune, then hear it with a backing track.", "Canta o tararea una melodía y escúchala con acompañamiento.", "歌やハミングに伴奏をつけて、聴いてみましょう。", "노래나 허밍에 반주를 입혀 들어 보세요.", "Nyanyikan atau senandungkan melodi, lalu dengarkan dengan iringan.", "ร้องหรือฮัมทำนอง แล้วลองฟังพร้อมดนตรีประกอบ"],
+"record": ["开始录音", "Record", "Grabar", "録音する", "녹음하기", "Mulai rekam", "เริ่มอัดเสียง"],
+"recordSub": ["清唱或哼唱 5–120 秒", "Sing or hum for 5–120 seconds", "Canta de 5 a 120 segundos", "歌やハミングを5〜120秒録音", "5~120초 동안 노래 또는 허밍", "Bernyanyi selama 5–120 detik", "ร้องหรือฮัม 5–120 วินาที"],
+"import": ["导入音频", "Import audio", "Importar audio", "音声を読み込む", "오디오 가져오기", "Impor audio", "นำเข้าเสียง"],
+"sample": ["示例", "Demo", "Ejemplo", "サンプル", "예시", "Contoh", "ตัวอย่าง"],
+"demo": ["微风来信", "A Little Breeze", "Brisa suave", "そよ風の便り", "산들바람", "Angin Sepoi", "สายลมเบา ๆ"],
+"hum": ["合成哼唱", "Synthesized hum", "Tarareo sintético", "合成ハミング", "합성 허밍", "Senandung sintetis", "เสียงฮัมสังเคราะห์"],
+"local": ["本地录音", "Local recording", "Grabación local", "端末の録音", "기기 녹음", "Rekaman lokal", "เสียงในอุปกรณ์"],
+"rename": ["重命名作品", "Rename", "Cambiar nombre", "名前を変更", "이름 변경", "Ubah nama", "เปลี่ยนชื่อ"],
+"play": ["播放", "Play", "Reproducir", "再生", "재생", "Putar", "เล่น"],
+"pause": ["暂停", "Pause", "Pausar", "一時停止", "일시 정지", "Jeda", "หยุดชั่วคราว"],
+"back": ["回到开头", "Back to start", "Volver al inicio", "先頭に戻る", "처음으로", "Ke awal", "กลับไปจุดเริ่ม"],
+"loop": ["循环片段", "Loop clip", "Repetir fragmento", "リピート再生", "구간 반복", "Ulangi klip", "เล่นซ้ำ"],
+"tempo": ["速度", "Tempo", "Tempo", "テンポ", "템포", "Tempo", "ความเร็ว"],
+"meter": ["拍号", "Meter", "Compás", "拍子", "박자", "Birama", "อัตราจังหวะ"],
+"tap": ["点拍", "Tap tempo", "Marcar pulso", "タップ", "탭 템포", "Ketuk tempo", "เคาะจังหวะ"],
+"privacy": ["音频只在本机处理", "Audio stays on this device", "El audio se procesa en tu dispositivo", "音声は端末内で処理されます", "음성은 이 기기에서만 처리돼요", "Audio tetap di perangkat ini", "ประมวลผลเสียงในอุปกรณ์นี้เท่านั้น"],
+"example": ["试听示例", "Try demo", "Probar ejemplo", "サンプルを試す", "예시 듣기", "Coba contoh", "ลองตัวอย่าง"],
+"trim": ["选段", "Trim", "Recortar", "範囲", "구간", "Potong", "ตัดเสียง"],
+"view": ["旋律视图", "Melody view", "Vista de la melodía", "メロディーの表示", "멜로디 보기", "Tampilan melodi", "มุมมองทำนอง"],
+"roll": ["音高图", "Pitch view", "Altura", "音の高さ", "음높이", "Tinggi nada", "ระดับเสียง"],
+"staff": ["五线谱", "Staff", "Pentagrama", "五線譜", "오선보", "Balok", "บรรทัดห้าเส้น"],
+"names": ["音名", "Note names", "Nombres de notas", "音名", "음이름", "Nama nada", "ชื่อโน้ต"],
+"analyze": ["生成乐谱", "Create score", "Crear partitura", "楽譜を作る", "악보 만들기", "Buat partitur", "สร้างโน้ตเพลง"],
+"reanalyze": ["重新生成乐谱", "Recreate score", "Volver a crear", "楽譜を作り直す", "악보 다시 만들기", "Buat ulang", "สร้างใหม่"],
+"resume": ["继续校谱", "Resume editing", "Seguir editando", "編集を再開", "편집 계속하기", "Lanjutkan edit", "แก้ไขต่อ"],
+"review": ["校对乐谱", "Check your melody", "Revisa la melodía", "メロディーを確認", "멜로디 확인", "Periksa melodi", "ตรวจทำนอง"],
+"draft": ["草稿", "Draft", "Borrador", "下書き", "초안", "Draf", "ฉบับร่าง"],
+"note": ["编辑音符", "Edit note", "Editar nota", "音符を編集", "음표 편집", "Edit nada", "แก้ไขโน้ต"],
+"hear": ["试听", "Listen", "Escuchar", "試聴", "듣기", "Dengarkan", "ฟัง"],
+"listen": ["原声", "Original", "Original", "原音", "원음", "Asli", "ต้นฉบับ"],
+"piano": ["钢琴", "Piano", "Piano", "ピアノ", "피아노", "Piano", "เปียโน"],
+"compare": ["原声与钢琴对比", "Compare by ear", "Comparar de oído", "聴き比べる", "비교 듣기", "Bandingkan suara", "ฟังเทียบกัน"],
+"stop": ["停止", "Stop", "Parar", "停止", "정지", "Berhenti", "หยุด"],
+"lower": ["低半音", "Lower ½ step", "Bajar ½ tono", "半音下げる", "반음 낮추기", "Turun ½ nada", "ลดครึ่งเสียง"],
+"higher": ["高半音", "Raise ½ step", "Subir ½ tono", "半音上げる", "반음 높이기", "Naik ½ nada", "ขึ้นครึ่งเสียง"],
+"beats": ["拍数", "Beats", "Pulsos", "拍数", "박 수", "Ketukan", "จำนวนจังหวะ"],
+"shorten": ["缩短半拍", "Half a beat shorter", "Quitar medio pulso", "半拍短く", "반 박자 줄이기", "Kurangi ½ ketukan", "ลดครึ่งจังหวะ"],
+"extend": ["延长半拍", "Half a beat longer", "Añadir medio pulso", "半拍長く", "반 박자 늘리기", "Tambah ½ ketukan", "เพิ่มครึ่งจังหวะ"],
+"split": ["拆分音符", "Split", "Dividir", "分割", "나누기", "Pisahkan", "แยก"],
+"merge": ["合并后一音", "Join next", "Unir a la siguiente", "次の音と結合", "다음 음과 합치기", "Gabung berikutnya", "รวมกับโน้ตถัดไป"],
+"deleteNote": ["删除音符", "Delete note", "Borrar nota", "音符を削除", "음표 삭제", "Hapus nada", "ลบโน้ต"],
+"bar": ["第 {0} 小节", "Bar {0}", "Compás {0}", "{0}小節目", "{0}마디", "Birama {0}", "ห้องที่ {0}"],
+"count": ["音符数", "Notes", "Notas", "音符数", "음표 수", "Jumlah nada", "จำนวนโน้ต"],
+"barCount": ["小节数", "Bars", "Compases", "小節数", "마디 수", "Jumlah birama", "จำนวนห้อง"],
+"cue": ["第 2 小节有个音值得听一听", "Listen closely to bar 2", "Escucha el compás 2", "2小節目を確認", "두 번째 마디를 들어 보세요", "Coba dengarkan birama 2", "ลองฟังห้องที่ 2"],
+"cueSub": ["示例原声比谱上低半音。", "The demo sounds a half step lower.", "El ejemplo suena medio tono más bajo.", "サンプルの原音は半音低く聞こえます。", "예시의 원음이 반음 더 낮아요.", "Suara contoh setengah nada lebih rendah.", "เสียงตัวอย่างต่ำกว่าโน้ตครึ่งเสียง"],
+"correct": ["定位并修正", "Use {0}", "Usar {0}", "{0} に直す", "{0}(으)로 수정", "Pakai {0}", "ใช้ {0}"],
+"keep": ["保留唱法", "Keep as is", "Mantener", "そのままにする", "그대로 두기", "Biarkan", "คงเดิม"],
+"lock": ["锁定旋律并编曲", "Lock & arrange", "Fijar y arreglar", "確定して編曲", "확정 후 편곡", "Kunci dan aransemen", "ล็อกแล้วเรียบเรียง"],
+"editHint": ["点音符试听和修改，点空白拍补音。", "Tap a note to edit it or a rest to add one.", "Toca una nota para editarla o un silencio para añadir una.", "音符を押して編集、休符を押して音を追加できます。", "음표를 눌러 편집하고 쉼표를 눌러 추가하세요.", "Ketuk nada untuk mengedit atau jeda untuk menambah nada.", "แตะโน้ตเพื่อแก้ไข หรือแตะจังหวะพักเพื่อเพิ่มโน้ต"],
+"pitchHint": ["位置表示音高，长度表示时值。", "Higher marks mean higher notes. Longer marks last longer.", "La altura indica el tono y la longitud, la duración.", "位置は音の高さ、横幅は長さを示します。", "위로 갈수록 높고 길수록 오래 나는 음이에요.", "Posisi menunjukkan tinggi nada, lebar menunjukkan durasi.", "ตำแหน่งบอกระดับเสียง ความยาวบอกระยะเวลา"],
+"arrHint": ["点选小节，单独调整和弦。", "Select a bar to change its chord.", "Elige un compás para cambiar su acorde.", "小節を選ぶとコードを変えられます。", "마디를 눌러 코드를 바꾸세요.", "Pilih birama untuk mengganti akornya.", "เลือกห้องเพื่อเปลี่ยนคอร์ด"],
+"undo": ["撤销", "Undo", "Deshacer", "元に戻す", "실행 취소", "Urungkan", "เลิกทำ"],
+"redo": ["重做", "Redo", "Rehacer", "やり直す", "다시 실행", "Ulangi", "ทำซ้ำ"],
+"backInput": ["返回素材", "Back to audio", "Volver al audio", "音声に戻る", "녹음으로", "Kembali ke audio", "กลับไปที่เสียง"],
+"demoInfo": ["示例使用预置初谱", "The demo uses a prepared score.", "El ejemplo usa una partitura preparada.", "サンプルには用意した楽譜を使用しています。", "예시는 미리 만든 악보를 사용해요.", "Contoh memakai partitur yang sudah disiapkan.", "ตัวอย่างนี้ใช้โน้ตที่เตรียมไว้"],
+"estimate": ["初谱由本机估算，请对照原声。", "Check these estimated notes against your recording.", "Compara las notas estimadas con tu grabación.", "推定した音符を原音と聴き比べてください。", "추정한 음표를 원음과 비교해 보세요.", "Cocokkan perkiraan nada dengan rekamanmu.", "เทียบโน้ตที่ระบบประมาณกับเสียงต้นฉบับ"],
+"melody": ["主旋律", "Melody", "Melodía", "メロディー", "멜로디", "Melodi", "ทำนอง"],
+"chords": ["和弦与旋律", "Chords & melody", "Acordes y melodía", "コードとメロディー", "코드와 멜로디", "Akor dan melodi", "คอร์ดและทำนอง"],
+"addNote": ["点击休止处补音", "Add a note here", "Añadir una nota aquí", "休符に音を追加", "쉼표에 음 추가", "Tambah nada di sini", "เพิ่มโน้ตตรงนี้"],
+"selectBar": ["选择小节", "Select bar", "Elegir compás", "小節を選択", "마디 선택", "Pilih birama", "เลือกห้อง"],
+"arrange": ["智能编曲", "Arrange your music", "Crea el arreglo", "伴奏をつける", "반주 만들기", "Buat aransemen", "เรียบเรียงเพลง"],
+"key": ["和声参考", "Key estimate", "Tonalidad estimada", "推定キー", "추정 조성", "Perkiraan tangga nada", "คีย์โดยประมาณ"],
+"major": ["{0} 大调", "{0} major", "{0} mayor", "{0} メジャー", "{0} 장조", "{0} mayor", "{0} เมเจอร์"],
+"voice": ["旋律 + 伴奏", "Melody + backing", "Melodía y base", "メロディー＋伴奏", "멜로디 + 반주", "Melodi + iringan", "ทำนอง + ดนตรี"],
+"backing": ["纯伴奏", "Backing only", "Solo base", "伴奏のみ", "반주만", "Iringan saja", "ดนตรีล้วน"],
+"vocal": ["原声 + 伴奏", "Voice + backing", "Voz y base", "原音＋伴奏", "원음 + 반주", "Vokal + iringan", "เสียงร้อง + ดนตรี"],
+"tracks": ["分轨音量", "Track levels", "Volumen por pista", "各パートの音量", "트랙별 음량", "Volume trek", "ระดับเสียงแต่ละแทร็ก"],
+"bass": ["贝斯", "Bass", "Bajo", "ベース", "베이스", "Bas", "เบส"],
+"drums": ["鼓组", "Drums", "Batería", "ドラム", "드럼", "Drum", "กลอง"],
+"mute": ["静音", "Mute", "Silenciar", "ミュート", "음소거", "Bisukan", "ปิดเสียง"],
+"unmute": ["恢复", "Unmute", "Activar sonido", "ミュート解除", "음소거 해제", "Aktifkan suara", "เปิดเสียง"],
+"volume": ["音量", "Volume", "Volumen", "音量", "음량", "Volume", "ระดับเสียง"],
+"style": ["伴奏风格", "Backing style", "Acompañamiento", "伴奏スタイル", "반주 스타일", "Gaya iringan", "สไตล์ดนตรี"],
+"soft": ["钢琴抒情", "Gentle piano", "Piano suave", "やさしいピアノ", "잔잔한 피아노", "Piano lembut", "เปียโนนุ่มนวล"],
+"pop": ["轻流行", "Light pop", "Pop ligero", "ライトポップ", "라이트 팝", "Pop ringan", "ป๊อปเบา ๆ"],
+"softSub": ["分解和弦、柔和低音", "Flowing chords, soft bass", "Arpegios y bajo suave", "アルペジオと柔らかな低音", "아르페지오와 부드러운 베이스", "Arpeggio dan bas lembut", "คอร์ดไล่เสียงกับเบสนุ่ม ๆ"],
+"popSub": ["切分键盘、贝斯与鼓", "Offbeat keys, bass and drums", "Teclado a contratiempo, bajo y batería", "軽快な鍵盤とベース、ドラム", "리듬감 있는 건반과 베이스, 드럼", "Kibor sinkop, bas dan drum", "คีย์บอร์ด เบส และกลอง"],
+"chord": ["和弦", "Chord", "Acorde", "コード", "코드", "Akor", "คอร์ด"],
+"reharm": ["换个和弦", "Try another", "Otro acorde", "別のコード", "다른 코드", "Ganti akor", "ลองคอร์ดอื่น"],
+"pin": ["固定", "Pin", "Fijar", "固定", "고정", "Sematkan", "ตรึง"],
+"pinned": ["已固定", "Pinned", "Fijado", "固定中", "고정됨", "Disematkan", "ตรึงแล้ว"],
+"aligned": ["示例已对齐，可以混入原声。", "The demo is in sync. Try adding the voice.", "El ejemplo está sincronizado. Puedes añadir la voz.", "サンプルは同期済みです。原音と一緒に聴けます。", "예시는 원음과 반주를 함께 들을 수 있어요.", "Contoh sudah sinkron. Coba tambahkan vokal.", "ตัวอย่างตรงจังหวะแล้ว ลองเพิ่มเสียงร้องได้"],
+"noSync": ["尚未确认原声对齐。可先试听匀速伴奏。", "Vocal timing is unverified. Use the steady backing for now.", "La voz aún no está sincronizada. Usa la base a tempo fijo.", "原音との同期は未確認です。一定テンポの伴奏をお試しください。", "원음 동기화를 확인할 수 없어 일정한 템포의 반주만 제공해요.", "Waktu vokal belum terverifikasi. Gunakan iringan bertempo tetap.", "ยังไม่ยืนยันจังหวะเสียงร้อง ลองใช้ดนตรีจังหวะคงที่ก่อน"],
+"export": ["准备导出", "Review export", "Preparar exportación", "書き出しへ", "내보내기 준비", "Siapkan ekspor", "เตรียมส่งออก"],
+"fork": ["另存草稿改谱", "Edit a copy", "Editar una copia", "コピーを編集", "사본 편집", "Edit salinan", "แก้ไขสำเนา"],
+"favorite": ["保存这版编曲", "Keep this take", "Guardar versión", "この編曲をキープ", "이 편곡 보관", "Simpan versi ini", "เก็บเวอร์ชันนี้"],
+"choose": ["选择导出内容", "Choose a format", "Elige un formato", "形式を選択", "형식 선택", "Pilih format", "เลือกรูปแบบ"],
+"preview": ["导出预览", "Export preview", "Vista previa", "書き出しの確認", "내보내기 미리 보기", "Pratinjau ekspor", "ตัวอย่างก่อนส่งออก"],
+"backOnly": ["不含示范旋律和原声", "No guide melody or voice", "Sin melodía guía ni voz", "ガイド音と原音を除く", "가이드 멜로디와 원음 제외", "Tanpa melodi panduan atau vokal", "ไม่มีทำนองนำหรือเสียงร้อง"],
+"mix": ["原声混音", "Vocal mix", "Mezcla con voz", "原音ミックス", "원음 믹스", "Mix vokal", "เสียงร้องพร้อมดนตรี"],
+"syncOff": ["未确认原声对齐", "Vocal timing unverified", "Voz sin sincronizar", "原音との同期は未確認", "원음 동기화 미확인", "Sinkronisasi belum pasti", "ยังไม่ยืนยันจังหวะเสียงร้อง"],
+"midi": ["多轨 MIDI", "Multitrack MIDI", "MIDI multipista", "マルチトラック MIDI", "멀티트랙 MIDI", "MIDI multitrek", "MIDI หลายแทร็ก"],
+"parts": ["旋律与乐器分轨", "Separate melody and instrument tracks", "Melodía e instrumentos por separado", "メロディーと各楽器を別トラックに", "멜로디와 악기를 개별 트랙으로", "Trek terpisah untuk melodi dan instrumen", "แยกแทร็กทำนองและเครื่องดนตรี"],
+"print": ["打印乐谱", "Print score", "Imprimir partitura", "楽譜を印刷", "악보 인쇄", "Cetak partitur", "พิมพ์โน้ตเพลง"],
+"pdf": ["打印或另存 PDF", "Print or save PDF", "Imprimir o guardar PDF", "印刷または PDF 保存", "인쇄 또는 PDF 저장", "Cetak atau simpan PDF", "พิมพ์หรือบันทึก PDF"],
+"hearMel": ["试听主旋律", "Preview melody", "Escuchar melodía", "メロディーを試聴", "멜로디 듣기", "Dengar melodi", "ฟังทำนอง"],
+"hearAll": ["试听全部分轨", "Preview all tracks", "Escuchar todas las pistas", "全トラックを試聴", "모든 트랙 듣기", "Dengar semua trek", "ฟังทุกแทร็ก"],
+"hearFile": ["试听导出内容", "Preview audio", "Escuchar audio", "音声を試聴", "오디오 듣기", "Dengar audio", "ฟังตัวอย่าง"],
+"title": ["作品名称", "Title", "Título", "曲名", "제목", "Judul", "ชื่อเพลง"],
+"format": ["格式", "Format", "Formato", "形式", "형식", "Format", "รูปแบบ"],
+"duration": ["时长", "Duration", "Duración", "長さ", "재생 시간", "Durasi", "ความยาว"],
+"locked": ["已锁定", "Locked", "Fijada", "確定済み", "확정됨", "Terkunci", "ล็อกแล้ว"],
+"dry": ["请先开启至少一条伴奏轨。", "Turn on at least one backing track.", "Activa al menos una pista de acompañamiento.", "伴奏を1トラック以上オンにしてください。", "반주 트랙을 하나 이상 켜 주세요.", "Aktifkan setidaknya satu trek iringan.", "เปิดแทร็กดนตรีอย่างน้อยหนึ่งแทร็ก"],
+"midiInfo": ["导出全部轨道，包括已静音的轨道。", "All tracks are exported, including muted ones.", "Se incluyen también las pistas silenciadas.", "ミュート中のトラックも書き出します。", "음소거한 트랙도 포함돼요.", "Trek yang dibisukan tetap disertakan.", "รวมแทร็กที่ปิดเสียงด้วย"],
+"xmlInfo": ["按八分音符量化，请在制谱软件中复核。", "Check the eighth-note grid in your notation app.", "Revisa la cuantización a corcheas en tu editor.", "8分音符単位です。楽譜ソフトでご確認ください。", "8분음표 단위예요. 악보 프로그램에서 확인하세요.", "Periksa kisi not seperdelapan di editor partitur.", "ตรวจโน้ตเขบ็ตหนึ่งชั้นในโปรแกรมเขียนโน้ต"],
+"printInfo": ["打印简化谱面，保存位置由浏览器决定。", "Print a simplified score using your browser.", "Imprime una partitura simplificada desde el navegador.", "簡易楽譜をブラウザーから印刷します。", "브라우저에서 간략한 악보를 인쇄합니다.", "Cetak partitur sederhana dari peramban.", "พิมพ์โน้ตแบบย่อจากเบราว์เซอร์"],
+"download": ["下载文件", "Download", "Descargar", "ダウンロード", "다운로드", "Unduh", "ดาวน์โหลด"],
+"backArr": ["返回编曲", "Back to arrangement", "Volver al arreglo", "編曲に戻る", "편곡으로", "Kembali ke aransemen", "กลับไปเรียบเรียง"],
+"new": ["新建作品", "New project", "Nuevo proyecto", "新規作成", "새 프로젝트", "Proyek baru", "โปรเจกต์ใหม่"],
+"done": ["已请求下载", "Download requested", "Descarga solicitada", "ダウンロードをリクエストしました", "다운로드 요청 완료", "Unduhan diminta", "ส่งคำขอดาวน์โหลดแล้ว"],
+"exportFail": ["导出失败，请更换格式或缩短片段。", "Try a different format or a shorter clip.", "Prueba con otro formato o un fragmento más corto.", "形式を変えるか、範囲を短くしてください。", "다른 형식이나 짧은 구간으로 다시 시도하세요.", "Coba format lain atau klip lebih pendek.", "ลองใช้รูปแบบอื่นหรือลดความยาวคลิป"],
+"cancel": ["取消", "Cancel", "Cancelar", "キャンセル", "취소", "Batal", "ยกเลิก"],
+"ok": ["确定", "OK", "Aceptar", "OK", "확인", "OK", "ตกลง"],
+"close": ["关闭", "Close", "Cerrar", "閉じる", "닫기", "Tutup", "ปิด"],
+"save": ["保存作品", "Save", "Guardar", "保存", "저장", "Simpan", "บันทึก"],
+"saved": ["已保存", "Saved", "Guardado", "保存済み", "저장됨", "Tersimpan", "บันทึกแล้ว"],
+"dirty": ["未保存", "Unsaved", "Sin guardar", "未保存", "저장 안 됨", "Belum disimpan", "ยังไม่ได้บันทึก"],
+"versions": ["版本", "Versions", "Versiones", "バージョン", "버전", "Versi", "เวอร์ชัน"],
+"savedTake": ["已收藏", "Kept", "Favorita", "キープ済み", "보관됨", "Disimpan", "เก็บแล้ว"],
+"saveDevice": ["保存在此设备", "Save on device", "Guardar aquí", "端末に保存", "기기에 저장", "Simpan di sini", "บันทึกในเครื่อง"],
+"saveSub": ["所选音频、乐谱和编曲将保存在此浏览器。清除网站数据会删除这些作品。", "This browser stores the selected audio, score and versions. Clearing site data erases them.", "Se guardan aquí el fragmento, la partitura y las versiones. Borrar los datos del sitio los elimina.", "選択した音声、楽譜、編曲をこのブラウザーに保存します。サイトデータの削除で消えます。", "선택한 음성, 악보, 편곡은 이 브라우저에 저장돼요. 사이트 데이터를 지우면 사라져요.", "Klip, partitur, dan versi disimpan di peramban ini. Menghapus data situs akan menghapus semuanya.", "เก็บคลิป โน้ต และเวอร์ชันในเบราว์เซอร์นี้ การล้างข้อมูลเว็บไซต์จะลบงานเหล่านี้"],
+"empty": ["请输入作品名称", "Enter a title", "Escribe un título", "曲名を入力してください", "제목을 입력하세요", "Masukkan judul", "กรอกชื่อเพลง"],
+"saveBusy": ["正在保存", "Saving", "Guardando", "保存中", "저장 중", "Menyimpan", "กำลังบันทึก"],
+"saveFail": ["保存失败", "Could not save", "Error al guardar", "保存できませんでした", "저장 실패", "Gagal menyimpan", "บันทึกไม่สำเร็จ"],
+"storage": ["请检查存储空间和浏览器权限。", "Check storage space and browser permissions.", "Revisa el espacio y los permisos del navegador.", "空き容量とブラウザーの権限をご確認ください。", "저장 공간과 브라우저 권한을 확인하세요.", "Periksa ruang dan izin peramban.", "ตรวจสอบพื้นที่และสิทธิ์ของเบราว์เซอร์"],
+"saveFirst": ["已加入版本列表。请保存作品以便下次使用。", "Version added. Save the project to keep it.", "Versión añadida. Guarda el proyecto para conservarla.", "バージョンを追加しました。曲を保存してください。", "버전을 추가했어요. 프로젝트를 저장해 주세요.", "Versi ditambahkan. Simpan proyek agar tetap tersedia.", "เพิ่มเวอร์ชันแล้ว โปรดบันทึกโปรเจกต์ไว้"],
+"here": ["仅显示保存在此浏览器和地址下的作品。", "Only projects saved in this browser at this address appear here.", "Solo se muestran proyectos guardados aquí en este navegador.", "このブラウザーのこのアドレスで保存した曲のみ表示します。", "이 브라우저의 현재 주소에 저장한 작품만 보여요.", "Hanya proyek tersimpan di peramban dan alamat ini.", "เฉพาะงานที่บันทึกในเบราว์เซอร์และที่อยู่นี้"],
+"noWork": ["还没有作品。校谱后可在此保存。", "Save your first project from the editor.", "Guarda tu primer proyecto desde el editor.", "編集画面から最初の曲を保存しましょう。", "편집 화면에서 첫 작품을 저장하세요.", "Simpan proyek pertama dari editor.", "บันทึกงานแรกจากหน้าแก้ไข"],
+"opening": ["正在打开作品", "Opening project", "Abriendo proyecto", "読み込み中", "불러오는 중", "Membuka proyek", "กำลังเปิดโปรเจกต์"],
+"openFail": ["无法打开作品", "Could not open project", "No se pudo abrir", "曲を開けませんでした", "불러오기 실패", "Gagal membuka proyek", "เปิดโปรเจกต์ไม่ได้"],
+"restored": ["已恢复本机作品", "Project restored", "Proyecto restaurado", "曲を復元しました", "작품을 복원했어요", "Proyek dipulihkan", "กู้คืนโปรเจกต์แล้ว"],
+"remove": ["删除作品", "Delete project", "Eliminar proyecto", "曲を削除", "작품 삭제", "Hapus proyek", "ลบโปรเจกต์"],
+"delSub": ["永久删除浏览器中的保存记录。原文件和已下载文件会保留。", "Delete the saved project permanently? Originals and downloads stay on your device.", "¿Eliminar el proyecto definitivamente? Se conservan originales y descargas.", "保存した曲を完全に削除しますか？元ファイルとダウンロードは残ります。", "저장한 작품을 삭제할까요? 원본과 다운로드는 유지돼요.", "Hapus proyek tersimpan secara permanen? File asli dan unduhan tetap ada.", "ลบโปรเจกต์ถาวรไหม ไฟล์ต้นฉบับและไฟล์ที่ดาวน์โหลดจะยังอยู่"],
+"leave": ["离开当前作品？", "Leave this project?", "¿Salir del proyecto?", "この曲を閉じますか？", "작품을 닫을까요?", "Tinggalkan proyek ini?", "ออกจากโปรเจกต์นี้ไหม"],
+"lose": ["未保存的修改将丢失。可取消并先保存作品。", "Unsaved edits will be lost. Cancel to save them first.", "Se perderán los cambios. Cancela para guardar antes.", "未保存の変更は失われます。保存するにはキャンセルしてください。", "저장하지 않은 변경은 사라져요. 취소하고 먼저 저장할 수 있어요.", "Perubahan belum tersimpan akan hilang. Batalkan untuk menyimpan dulu.", "การแก้ไขที่ยังไม่บันทึกจะหายไป ยกเลิกเพื่อบันทึกก่อน"],
+"discard": ["放弃修改", "Discard changes", "Descartar cambios", "変更を破棄", "변경 사항 버리기", "Buang perubahan", "ทิ้งการแก้ไข"],
+"switch": ["切换版本", "Switch version", "Cambiar de versión", "切り替える", "버전 전환", "Ganti versi", "เปลี่ยนเวอร์ชัน"],
+"switchSub": ["将替换当前未锁定的草稿。", "This replaces the current unlocked draft.", "Se sustituirá el borrador actual sin fijar.", "未確定の下書きが置き換わります。", "확정 전인 초안을 교체해요.", "Draf yang belum dikunci akan diganti.", "จะแทนที่ฉบับร่างที่ยังไม่ล็อก"],
+"copy": ["已创建草稿，锁定版仍在版本列表。", "Draft created. Your locked version is still available.", "Borrador creado. La versión fijada sigue disponible.", "下書きを作成しました。確定版も残っています。", "초안을 만들었어요. 확정 버전은 유지돼요.", "Draf dibuat. Versi terkunci tetap tersedia.", "สร้างฉบับร่างแล้ว เวอร์ชันที่ล็อกไว้ยังอยู่"],
+"again": ["重新生成将替换未保存的草稿与编曲，已保存的作品仍保留。", "A new score replaces unsaved edits and backing. Saved projects stay available.", "La nueva partitura sustituye los cambios sin guardar. Los proyectos guardados se conservan.", "未保存の楽譜と編曲を置き換えます。保存済みの曲は残ります。", "저장하지 않은 악보와 편곡을 교체해요. 저장한 작품은 유지돼요.", "Partitur baru mengganti perubahan yang belum disimpan. Proyek tersimpan tetap ada.", "จะแทนที่ฉบับร่างและดนตรีที่ยังไม่ได้บันทึก งานที่บันทึกแล้วจะยังอยู่"],
+"select": ["截取片段", "Select clip", "Elegir fragmento", "範囲を選択", "구간 선택", "Pilih klip", "เลือกช่วง"],
+"start": ["起点", "Start", "Inicio", "開始", "시작", "Awal", "เริ่ม"],
+"end": ["终点", "End", "Fin", "終了", "끝", "Akhir", "จบ"],
+"whole": ["恢复整段", "Full clip", "Todo", "全体", "전체", "Seluruh klip", "ทั้งคลิป"],
+"apply": ["应用选区", "Apply", "Aplicar", "適用", "적용", "Terapkan", "ใช้ช่วงนี้"],
+"range": ["请选择 5 至 120 秒的片段。", "Select 5–120 seconds.", "Selecciona entre 5 y 120 segundos.", "5〜120秒を選んでください。", "5~120초 구간을 선택하세요.", "Pilih 5–120 detik.", "เลือกช่วง 5–120 วินาที"],
+"badRange": ["起点须早于终点，并在录音范围内。", "Choose a start before the end, within the clip.", "El inicio debe preceder al final y estar dentro del audio.", "音声内で開始を終了より前に設定してください。", "녹음 범위 안에서 시작을 끝보다 앞에 두세요.", "Pilih awal sebelum akhir dalam klip.", "จุดเริ่มต้องอยู่ก่อนจุดจบและอยู่ในคลิป"],
+"limit": ["截到 120 秒", "Trim to 120 s", "Recortar a 120 s", "120秒に短縮", "120초로 자르기", "Potong ke 120 dtk", "ตัดเหลือ 120 วินาที"],
+"long": ["已选中前 120 秒，可拖动调整。", "First 120 seconds selected. Drag to adjust.", "Se han seleccionado los primeros 120 s. Arrastra para ajustar.", "冒頭120秒を選択しました。ドラッグで調整できます。", "처음 120초를 선택했어요. 드래그하여 조정하세요.", "120 detik pertama dipilih. Seret untuk mengatur.", "เลือก 120 วินาทีแรกแล้ว ลากเพื่อปรับได้"],
+"clipEnd": ["已到片段末尾，无法补音。", "No room at the end of the clip.", "No queda espacio al final del fragmento.", "音声の末尾に追加できません。", "구간 끝에 추가할 공간이 없어요.", "Tidak ada ruang di akhir klip.", "ไม่มีที่ว่างท้ายคลิป"],
+"overlap": ["请先在下一音或片段末尾前留出半拍。", "Leave half a beat before the next note or the end.", "Deja medio pulso antes de la siguiente nota o del final.", "次の音か終わりまで半拍空けてください。", "다음 음이나 끝까지 반 박자를 비워 주세요.", "Sisakan setengah ketukan sebelum nada berikut atau akhir.", "เว้นครึ่งจังหวะก่อนโน้ตถัดไปหรือจุดจบ"],
+"check": ["请先检查空谱或重叠的音符。", "Check for missing or overlapping notes.", "Revisa si faltan notas o se solapan.", "空の楽譜や音符の重なりをご確認ください。", "빈 악보나 겹친 음표를 확인하세요.", "Periksa nada yang hilang atau bertumpuk.", "ตรวจสอบโน้ตที่ขาดหรือซ้อนกัน"],
+"loading": ["正在生成初谱", "Creating score", "Creando partitura", "楽譜を作成中", "악보 만드는 중", "Membuat partitur", "กำลังสร้างโน้ต"],
+"pitchScan": ["在本机分析单声部音高", "Finding pitches on this device", "Analizando el tono en tu dispositivo", "端末内で音の高さを解析中", "기기에서 음높이 분석 중", "Menganalisis nada di perangkat", "กำลังวิเคราะห์ระดับเสียงในเครื่อง"],
+"quantize": ["整理音符和小节", "Grouping notes into bars", "Organizando los compases", "小節を整理中", "마디 정리 중", "Menyusun birama", "กำลังจัดกลุ่มโน้ต"],
+"silent": ["没有听到连续的旋律", "No clear melody found", "No se detectó una melodía clara", "メロディーを検出できませんでした", "멜로디를 찾지 못했어요", "Melodi tidak terdeteksi", "ไม่พบทำนองที่ชัดเจน"],
+"tryAgain": ["请检查音量或选择另一段清唱，已保留选区。", "Check the level or choose another clip. Your selection is intact.", "Revisa el volumen o elige otra parte. Conservamos la selección.", "音量や範囲を確認してください。選択範囲は保持されています。", "음량과 구간을 확인하세요. 선택한 구간은 유지돼요.", "Periksa volume atau pilih klip lain. Pilihanmu tidak berubah.", "ตรวจระดับเสียงหรือเลือกคลิปอื่น ช่วงที่เลือกยังคงอยู่"],
+"failed": ["初谱生成失败", "Could not create score", "No se pudo crear la partitura", "楽譜の作成に失敗しました", "악보 생성 실패", "Gagal membuat partitur", "สร้างโน้ตไม่สำเร็จ"],
+"tooBig": ["文件超过 50 MiB", "File exceeds 50 MiB", "El archivo supera 50 MiB", "50 MiB を超えています", "파일이 50 MiB를 초과해요", "File melebihi 50 MiB", "ไฟล์ใหญ่กว่า 50 MiB"],
+"loadAudio": ["正在读取音频", "Reading audio", "Leyendo audio", "音声を読み込み中", "오디오 불러오는 중", "Membaca audio", "กำลังอ่านเสียง"],
+"ready": ["请先试听并检查速度。", "Listen and check the tempo.", "Escucha y comprueba el tempo.", "再生してテンポを確認しましょう。", "들어 보고 템포를 확인하세요.", "Dengarkan dan periksa temponya.", "ลองฟังแล้วตรวจความเร็ว"],
+"badAudio": ["无法读取这段音频", "Could not read audio", "No se pudo leer el audio", "音声を読み込めません", "오디오를 읽을 수 없어요", "Audio tidak terbaca", "อ่านเสียงไม่ได้"],
+"length": ["请选择 5 秒至 10 分钟的音频。", "Choose 5 seconds to 10 minutes of audio.", "Elige un audio de 5 segundos a 10 minutos.", "5秒〜10分の音声を選択してください。", "5초~10분 길이의 파일을 선택하세요.", "Pilih audio 5 detik hingga 10 menit.", "เลือกไฟล์เสียงยาว 5 วินาทีถึง 10 นาที"],
+"codec": ["请试用 WAV 或 MP3 文件。", "Try a WAV or MP3 file.", "Prueba con un archivo WAV o MP3.", "WAV または MP3 をお試しください。", "WAV 또는 MP3 파일을 사용해 보세요.", "Coba file WAV atau MP3.", "ลองใช้ไฟล์ WAV หรือ MP3"],
+"allow": ["允许麦克风权限后会立即开始录音，最长 120 秒。", "Recording starts when you allow microphone access, for up to 120 seconds.", "Al permitir el micrófono se iniciará la grabación de hasta 120 segundos.", "マイクを許可するとすぐに録音が始まります。最長120秒です。", "마이크를 허용하면 바로 녹음돼요. 최대 120초예요.", "Rekaman dimulai setelah izin mikrofon diberikan, maksimal 120 detik.", "เมื่ออนุญาตไมโครโฟนจะเริ่มอัดทันที สูงสุด 120 วินาที"],
+"recording": ["正在录音", "Recording", "Grabando", "録音中", "녹음 중", "Merekam", "กำลังอัดเสียง"],
+"stopRec": ["停止录音", "Stop recording", "Detener grabación", "録音を終了", "녹음 중지", "Berhenti merekam", "หยุดอัดเสียง"],
+"micFail": ["暂时无法录音", "Microphone unavailable", "Micrófono no disponible", "マイクを使用できません", "마이크를 사용할 수 없어요", "Mikrofon tidak tersedia", "ใช้ไมโครโฟนไม่ได้"],
+"micHint": ["请检查麦克风和权限，或直接导入录音。", "Check the microphone and permissions or import a recording.", "Revisa el micrófono y los permisos o importa una grabación.", "マイクと権限を確認するか、録音を読み込んでください。", "마이크와 권한을 확인하거나 녹음 파일을 가져오세요.", "Periksa mikrofon dan izinnya atau impor rekaman.", "ตรวจสอบไมโครโฟนและสิทธิ์ หรือนำเข้าไฟล์เสียง"],
+"guide": ["点音符，先听原声再听钢琴。选择你要保留的音，再试两种伴奏。", "Select a note and compare the recording with the piano. Keep the notes you like, then try both backing styles.", "Elige una nota y compara la voz con el piano. Ajusta la melodía y prueba los dos acompañamientos.", "音符を選び、原音とピアノを聴き比べます。好みのメロディーに直して2種類の伴奏を試しましょう。", "음표를 선택해 원음과 피아노를 비교하세요. 원하는 음을 남기고 두 반주를 들어 보세요.", "Pilih nada untuk membandingkan rekaman dan piano. Sesuaikan melodinya lalu coba kedua gaya iringan.", "เลือกโน้ตเพื่อฟังเสียงต้นฉบับเทียบกับเปียโน ปรับทำนองแล้วลองดนตรีทั้งสองแบบ"],
+"prototype": ["原型使用基础音高估算，默认 96 BPM。连续点拍四次可调整速度。", "This prototype estimates pitch at a default 96 BPM. Tap four times to set your tempo.", "El prototipo estima las notas a 96 BPM por defecto. Marca cuatro pulsos para ajustar el tempo.", "試作版は音高を簡易推定します。初期設定は96 BPMです。4回タップして調整できます。", "이 시제품은 음높이를 추정해요. 기본 96 BPM에서 네 번 탭해 템포를 바꿀 수 있어요.", "Prototipe ini memperkirakan nada dengan tempo awal 96 BPM. Ketuk empat kali untuk mengubahnya.", "ต้นแบบนี้ประมาณระดับเสียงที่ค่าเริ่มต้น 96 BPM เคาะสี่ครั้งเพื่อกำหนดความเร็ว"],
+"unsavedPrefs": ["浏览器未能保存偏好，本次仍可用。", "Preferences apply to this session only.", "Las preferencias solo se aplican en esta sesión.", "このセッションのみ設定が有効です。", "현재 세션에만 설정이 적용돼요.", "Preferensi hanya berlaku untuk sesi ini.", "ใช้การตั้งค่าได้เฉพาะครั้งนี้"],
+"prev": ["上一个音", "Previous note", "Nota anterior", "前の音", "이전 음", "Nada sebelumnya", "โน้ตก่อนหน้า"],
+"next": ["下一个音", "Next note", "Nota siguiente", "次の音", "다음 음", "Nada berikutnya", "โน้ตถัดไป"]};
+const $=id=>document.getElementById(id), qa=q=>[...document.querySelectorAll(q)], clamp=(n,a,b)=>Math.max(a,Math.min(b,n)), clone=structuredClone, SR=24000, PI=Math.PI*2, sleep=ms=>new Promise(r=>setTimeout(r,ms)), esc=v=>String(v).replace(/[&<>"']/g,x=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[x]));
+const names='C C♯ D D♯ E F F♯ G G♯ A A♯ B'.split(' '), pitch=p=>names[p%12]+(Math.floor(p/12)-1), hz=p=>440*2**((p-69)/12);
+const clock=(s,ms=false)=>{let t=Math.max(0,Math.round(s*(ms?10:1)));return String(Math.floor(t/(ms?600:60))).padStart(2,'0')+':'+String(Math.floor(t/(ms?10:1))%60).padStart(2,'0')+(ms?'.'+t%10:'')};
+let s,pcm,sel=0,barSel=0,format='wav',past=[],future=[],ctx,src,playing=false,pos=0,epoch=0,loop=false,listen='piano',job=0,media,raf,liveId,tipTimer,rev=0;
+const demoNotes=()=>[[64,2,67,1,69,1,71,3],[69,2,67,2,64,1,62,1,64,2],[65,3,69,1,72,2,71,2],[67,2,64,1,62,1,62,3],[64,1,67,1,72,2,71,2,69,2],[67,3,64,1,69,1,67,1,64,2],[62,2,65,2,69,1,71,1,67,2],[64,3,62,1,60,4]].flatMap((a,b)=>{let q=b*8,r=[];for(let i=0;i<a.length;i+=2){r.push({q,p:a[i],d:a[i+1]});q+=a[i+1]}return r});
+function tone(buf,at,len,p,voice,amp=1){
+ const st=Math.floor(at*SR),N=Math.min(buf.length-st,Math.ceil(len*SR)),f=hz(p),k=PI*f/SR;let phase=0,rand=st+13
+ for(let i=0;i<N;i++){
+  let t=i/SR,u=i/N,env=Math.min(1,(N-i)/Math.min(N*.34,1800)),v;
+  if(voice==='hum'){
+   phase+=k*(1+.004*Math.sin(t*31+at*2)*Math.min(1,t*5)-.022*Math.exp(-t*48));
+   let x=phase,breath=(Math.sin(x)+.4*Math.sin(x*2)+.17*Math.sin(x*3)+.07*Math.sin(x*4));
+   v=.46*breath*Math.min(1,t*17)*Math.pow(Math.sin(u*3.14159),.42)*(.89+.09*Math.sin(8*t+at*3))
+  }else if(voice==='beat'||voice==='hat'||voice==='snare'){
+   rand=(Math.imul(rand,1664525)+1013904223)>>>0;
+   v=voice==='beat'?.43*Math.sin(PI*(50*t+2.8*(1-Math.exp(-43*t))))*Math.exp(-15*t):((rand/2147483648)-1)*Math.exp(-(voice==='hat'?92:30)*t)*(voice==='hat'?.09:.24)
+  }else{
+   const x=i*k,bass=voice==='bass',keys=voice==='keys';
+   v=(Math.sin(x)+.34*Math.sin(2.001*x)*Math.exp(-2*t)+.15*Math.sin(3.004*x)*Math.exp(-3*t)+.08*Math.sin(4.005*x)*Math.exp(-6*t))*Math.min(1,t*170)*Math.exp(-t*(bass?2:keys?2.3:3.3))*(bass?.27:keys?.20:.34)
+  }
+  buf[st+i]+=v*env*amp
+ }
+}
+function demo(){
+ const buf=new Float32Array(SR*20);
+ for(let [i,n] of demoNotes().entries())tone(buf,n.q*.3125+.025,n.d*.3125*.91,n.p,'hum',.76+.2*Math.sin(i*1.8))
+ return buf
+}
+function fresh(buf=demo(),title=L.demo,isDemo=true){
+ stop();pos=0;lastMix=null;pcm=buf;sel=barSel=0;taps=[];loop=false;past=[];future=[];format='wav';listen='piano';
+ s={title,isDemo,autoTitle:isDemo,id:null,step:0,from:0,to:Math.min(120,buf.length/SR),bpm:96,meter:4,notes:[],flag:null,locked:[],ver:0,style:0,voice:'guide',vol:[80,73,75,76],key:0,alts:[],pins:[],speed:96,dirty:false};rev++
+}
+const measure=()=>s.meter*2,rawDuration=()=>s.to-s.from,grid=()=>30/s.bpm,beatTime=()=>30/(s.step>=2?s.speed:s.bpm),units=()=>Math.max(1,Math.ceil(rawDuration()/grid()-1e-5),...s.notes.map(n=>n.q+n.d)),bars=()=>Math.ceil(units()/measure()),dur=()=>s.step<2?rawDuration():units()*beatTime(),demoSync=()=>s.isDemo&&s.from===0&&s.to===20&&s.bpm===96&&s.meter===4&&s.speed===96&&units()===64;
+function calcKey(notes){
+ let scale=[0,2,4,5,7,9,11],best=0,k=0;for(let i=0;i<12;i++){let z=notes.reduce((v,n)=>v+n.d*(scale.includes((n.p-i+120)%12)?1:-1),0)+(notes.at(-1)?.p%12===i?1:0);if(z>best){best=z;k=i}}
+ return k
+}
+function harmony(b){
+ let degrees=[0,2,4,5,7,9],m=measure(),start=b*m,notes=s.notes.filter(n=>n.q<start+m&&n.q+n.d>start)
+ let ranked=degrees.map((e,i)=>{
+  let r=48+(s.key+e)%12,minor=[1,2,5].includes(i),ch=[r,r+(minor?3:4),r+7]
+  let fit=notes.reduce((a,n)=>a+(ch.some(p=>p%12===n.p%12)?Math.min(n.q+n.d,start+m)-Math.max(n.q,start)+(n.q===start?1:0):0),0)
+  return{ch,name:names[r%12]+(minor?'m':''),fit:fit+(i===[0,5,3,4][b%4]?.36:0)+(b===bars()-1&&!i?2:0)}
+ }).sort((a,b)=>b.fit-a.fit)
+ return ranked[s.alts[b]||0]
+}
+function tracks(){
+ const tr=[s.notes.map(({q,p,d})=>({q,p,d})),[],[],[]];for(let b=0;b<bars();b++){
+  let {ch}=harmony(b),m=measure(),start=m*b;
+  for(let i=0;i<m&&start+i<units();i++){
+   let q=start+i;
+   if(!s.style)tr[1].push({q,d:Math.min(2,units()-q),p:ch[[0,2,1,2,0,1,2,1][i]]+([2,4,5].includes(i)?12:0)})
+   else if([0,3,5].includes(i))for(let p of ch)tr[1].push({q,p:p+7>67?p:p+12,d:Math.min(i?1:2,units()-q)})
+   if(i===0||i===4)tr[2].push({q,p:ch[0]-12,d:Math.min(3,units()-q)})
+   if(s.style){
+    tr[3].push({q,p:42,d:.35});if(i%2===0)tr[3].push({q,p:i%4===0?36:38,d:.6})
+   }
+  }
+ }return tr
+}
+function mix(kind){
+ if(kind==='raw')return pcm.slice(Math.round(s.from*SR),Math.round(s.to*SR));
+ const out=new Float32Array(Math.ceil(dur()*SR)),dt=beatTime();
+ if(kind==='mix'||(kind==='band'&&s.voice==='raw')){const raw=pcm.subarray(Math.round(s.from*SR),Math.round(s.to*SR));for(let i=0;i<Math.min(raw.length,out.length);i++)out[i]=raw[i]*.84}
+ let tr=kind==='piano'?[s.notes]:tracks();
+ tr.forEach((ev,j)=>{
+  if(j===0&&!(kind==='piano'||kind==='midi'||(kind==='band'&&s.voice==='guide')))return;
+  const amp=kind==='piano'?1:(kind==='midi'?.78:s.vol[j]/100)*(j===1?.63:.9);if(!amp)return;
+  for(const n of ev)tone(out,n.q*dt,n.d*dt*(j?.97:.93),n.p,j===3?({36:'beat',38:'snare',42:'hat'})[n.p]:['piano','keys','bass'][j],amp)
+ })
+ for(let i=0;i<out.length;i++)out[i]=Math.tanh(out[i]*1.08)
+ return out
+}
+function audio(){ctx??=new AudioContext();if(ctx.state==='suspended')ctx.resume();return ctx}
+function preview(p){const a=audio(),b=a.createBuffer(1,SR*.55,SR);tone(b.getChannelData(0),0,.52,p,'piano',.75);let x=a.createBufferSource();x.buffer=b;x.connect(a.destination);solo=x;x.start()}
+const kindNow=()=>['raw',listen,'band',format==='wav'?'back':format==='mix'?'mix':['xml','print'].includes(format)?'piano':'midi'][s.step]
+function nowPos(){if(!playing)return pos;let t=ctx.currentTime-epoch;return loop?t%dur():Math.min(dur(),t)}
+function stop(reset=false){stopPair()
+ if(playing)pos=nowPos();playing=false;cancelAnimationFrame(raf)
+ if(src){src.onended=null;try{src.stop()}catch{}src.disconnect();src=null}if(reset)pos=0;
+}
+let mixKey='',lastMix;
+function playbackData(){
+ const k=[rev,s.step,settings(),kindNow(),s.ver,s.speed].join('|')
+ if(mixKey!==k||!lastMix){lastMix=mix(kindNow());mixKey=k}
+ return lastMix
+}
+function start(){
+ const a=audio();stop();if(pos>=dur()-.015)pos=0;let data=playbackData(),b=a.createBuffer(1,data.length,SR);b.copyToChannel(data,0);
+ src=a.createBufferSource();src.buffer=b;src.loop=loop;src.connect(a.destination);src.onended=()=>{stop(true);syncPlay()};epoch=a.currentTime-pos;src.start(0,pos);playing=true;syncPlay();animate()
+}
+function seek(t){let on=playing;stop();pos=clamp(t,0,dur());if(on)start();else syncPlay()}
+function animate(){if(!playing)return;paintPlay();raf=requestAnimationFrame(animate)}
+function syncPlay(){if($('player')){$('player').innerHTML=ico(playing?'pause':'play',20);$('player').title=$('player').ariaLabel=playing?L.pause:L.play}paintPlay()}
+function paintPlay(){
+ if(!$('counter'))return;let t=nowPos();$('counter').textContent=clock(t,true);
+ if($('needle'))$('needle').style.left=100*(s.step? t/dur():(s.from+t)/(pcm.length/SR))+'%';
+ if($('seek'))$('seek').value=1000*t/dur();
+ if(s.step>0&&$('score')){
+  const q=t/beatTime(),parent=$('score'),idx=Math.floor(q/measure()),row=parent.children[idx]
+  let next=playing&&row?[...row.querySelectorAll('.sym')].find(o=>q>=+o.dataset.q&&q<+o.dataset.end):null
+  const prev=parent.querySelector('.sound')
+  if(prev!==next){
+   prev?.classList.remove('sound')
+   if(next){next.classList.add('sound');let x=next.getBoundingClientRect(),y=parent.getBoundingClientRect()
+    if(x.top<y.top||x.bottom>y.bottom)parent.scrollTop+=row.getBoundingClientRect().top-y.top
+   }
+  }
+ }
+}
+async function analyze(samples,bpm,token){
+ const xs=new Float32Array(Math.floor(samples.length/3));for(let i=0;i<xs.length;i++)xs[i]=(samples[i*3]+samples[i*3+1]+samples[i*3+2])/3
+ let peak=0;for(let x of xs)peak=Math.max(peak,Math.abs(x));
+ const frames=[],win=256,hop=160,scores=new Float32Array(117)
+ for(let i=0;i+win+116<xs.length;i+=hop){
+  if(i%(hop*32)===0){if(token!==job)return;if($('fill'))$('fill').style.width=10+85*i/xs.length+'%';await sleep(1)}
+  let sum=0;for(let j=i;j<i+win;j++)sum+=xs[j]**2;
+  let p=0
+  if(sum/win>Math.max(.0018,peak*.035)**2){
+   let cum=0
+   for(let k=1;k<=116;k++){let d=0;for(let j=i;j<i+win;j++){let z=xs[j]-xs[j+k];d+=z*z}cum+=d;scores[k]=cum?d*k/cum:1}
+   for(let k=8;k<116;k++)if(scores[k]<.22&&scores[k]<=scores[k-1]&&scores[k]<scores[k+1]){
+    let a=scores[k-1],b=scores[k],c=scores[k+1],f=8000/(k+.5*(a-c)/Math.max(.0000001,a-2*b+c));p=Math.round(69+12*Math.log2(f/440));break
+   }
+  }
+  frames.push(p)
+ }
+ let minTicks=.02*bpm/30,spans=[];
+ for(let i=0;i<frames.length;i++){
+  let w=frames.slice(Math.max(0,i-2),i+3).sort((a,b)=>a-b),p=w[w.length>>1],a=spans.at(-1)
+  if(a&&a.p===p)a.n++;else spans.push({i,p,n:1})
+ }
+ let notes=[];
+ for(let a of spans)if(a.p&&a.n>=4){
+  let q=Math.min(Math.ceil(samples.length/SR*bpm/30-1e-5)-1,Math.round(a.i*minTicks)),end=Math.max(q+1,Math.round((a.i+a.n)*minTicks)),prev=notes.at(-1)
+  if(prev&&prev.q===q){if(a.n>prev.n)notes.pop();else continue}
+  if(notes.length&&notes.at(-1).q+notes.at(-1).d>q)notes.at(-1).d=q-notes.at(-1).q
+  notes.push({q,p:a.p,d:end-q,n:a.n})
+ }
+ return notes.length<2&&notes.reduce((z,n)=>z+n.n,0)<14?[]:notes.map(({q,p,d})=>({q,p,d}))
+}
+
+const paths={
+ play:'M7 4L20 12L7 20Z',pause:'M6 5h4v14H6zM14 5h4v14h-4z',back:'M5 5v14M19 5L8 12l11 7z',loop:'M20 9V7a2 2 0 0 0-2-2H5l3-3M4 15v2a2 2 0 0 0 2 2h13l-3 3M5 5l3 3M19 19l-3-3',mic:'M9 5a3 3 0 0 1 6 0v7a3 3 0 0 1-6 0zM5 10v2a7 7 0 0 0 14 0v-2M12 19v3M9 22h6',
+ upload:'M12 16V3M6 9l6-6 6 6M4 15v4q0 2 2 2h12q2 0 2-2v-4',down:'M12 3v13m-5-5 5 5 5-5M4 16v3q0 2 2 2h12q2 0 2-2v-3',
+ arrow:'M3 12h17m-6-6 6 6-6 6',left:'M21 12H4m6-6-6 6 6 6',next:'M9 5l7 7-7 7',folder:'M3 7V5q0-1 2-1h4l2 3h9q1 0 1 2v9q0 2-2 2H5q-2 0-2-2ZM3 10h18',help:'M21.5 12a9.5 9.5 0 1 1-19 0 9.5 9.5 0 1 1 19 0M9 9a3 3 0 0 1 6 0c0 2.5-3 2.3-3 5M12 17h.01',
+ check:'M4 12l5 5L20 6',shield:'M12 2L4 5v6q0 7 8 11 8-4 8-11V5zM8.5 12l2.5 2 4.5-5',edit:'M4 16L16 4q2-2 4 0t0 4L8 20l-5 1zM14 6l4 4',undo:'M9 5l-6 6 6 6M4 11h10q7 0 7 8',redo:'M15 5l6 6-6 6M20 11H10q-7 0-7 8',lock:'M6 10V8a6 6 0 0 1 12 0v2M4 10h16v11H4ZM12 14v3',x:'M5 5l14 14M19 5 5 19',
+ note:'M9 17V5l11-2v12M9 9l11-2M9 17a3.5 3 0 1 1-7 0 3.5 3 0 1 1 7 0M20 15a3.5 3 0 1 1-7 0 3.5 3 0 1 1 7 0',save:'M4 3h13l4 4v14H3V3zM7 3v6h9V3M7 21v-8h10v8',trash:'M3 6h18M9 3h6M6 6l1 15h10l1-15M10 10v7m4-7v7',vol:'M3 9h4l5-4v14l-5-4H3ZM16 8q4 4 0 8M19 5q7 7 0 14',mute:'M3 9h4l5-4v14l-5-4H3ZM16 9l6 6m0-6-6 6',wave:'M3 10v4M7.5 6v12M12 3v18M16.5 8v8M21 10v4',sheet:'M5 2h10l5 5v15H5zM14 2v6h6M9 12h7M9 16h7',piano:'M2 4h20v16H2zM8.5 13v7M15.5 13v7M7 4v9h3V4M14 4v9h3V4',clock:'M21 12a9 9 0 1 1-18 0 9 9 0 1 1 18 0M12 6v6l4 2',scissors:'M9 6a3 3 0 1 1-6 0 3 3 0 1 1 6 0M9 18a3 3 0 1 1-6 0 3 3 0 1 1 6 0M8 8l12 12M8 16 20 4',refresh:'M20 10a8 8 0 1 0-1 7M20 4v6h-6',add:'M12 4v16M4 12h16',minus:'M4 12h16',branch:'M5 4v12a4 4 0 1 0 4 4M5 14q14 0 13-10M14 7l4-4 4 4'
+};
+const ico=(id,w=18)=>`<svg aria-hidden="true" width="${w}" height="${w}" viewBox="0 0 24 24" fill="${['play','pause'].includes(id)?'currentColor':'none'}" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="${paths[id]}"/></svg>`;
+const logo=`<svg viewBox="0 0 38 38" aria-hidden="true"><rect width="38" height="38" rx="12" fill="#7046e9"/><path d="M8.5 17v5m5-11v17m5-20v16m5-10v14m5-11v5" fill="none" stroke="white" stroke-width="3" stroke-linecap="round"/></svg>`;
+let cv=0;
+function cover(theme=0){
+ const id='art'+cv++,c=[['#7869d5','#ffd1bb','#fff6da','#987dd6','#6551ac','#44387e'],['#c2e3e2','#ffdbc4','#fff6ce','#80bbb9','#47778c','#234b63'],['#ffa990','#ffe0ac','#fff4da','#ef806e','#cb5872','#653463']][theme];
+ return `<div class="cover"><svg width="100%" height="100%" viewBox="0 0 64 64" aria-hidden="true"><defs><linearGradient id="${id}" x2="0" y2="1"><stop stop-color="${c[0]}"/><stop offset=".72" stop-color="${c[1]}"/></linearGradient></defs><path fill="url(#${id})" d="M0 0h64v64H0z"/><circle cx="40" cy="25" r="10" fill="${c[2]}"/><path fill="${c[3]}" d="M0 35Q10 25 23 34T43 36L64 27V64H0Z"/><path fill="${c[4]}" d="M0 30Q14 32 28 42T64 34V64H0Z"/><path fill="${c[5]}" d="M0 58Q18 42 38 48T64 46V64H0Z"/><path stroke="#fff" stroke-opacity=".9" stroke-width="1" d="M10 16l4 1 3-3m2 7 3 1 3-3" fill="none"/></svg></div>`
+}
+const act=(d,body,c='',dis=false,attrs='')=>`<button type="button" data-a="${d}" class="${c}" ${dis?'disabled':''} ${attrs}>${body}</button>`, ib=(d,k,title,extra='',dis=false)=>act(d,ico(k),'icon '+extra,dis,`title="${title}" aria-label="${title}"`),btn=(d,t,k='',ex='',dis=false)=>act(d,(k?ico(k,16):'')+t,'btn '+ex,dis),seg=(list,v,action)=>`<div class="seg">${list.map(([key,t])=>act(action+':'+key,t,key===v?'on':'',false,`aria-pressed="${key===v}"`)).join('')}</div>`,tag=(t,k='',c='')=>`<span class="tag ${c}">${k?ico(k,13):''}${t}</span>`;
+
+const languages=[['zh','简体中文','zh-Hans'],['en','English','en'],['es','Español','es'],['ja','日本語','ja'],['ko','한국어','ko'],['id','Bahasa Indonesia','id'],['th','ไทย','th']]
+const settingsKey='humfolio.display.v2'
+const valid=(n,a,f)=>a.includes(n)?n:f
+let prefs={};try{prefs=JSON.parse(localStorage.getItem(settingsKey))||{}}catch{}
+const supported=languages.map(x=>x[0])
+let explicitLocale=valid(prefs.lang,supported,null)
+let lang=valid(prefs.lang,supported,[...(navigator.languages||[]),navigator.language].filter(Boolean).map(v=>v.toLowerCase().split('-')[0]).find(v=>supported.includes(v))||'en')
+let view=valid(prefs.view,['roll','staff'],'roll'),nameMode=valid(prefs.names,['abc','off'],'abc'),L,loc,numberFormat
+function useLanguage(){
+ const index=supported.indexOf(lang)
+ L=Object.fromEntries(Object.entries(labels).map(([k,v])=>[k,v[index]]))
+ loc=languages[index][2];document.documentElement.lang=loc
+ document.title=L.brand+' · '+L.melody;numberFormat=new Intl.NumberFormat(loc,{maximumFractionDigits:2})
+}
+useLanguage()
+const msg=(k,v)=>L[k].replace('{0}',String(v))
+const num=v=>numberFormat.format(v)
+const noteName=(p,oct=true)=>oct?pitch(p):names[p%12]
+function displayTitle(){return s.isDemo&&s.autoTitle?L.demo:s.title}
+function preference(kind,value){
+ stopPair()
+ if(kind==='language'){
+  if(!supported.includes(value))return
+  lang=value;explicitLocale=value;useLanguage();clearTimeout(tipTimer);$('toast').textContent=''
+ }else if(kind==='staff'){
+  
+  view=value
+ }else if(kind==='names')nameMode=value
+ let selected=s.step===1?sel:barSel
+ render()
+ if($('score')){
+ const btn=s.step===1?document.querySelector('#score [data-a="note:'+selected+'"]'):document.querySelector('#score .pickbar')
+ if(btn&&!playing){let rect=btn.getBoundingClientRect(),par=$('score').getBoundingClientRect()
+ if(rect.top<par.top||rect.bottom>par.bottom)$('score').scrollTop+=btn.closest('.measure').getBoundingClientRect().top-par.top}
+ }
+ try{localStorage.setItem(settingsKey,JSON.stringify({lang:explicitLocale,view,names:nameMode}))}catch{toast(L.unsavedPrefs)}
+}
+let pair=null,solo=null
+function stopPair(){
+ if(solo){try{solo.stop()}catch{}solo.disconnect();solo=null}
+ if(!pair)return
+ let old=pair;pair=null;cancelAnimationFrame(old.frame);old.node.onended=null
+ try{old.node.stop()}catch{}old.node.disconnect()
+ if($('ab')){$('ab').innerHTML=ico('phones',17)+L.compare;$('ab').setAttribute('aria-pressed','false')}
+ qa('[data-a^="listen:"]').forEach(n=>n.classList.remove('hearing'))
+}
+function compare(){
+ if(pair){stopPair();return}
+ const n=s.notes[sel];if(!n)return
+ stop();pos=n.q*grid();syncPlay()
+ const a=audio(),left=Math.max(0,n.q-2)*grid(),right=Math.min(dur(),(n.q+Math.min(n.d,8)+2)*grid())
+ const start=Math.round(left*SR),len=Math.round((right-left)*SR),gap=Math.round(.22*SR)
+ if(len<=0)return
+ const raw=pcm.subarray(Math.round(s.from*SR)+start,Math.round(s.from*SR)+start+len)
+ const piano=mix('piano').subarray(start,start+len),b=a.createBuffer(1,2*len+gap,SR),buf=b.getChannelData(0)
+ for(let i=0;i<len;i++){
+  const fade=Math.min(1,i/220,(len-i)/220);buf[i]=(raw[i]||0)*fade;buf[len+gap+i]=(piano[i]||0)*fade
+ }
+ const node=a.createBufferSource();node.buffer=b;node.connect(a.destination)
+ const sequence=pair={node,frame:0};node.onended=()=>{if(pair===sequence)stopPair()}
+ const at=a.currentTime;node.start(at)
+ let prev=-1
+ function show(){
+  if(pair!==sequence||!$('ab'))return
+  const k=(a.currentTime-at)*SR<len+gap/2?0:1
+  if(k!==prev){
+   prev=k;$('ab').innerHTML=ico('pause',15)+(k?'2 · '+L.piano:'1 · '+L.listen)+'  /  '+L.stop
+   $('ab').setAttribute('aria-pressed','true')
+   qa('[data-a^="listen:"]').forEach((n,i)=>n.classList.toggle('hearing',i===k))
+  }
+  sequence.frame=requestAnimationFrame(show)
+ }show()
+}
+
+
+Object.assign(paths,{
+ globe:'M22 12a10 10 0 1 1-20 0 10 10 0 1 1 20 0M2 12h20M12 2c-5 5-5 15 0 20 5-5 5-15 0-20',
+ phones:'M3 17v-5a9 9 0 0 1 18 0v5M3 14q0-2 2-2h2v8H5q-2 0-2-2zM21 14q0-2-2-2h-2v8h2q2 0 2-2z',
+ roll:'M3 17h5m1-5h4m1-6h7m-5 10h5M3 16h5m1-5h4m1-6h7m-5 10h5',
+ staff:'M2 5h20M2 10h20M2 15h20M2 20h20M15 4v10a2.8 2.8 0 1 1-3-2.8h3',
+ chevron:'M6 9l6 6 6-6', eye:'M2 12Q12-3 22 12 12 27 2 12ZM15 12a3 3 0 1 1-6 0 3 3 0 1 1 6 0',
+ prev:'M15 5l-7 7 7 7'
+})
+function renderNav(){
+ const nav=[L.recordStep,L.reviewStep,L.arrangeStep,L.exportStep]
+ $('head').innerHTML=`<div class="brand">${logo}${L.brand}</div><nav class="steps" aria-label="${L.steps}">${nav.map((n,i)=>act('step:'+i,`<b>${i<s.step?ico('check',15):i+1}</b><span>${n}</span>`,s.step===i?'active':s.step>i?'past':'',!allowed(i),s.step===i?'aria-current="step"':'')).join('<i></i>')}</nav><div class="actions"><label class="locale">${ico('globe',17)}<span>${languages.find(o=>o[0]===lang)[1]}</span>${ico('chevron',14)}<select id="language" aria-label="${L.language}" title="${L.language}">${languages.map(([l,n,b])=>`<option value="${l}" lang="${b}" ${l===lang?'selected':''}>${n}</option>`).join('')}</select></label><i></i>${act('library',ico('folder')+'<span>'+L.library+'</span>','libraryBtn',false,`aria-label="${L.library}" title="${L.library}"`)}${ib('help','help',L.help)}</div>`
+}
+const heading=(title,sub,side='')=>`<div class="between heading"><div class="narrow"><h1>${title}</h1><p class="sub">${sub}</p></div>${side}</div>`
+const wave=()=>`<div class="wave" id="wave"><canvas id="canvas"></canvas>${s.step?'':`<div class="axis num" id="axis"></div><div class="marker" data-handle="from" tabindex="0" role="slider" aria-label="${L.start}"></div><div class="marker" data-handle="to" tabindex="0" role="slider" aria-label="${L.end}"></div>`}<div class="needle" id="needle"></div></div>`
+function controls(extra=''){
+ return `<div class="between transport"><div class="row player">${ib('rewind','back',L.back)}<button class="play" data-a="play" id="player" title="${L.play}" aria-label="${L.play}">${ico('play',20)}</button>${act('loop',ico('loop'),'icon '+(loop?'on':''),false,`title="${L.loop}" aria-label="${L.loop}" aria-pressed="${loop}"`)}<div class="time num"><span id="counter">${clock(0,true)}</span> <em>/ <span id="length">${clock(dur(),true)}</span></em></div></div>${extra}</div>`
+}
+const viewPicker=()=>seg([['roll',ico('roll',17)+L.roll],['staff',ico('staff',17)+L.staff]],view,'staff')
+function home(){
+ const sub=s.isDemo?L.intro:L.ready
+ return heading(L.home,sub)+
+ `<div class="inputs">${[['rec','mic',L.record,L.recordSub],['import','upload',L.import,'WAV · MP3 · M4A']].map(([k,i,label,desc])=>act(k,`<span class="tile">${ico(i,28)}</span><span><b>${label}</b><small>${desc}</small></span><span class="arrow">${ico('next',19)}</span>`,'card pick '+k)).join('')}</div>
+ <section class="card source"><div class="between"><div class="asset row narrow">${cover(s.isDemo?0:1)}<div class="narrow"><div class="group"><h2 dir="auto">${esc(displayTitle())}</h2>${ib('rename','edit',L.rename)}${s.isDemo?tag(L.sample):''}</div><small>${s.isDemo?L.hum:L.local} · ${clock(pcm.length/SR)}</small></div></div><div class="row">${s.isDemo?'':act('sample',L.example,'link')}${act('trim',ico('scissors',16)+'<span id="clip"></span>','btn slim')}</div></div>
+ ${wave()}${controls(`<div class="meta row"><label>${L.tempo} <input id="bpm" class="field bpm" type="number" min="50" max="180" value="${s.bpm}"> BPM</label>${btn('tap',L.tap,'','tap')}<label>${L.meter}<select id="meter">${options([[4,'4/4'],[3,'3/4']],s.meter)}</select></label></div>`)}
+ <div id="hint"></div></section><div class="between foot"><div class="group viewOptions"><span>${L.view}</span>${viewPicker()}</div>${act('analyze',L.analyze+' '+ico('arrow',19),'primary',false,'id="analyze"')}</div>
+ <div class="privacy">${ico('shield',15)} ${L.privacy}</div>`
+}
+const clef=`<svg viewBox="0 0 28 90" class="clef" aria-hidden="true"><path d="M16 8Q12 13 13 25L21 75Q23 88 12 86Q6 85 7 80M16 8C34 23 1 37 3 53C5 71 29 66 24 51C21 40 5 47 12 56" fill="none" stroke="currentColor" stroke-width="2.5" stroke-linecap="round"/><path fill="currentColor" d="M17 9Q11 14 13 22Q15 14 18 13L17 9M17 26C20 29 3 43 3 55Q0 44 17 26M11 57C4 50 14 41 21 47Q11 46 11 57"/><circle fill="currentColor" cx="9.5" cy="80" r="3.5"/></svg>`
+function score(showChords=false,print=false){
+ const st=print||view==='staff',pitches=s.notes.map(n=>n.p),lo=pitches.length?Math.min(...pitches):60,hi=pitches.length?Math.max(...pitches):72
+ const mid=(lo+hi)/2,factor=86/Math.max(12,hi-lo)
+ return `<div class="score ${st?'notation':'pitches'}" id="${print?'outputScore':'score'}">${Array.from({length:bars()},(_,b)=>{
+  let chords=showChords?act('bar:'+b,(s.pins[b]?ico('lock',12):'')+harmony(b).name,'chord'):''
+  const cells=segments(b).map(n=>{
+   const desc=msg('bar',b+1)+' · '+(n.p?noteName(n.p)+' · '+L.beats+' '+num(n.d/2):showChords?L.selectBar:L.addNote)
+   let face=st?glyph(n):n.p?`<span class="pitchBlock ${n.d===1?'tiny':''}" style="top:${(56-(n.p-mid)*factor).toFixed(1)}px">${nameMode==='abc'?noteName(n.p,false):''}</span>`:'<span class="spaceNote">+</span>'
+   let cls='sym '+(!print&&!showChords&&n.i>=0?(s.flag===n.i?'flag ':'')+(sel===n.i?'chosen ':''):'')+(n.p?'':' muted')
+   return act(showChords?'bar:'+b:n.i<0?'insert:'+n.q:'note:'+n.i,face,cls,false,`data-q="${n.q}" data-end="${n.q+n.d}" style="left:${(n.q-b*measure())/measure()*100}%;width:${n.d/measure()*100}%" aria-label="${desc}" title="${desc}"`)
+  }).join('')
+  return `<div class="measure ${showChords&&barSel===b&&!print?'pickbar':''}"><div class="between mhead">${act('bar:'+b,String(b+1).padStart(2,'0'),'num',false,`aria-label="${msg('bar',b+1)}"`)}${chords}</div><div class="lineOfMusic">${st?clef:''}<div class="symbols ${st?'staff':'rollGrid'}" style="--beat:${100/s.meter}%">${cells}</div></div></div>`
+ }).join('')}</div>`
+}
+const titleLine=()=>'<bdi>'+esc(displayTitle())+'</bdi> · '+s.meter+'/4 · '+s.speed+' BPM'
+const saveButtons=()=>`<div class="row"><span class="save-state">${s.dirty?L.dirty:s.id?L.saved:''}</span>${s.locked.length?btn('versions',L.versions+' '+s.locked.length,'branch'):''}${btn('save',L.save,'save')}</div>`
+function paper(chords){
+ const tools=chords?tag(L.melody+' v'+s.ver,'lock','ok'):ib('undo','undo',L.undo,'',!past.length)+ib('redo','redo',L.redo,'',!future.length)
+ const eye=view==='roll'?act('names:'+(nameMode==='abc'?'off':'abc'),ico('eye',15)+L.names,'nameMode '+(nameMode==='abc'?'on':''),false,`aria-pressed="${nameMode==='abc'}"`):''
+ return `<section class="card paper"><div class="between"><div class="row"><h2>${chords?L.chords:L.melody}</h2><small>${L.barCount} · ${bars()}</small></div>${viewPicker()}</div>
+ ${score(chords)}<div class="between edge"><div class="group">${eye}<small>${chords?L.arrHint:view==='roll'?L.pitchHint:L.editHint}</small></div><div class="group">${tools}</div></div></section>`
+}
+function review(){
+ const n=s.notes[sel],m=n?Math.floor(n.q/measure())+1:1
+ return heading(L.review,titleLine()+' · '+L.draft,saveButtons())+`<section class="card bar">${controls('<div class="listenTools">'+seg([['raw',ico('mic',16)+L.listen],['piano',ico('piano',15)+L.piano]],listen,'listen')+act('compare',ico('phones',17)+L.compare,'btn soft',!n,'id="ab" aria-pressed="false" aria-live="polite"')+'</div>')}${wave()}</section>
+ <div class="split"><div class="stack">${paper(false)}
+ ${Number.isInteger(s.flag)?`<div class="cue compareCue"><div>${ico('phones',21)}</div><div class="sp"><b>${L.cue}</b><p>${s.notes[s.flag].p===68?L.cueSub:L.guide} <strong dir="ltr">${pitch(s.notes[s.flag].p)} → G4</strong></p></div><div class="group">${act('ignore',L.keep,'btn')+act('correct',msg('correct','G4'),'btn confirmCue')}</div></div>`:`<p class="note">${s.prepared?L.editHint:L.estimate}</p>`}
+ </div><aside class="card panel editor">${n?`<div class="between"><h2>${L.note}</h2><small>${msg('bar',m)}</small></div>
+ <div class="between my navnotes">${ib('move:-1','prev',L.prev,'',sel===0)}<b class="bigpitch">${pitch(n.p)}</b>${ib('hear','vol',L.hear)}${ib('move:1','next',L.next,'',sel===s.notes.length-1)}</div>
+ <div class="ctrl my">${btn('lower',L.lower,'minus')+btn('higher',L.higher,'add')}</div>
+ <div class="between my"><span>${L.beats}</span><div class="group">${ib('shrink','minus',L.shorten,'',n.d<=1)}<strong>${num(n.d/2)}</strong>${ib('extend','add',L.extend)}</div></div>
+ <div class="ctrl">${btn('split',L.split,'','',n.d<=1)+btn('merge',L.merge,'','',!s.notes[sel+1])}</div><div class="edge between">${act('delnote',ico('trash',15)+L.deleteNote,'danger small')}<small>${L.count} · ${s.notes.length}</small></div>`:`<p>${L.addNote}</p>`}
+ <div class="myLast">${act('lock',ico('lock',16)+L.lock,'primary full',!n)}</div></aside></div>
+ <div class="endbtn">${btn('step:0',L.backInput,'left')}<small>${s.prepared?L.demoInfo:L.privacy}</small></div>`
+}
+
+
+function selectNote(i,scroll){
+ stop();sel=i;pos=s.notes[i].q*grid();render();preview(s.notes[i].p)
+ if(scroll){
+  const n=document.querySelector('#score [data-a="note:'+i+'"]'),container=$('score')
+  if(n&&container){const c=container.getBoundingClientRect(),r=n.getBoundingClientRect();if(r.top<c.top||r.bottom>c.bottom)container.scrollTop+=n.closest('.measure').getBoundingClientRect().top-c.top}
+ }
+}
+function allowed(i){return i===0||s.base===settings()&&(i===1||i>=2&&!!s.ver)}
+function options(xs,value){return xs.map(([k,t])=>`<option value="${k}" ${k===value?'selected':''}>${t}</option>`).join('')}
+function drawWave(){updateAnalyze();
+ let cn=$('canvas');if(!cn)return;
+ let dpr=Math.min(2,window.devicePixelRatio||1),w=cn.clientWidth,h=cn.clientHeight;if(!w||!h)return;cn.width=w*dpr;cn.height=h*dpr;
+ const c=cn.getContext('2d');c.scale(dpr,dpr);
+ const signal=s.step>=2?playbackData():pcm;const clipSeconds=pcm.length/SR,l=s.step?0:s.from/clipSeconds*w,r=s.step?w:s.to/clipSeconds*w,a=s.step===1?s.from*SR:0,sz=s.step===1?rawDuration()*SR:signal.length;
+ c.fillStyle='#f6f5f9';c.fillRect(0,0,w,h);c.fillStyle='#f1edff';c.fillRect(l,0,r-l,h);c.fillStyle='#7151c612';for(let x=0;x<w;x+=w/40)c.fillRect(x,0,1,h)
+ const g=c.createLinearGradient(0,0,w,0);g.addColorStop(0,'#8361ef');g.addColorStop(.45,'#6042d9');g.addColorStop(1,'#9169f1');
+ const step=w<480?2.6:3.8;let peaks=[];for(let x=0;x<w;x+=step){let peak=0,st=Math.floor(a+sz*x/w),end=Math.min(signal.length,Math.floor(a+sz*(x+step)/w));for(let i=st;i<end;i+=Math.max(1,Math.floor((end-st)/550)))peak=Math.max(peak,Math.abs(signal[i]));peaks.push(peak)}
+ const max=Math.max(.02,...peaks);
+ peaks.forEach((peak,i)=>{let x=i*step+1,H=Math.max(2,Math.pow(peak/max,.8)*h*.84);c.fillStyle=(x>=l&&x<=r)?g:'#bebacc';c.beginPath();c.roundRect(x,(h-H)/2,step*.63,H,1.3);c.fill()})
+ if(!s.step){
+  const n=w<480?4:8;$('axis').innerHTML=Array.from({length:n+1},(_,i)=>`<span style="left:${i/n*100}%">${clock(clipSeconds*i/n,clipSeconds/n%1>.01)}</span>`).join('');
+  qa('[data-handle]').forEach(el=>{const v=s[el.dataset.handle];el.style.left=`calc(${v/clipSeconds*100}% - 1.5px)`;el.setAttribute('aria-valuenow',v.toFixed(2));el.setAttribute('aria-valuemax',clipSeconds);el.setAttribute('aria-valuemin','0')});
+  $('clip').textContent=L.trim+' · '+num(rawDuration())+' s';$('length').textContent=clock(rawDuration(),true);
+  $('analyze').disabled=rawDuration()<4.999999||rawDuration()>120.000001;
+  $('hint').innerHTML=$('analyze').disabled?`<div class="warning">${L.range} ${rawDuration()>120?act('short',L.limit,'link'):''}</div>`:''
+ }
+ paintPlay()
+}
+function segments(b){
+ const a=measure()*b,end=a+measure(),out=[];let cur=a;
+ for(let [i,n] of s.notes.entries()){
+  let lo=Math.max(a,n.q),hi=Math.min(end,n.q+n.d);
+  if(lo>=hi)continue;if(lo>cur)out.push({q:cur,d:lo-cur,i:-1});
+  out.push({q:lo,d:hi-lo,i,p:n.p,tied:n.q<a,more:n.q+n.d>end});cur=hi
+ }
+ if(cur<end)out.push({q:cur,d:end-cur,i:-1});return out
+}
+function glyph(n){
+ if(!n.p){
+  return '<svg aria-hidden="true" width="15" height="30" viewBox="0 0 15 30" fill="currentColor">'+(n.d===1?'<path d="M3 7a3 3 0 1 0 4 3q3 1 5-3L6 25H4l5-13Q1 15 3 7Z"/>':n.d<4?'<path d="M4 1L11 9 6 15 11 21Q2 18 7 27 0 21 7 19L3 14 8 8Z"/>':'<path d="M2 11h11v5H2z"/>')+'</svg>'
+ }
+ const m=n.p%12,z=[0,0,1,1,2,3,3,4,4,5,5,6][m],acc=names[m].includes('♯')?'♯':'',oct=Math.floor(n.p/12)-5
+  const trueV=z+oct*7,shift=trueV< -3?Math.ceil((-3-trueV)/7):trueV>15?-Math.ceil((trueV-15)/7):0
+  const v=trueV+shift*7,top=89-5*v;let ext=shift?'<'+'span style="position:absolute;top:1px;font:10px system-ui">'+pitch(n.p)+'</span>':''
+  for(let k=0;k>=v;k-=2)ext+=`<span style="position:absolute;top:${89-5*k}px;width:18px;border-top:1px solid"></span>`
+  for(let k=12;k<=v;k+=2)ext+=`<span style="position:absolute;top:${89-5*k}px;width:18px;border-top:1px solid"></span>`
+  return ext+`<span class="headnote ${n.d<4?'filled':''}" style="top:${top-4}px"></span>${n.d<8?`<span class="stem" style="top:${v<6?top-28:top}px;transform:translateX(${v<6?5:-5}px)"></span>`:''}<span style="position:absolute;top:${top-11}px;margin-right:24px;font-size:14px">${acc}</span>${n.d===1?`<small style="position:absolute;top:${v<6?top-35:top+16}px;margin-left:${v<6?15:-5}px">⟍</small>`:''}${n.d===3||n.d===6?`<span style="position:absolute;top:${top-11}px;left:65%">·</span>`:''}`
+}
+const styleName=()=>[L.soft,L.pop][s.style]
+function arr(){
+ let b=barSel,a=s.vol;
+ return heading(L.arrange,titleLine()+' · '+L.melody+' v'+s.ver+' · '+L.key+' '+msg('major',names[s.key]),saveButtons())+`<section class="card bar">${controls(seg([['guide',L.voice],['off',L.backing],...(demoSync()?[['raw',L.vocal]]:[])],s.voice,'voice'))}${wave()}</section>
+ <div class="split"><div class="stack">${paper(true)}<section class="card panel"><div class="between"><h2>${L.tracks}</h2><div class="group muted">${L.tempo} <input class="field bpm" id="speed" aria-label="${L.tempo}" min="50" max="180" value="${s.speed}" type="number"> BPM</div></div>
+ <div class="mixer edge">${[L.melody,L.piano,L.bass,L.drums].slice(0,s.style?4:3).map((n,i)=>`<div class="mix ${!a[i]||!i&&s.voice!=='guide'?'off':''}">${ib('mute:'+i,a[i]?'vol':'mute',n+' · '+(a[i]?L.mute:L.unmute),'',!i&&s.voice!=='guide')}${n}<input type="range" value="${a[i]}" aria-label="${n} · ${L.volume}" data-vol="${i}" ${!i&&s.voice!=='guide'?'disabled':''}><small>${a[i]}</small></div>`).join('')}</div></section></div>
+ <aside class="card panel"><h2>${L.style}</h2><div class="styled">${[L.soft,L.pop].map((n,i)=>act('style:'+i,cover(i+1)+`<span>${n}<small>${i?L.popSub:L.softSub}</small></span><div class="sp"></div>${s.style===i?ico('check',18):''}`,'stylecard '+(s.style===i?'active':''))).join('')}</div>
+ <div class="between edge"><h3>${L.chord} · ${msg('bar',b+1)}</h3>${tag(harmony(b).name)}</div>
+ <div class="between my">${btn('reharm',L.reharm,'refresh','',s.pins[b])}${btn('pin',s.pins[b]?L.pinned:L.pin,'lock',s.pins[b]?'soft':'')}</div>
+ <p class="note">${demoSync()?L.aligned:L.noSync}</p>
+ <div class="edge">${act('step:3',L.export+' '+ico('arrow'),'primary full')}</div></aside></div>
+ <div class="endbtn">${btn('step:1',L.fork,'branch')+btn('favorite',L.favorite,'save')}</div>`
+}
+function formats(){return [['wav','WAV · '+L.backing,L.backOnly,'wave'],['mix','WAV · '+L.mix,demoSync()?L.vocal:L.syncOff,'mic'],['midi',L.midi,L.parts,'piano'],['xml','MusicXML',L.chords,'note'],['print',L.print,L.staff+' · PDF','sheet']]}
+function exporting(){
+ let item=formats().find(x=>x[0]===format),fmt=format,dry=!s.vol.slice(1,s.style?4:3).some(Boolean);
+ return heading(L.exportStep,esc(displayTitle())+' · '+L.melody+' v'+s.ver,saveButtons())+`<div class="split"><div class="stack"><div class="card pad"><h2>${L.choose}</h2><div class="options">${formats().map(([k,v,sub,icon])=>act('format:'+k,`<span class="tile">${ico(icon,22)}</span><div>${v}<small>${sub}</small></div><span class="sp"></span>${k===fmt?ico('check',16):''}`,'option '+(k===fmt?'active':''),k==='mix'&&!demoSync())).join('')}</div></div><div class="card bar">${controls(`<span class="muted slim">${fmt==='xml'||fmt==='print'?L.hearMel:fmt==='midi'?L.hearAll:L.hearFile}</span>`)}${wave()}</div></div>
+ <section class="card panel"><h2>${L.preview}</h2><div class="opt-summary my">${[[L.title,esc(displayTitle())],[L.format,item[1]],[L.style,styleName()],[L.tempo,s.speed+' BPM'],[L.duration,clock(dur(),true)],[L.melody,'v'+s.ver+' · '+L.locked]].map(x=>`<div class="between"><span class="muted">${x[0]}</span><b class="truncate">${x[1]}</b></div>`).join('')}</div>
+ <p class="small muted my">${dry&&['mix','wav'].includes(fmt)?L.dry:({wav:L.backOnly+' · 24 kHz / 16 bit / mono',mix:L.hum+' · 24 kHz / 16 bit / mono',midi:L.midiInfo,xml:L.xmlInfo,print:L.printInfo})[fmt]}</p>
+ ${act('download',ico('down')+(fmt==='print'?L.pdf:L.download),'primary full',dry&&['mix','wav'].includes(fmt))}</section></div><div class="between foot">${btn('step:2',L.backArr,'left')+btn('new',L.new,'add')}</div>`
+}
+function wav(x){let out=new ArrayBuffer(44+x.length*2),v=new DataView(out),put=(i,w)=>[...w].forEach((a,k)=>v.setUint8(i+k,a.charCodeAt(0)));
+ put(0,'RIFF');v.setUint32(4,36+x.length*2,true);put(8,'WAVEfmt ');v.setUint32(16,16,true);v.setUint16(20,1,true);v.setUint16(22,1,true);v.setUint32(24,SR,true);v.setUint32(28,SR*2,true);v.setUint16(32,2,true);v.setUint16(34,16,true);put(36,'data');v.setUint32(40,x.length*2,true);for(let i=0;i<x.length;i++)v.setInt16(44+2*i,Math.round(clamp(x[i],-1,1)*32767),true);return out}
+function midi(){
+ const be=(n,l)=>Array.from({length:l},(_,i)=>(n>>((l-i-1)*8))&255),vl=n=>{let x=[n&127];while(n>>=7)x.unshift((n&127)|128);return x},track=bs=>[77,84,114,107,...be(bs.length+4,4),...bs,0,255,47,0];
+ const tr=tracks().filter(x=>x.length),arr=[77,84,104,100,0,0,0,6,0,1,0,tr.length+1,1,224,...track([0,255,81,3,...be(Math.round(60000000/s.speed),3),0,255,88,4,s.meter,2,24,8])];
+ tr.forEach((ev,i)=>{let chan=[0,1,2,9][i],nm=['Melody','Keys','Bass','Drums'][i],bs=[0,255,3,nm.length,...Array.from(nm,n=>n.charCodeAt(0)),0,192+chan,[0,4,33,0][i]],last=0;
+ let events=ev.flatMap(n=>[[Math.round(n.q*240),144+chan,n.p,i?78:94],[Math.round((n.q+n.d)*240),128+chan,n.p,0]]).sort((a,b)=>a[0]-b[0]||a[1]-b[1]);
+ for(let [t,...msg] of events){bs.push(...vl(t-last),...msg);last=t}
+ arr.push(...track(bs))});return new Uint8Array(arr)
+}
+function xml(){
+ let spell=p=>`<step>${names[p%12][0]}</step>${names[p%12].length>1?'<alter>1</alter>':''}<octave>${Math.floor(p/12)-1}</octave>`;
+ let body=Array.from({length:bars()},(_,i)=>{
+ let c=harmony(i),r=c.ch[0];return `<measure number="${i+1}">${i?'':`<attributes><divisions>480</divisions><key><fifths>0</fifths></key><time><beats>${s.meter}</beats><beat-type>4</beat-type></time><clef><sign>G</sign><line>2</line></clef></attributes><direction><direction-type><words>♩ = ${s.speed}</words></direction-type><sound tempo="${s.speed}"/></direction>`}<harmony><root><root-step>${names[r%12][0]}</root-step>${names[r%12].length>1?'<root-alter>1</root-alter>':''}</root><kind>${c.name.endsWith('m')?'minor':'major'}</kind></harmony>${segments(i).map(n=>{
+ let out='',d=n.d;while(d){let part=[8,6,4,3,2,1].find(v=>v<=d),a=n.p&&(n.tied||d<n.d),b=n.p&&(n.more||d>part),ties=t=>(a?`<${t} type="stop"/>`:'')+(b?`<${t} type="start"/>`:'');
+ out+=`<note>${n.p?'<pitch>'+spell(n.p)+'</pitch>':'<rest/>'}<duration>${part*240}</duration>${ties('tie')}<type>${({1:'eighth',2:'quarter',3:'quarter',4:'half',6:'half',8:'whole'})[part]}</type>${part%3===0?'<dot/>':''}${a||b?'<notations>'+ties('tied')+'</notations>':''}</note>`;d-=part}return out}).join('')}</measure>`
+ }).join('')
+ return `<?xml version="1.0" encoding="UTF-8"?><score-partwise version="4.0"><work><work-title>${esc(displayTitle())}</work-title></work><part-list><score-part id="P1"><part-name>Melody</part-name></score-part></part-list><part id="P1">${body}</part></score-partwise>`
+}
+function download(){
+ stop();syncPlay()
+ if(format==='print'){$('sheetprint').innerHTML=`<h1>${esc(displayTitle())}</h1><div class="between"><p>${L.staff} · ${s.meter}/4 · ${s.speed} BPM</p>${styleName()} · v${s.ver}</div>${score(true,true)}`;window.print();return}
+ let midiFmt=format==='midi',xmlFmt=format==='xml',data=xmlFmt?xml():midiFmt?midi():wav(playbackData()),ext=xmlFmt?'musicxml':midiFmt?'mid':'wav',a=document.createElement('a');a.href=URL.createObjectURL(new Blob([data],{type:xmlFmt?'application/vnd.recordare.musicxml+xml':midiFmt?'audio/midi':'audio/wav'}));a.download=[displayTitle(),'v'+s.ver,styleName(),format==='mix'?L.mix:format==='wav'?L.backing:format==='xml'?L.melody:L.midi].join('-').replace(/[\\/:*?"<>|]/g,'_')+'.'+ext;a.click();setTimeout(()=>URL.revokeObjectURL(a.href),30000);toast(L.done+' · '+a.download)
+}
+
+const box=$('box'),app=$('app')
+let taps=[],activeDialog='',pending=null,drag=null,dbp,recordTimer,recorder,monitor,recTime=0
+function toast(v){clearTimeout(tipTimer);$('toast').textContent=v;tipTimer=setTimeout(()=>$('toast').textContent='',3000)}
+function render(reset=false){stopPair();
+ let y=$('score')?.scrollTop||0;renderNav();app.className=s.step===0?'first':'';app.dataset.step=s.step;
+ app.innerHTML=[home,review,arr,exporting][s.step]();drawWave();syncPlay();
+ if(!reset&&$('score'))$('score').scrollTop=y;
+ if(reset)window.scrollTo({top:0,behavior:'instant'})
+}
+function savedState(){return clone({notes:s.notes,flag:s.flag,sel})}
+function dirty(){rev++;s.dirty=true}
+function changed(fn,playAgain=true){
+ let on=playing;stop();fn();render();if(playAgain&&on)start()
+}
+function edit(action,v){
+ let old=savedState(),n=s.notes[sel],next=s.notes[sel+1],error='',mark=s.flag==null?null:s.notes[s.flag],audition=true;
+ stop();
+ if(action==='insert'){
+  if(v>=Math.ceil(rawDuration()/grid()-1e-5))return toast(L.clipEnd);let i=s.notes.findIndex(nn=>nn.q>=v);if(i<0)i=s.notes.length
+  n={q:v,d:Math.min(2,(s.notes[i]?.q??units())-v),p:s.notes[i-1]?.p??s.notes[i]?.p??60};
+  if(n.d<=0){syncPlay();return toast(L.clipEnd)}
+  s.notes.splice(i,0,n);sel=i
+ }else if(!n)return;
+ else switch(action){
+  case 'correct':sel=s.flag;n=s.notes[sel];n.p=67;mark=null;break
+  case 'ignore':mark=null;audition=false;break
+  case 'lower':case 'higher':n.p=clamp(n.p+(action==='lower'?-1:1),28,94);break
+  case 'extend':if(n.q+n.d>=(next?.q??Math.ceil(rawDuration()/grid()-1e-5)))error=L.overlap;else n.d++;break
+  case 'shrink':if(n.d>1)n.d--;break
+  case 'split':if(n.d>1){let w=Math.floor(n.d/2);s.notes.splice(sel+1,0,{p:n.p,q:n.q+w,d:n.d-w});n.d=w}break
+  case 'merge':if(next){n.d=next.q+next.d-n.q;s.notes.splice(sel+1,1)}break
+  case 'delnote':s.notes.splice(sel,1);sel=Math.max(0,Math.min(sel,s.notes.length-1));audition=false;break
+ }
+ if(error){syncPlay();return toast(error)}
+ let index=s.notes.indexOf(mark);s.flag=index<0||mark?.p===67?null:index
+ past.push(old);if(past.length>100)past.shift();future=[];dirty();pos=n.q*grid();render();if(audition)preview(n.p)
+}
+function rewindEdit(undo){let a=undo?past:future,b=undo?future:past;if(!a.length)return;
+ stop();b.push(savedState());let r=a.pop();sel=r.sel;s.notes=r.notes;s.flag=r.flag;dirty();pos=(s.notes[sel]?.q||0)*grid();render()}
+function modal(title,html,kind='panel'){
+ activeDialog=kind;box.innerHTML=`<div class="between"><h2 id="dtitle">${title}</h2>${ib('close','x',L.close)}</div><div class="contents">${html}</div>`;box.setAttribute('aria-labelledby','dtitle');if(!box.open)box.showModal();if(title===L.saveBusy)box.querySelector('[data-a="close"]').disabled=true
+}
+function releaseMic(){clearInterval(recordTimer);cancelAnimationFrame(liveId);if(recorder?.state==='recording')recorder.stop();recorder=null;media?.getTracks().forEach(t=>t.stop());media=null;monitor?.disconnect();monitor=null}
+function dismiss(){job++;activeDialog='';pending=null;releaseMic();box.close()}
+box.oncancel=e=>{e.preventDefault();if(!$('dtitle')||$('dtitle').textContent!==L.saveBusy)dismiss()}
+function confirmAction(title,detail,t,cb){
+ stop();syncPlay();pending=cb;modal(title,`<p class="muted">${detail}</p><div class="endbtn">${btn('close',L.cancel)+btn('accept',t,'','strong')}</div>`)
+}
+function guard(fn){if(s.dirty)confirmAction(L.leave,L.lose,L.discard,fn);else fn()}
+function hintDialog(title,msg){modal(title,`<p class="muted">${msg}</p><div class="endbtn">${btn('close',L.close)+btn('import',L.import,'upload','strong')}</div>`)}
+function settings(){return [s.from,s.to,s.bpm,s.meter].join('/')}
+function snapshot(){return clone({notes:s.notes,bpm:s.bpm,meter:s.meter,from:s.from,to:s.to,key:s.key,style:s.style,vol:s.vol,speed:s.speed,alts:s.alts,pins:s.pins,ver:s.ver,flag:s.flag,voice:s.voice,volBefore:s.volBefore})}
+function remember(){if(!s.recalling&&s.ver&&s.step>=2){let i=s.locked.findIndex(o=>o.ver===s.ver&&!o.mark);if(i>=0)s.locked[i]=snapshot()}}
+function go(i){
+ if(i===s.step)return;
+ remember();stop(true);loop=false;barSel=0;
+ if(i===1&&s.ver){s.ver=0;s.speed=s.bpm;sel=0;past=[];future=[];listen='piano';dirty();toast(L.copy)}
+ if(i===3)format='wav'
+ if(i===0)taps=[]
+ s.step=i;lastMix=null;render(true)
+}
+function locked(){
+ if(!s.notes.length||s.notes.some((n,i)=>!Number.isInteger(n.q)||n.q<0||n.d<=0||n.q+n.d>(s.notes[i+1]?.q??Infinity)))return toast(L.check)
+ s.recalling=false;s.ver=1+Math.max(0,...s.locked.map(v=>v.ver));s.volBefore=null;s.style=0;s.key=calcKey(s.notes);s.speed=s.bpm;s.voice='guide';s.vol=[80,73,75,76];s.alts=[];s.pins=[];s.locked.push(snapshot());dirty();go(2)
+}
+function useVersion(i){
+ let z=s.locked[i];if(!z)return;remember();const apply=()=>{dismiss();stop(true);let data=clone(z);s.recalling=!!data.mark;delete data.mark;Object.assign(s,data);s.step=2;s.base=settings();dirty();past=[];future=[];sel=0;barSel=0;loop=false;render(true)}
+ if(s.step===1&&s.dirty)confirmAction(L.switch,L.switchSub,L.switch,apply);else apply()
+}
+function versions(){
+ remember();modal(L.versions,`<p class="muted">${L.switch}</p><div class="library">${s.locked.map((o,i)=>act('openver:'+i,`<span>${L.melody} v${o.ver} · ${o.style?L.pop:L.soft}<small>${o.speed} BPM · ${L.count} · ${o.notes.length}</small></span><div class="sp"></div>${o.mark?tag(L.savedTake):tag(L.locked,'lock','ok')}`,'stylecard my')).join('')}</div>`)
+}
+async function transcribe(){
+ stop(true);syncPlay();const token=++job,example=s.isDemo&&s.from===0&&s.to===20&&s.bpm===96&&s.meter===4
+ modal(L.loading,`<p id="phase" class="muted">${example?L.demoInfo:L.pitchScan}</p><div class="progress"><span id="fill" style="width:8%"></span></div>${btn('close',L.cancel)}`,'busy')
+ try{
+ await sleep(180);if(token!==job)return;
+ $('fill').style.width='25%';let notes=example?demoNotes():await analyze(pcm.subarray(Math.round(s.from*SR),Math.round(s.to*SR)),s.bpm,token)
+ if(token!==job)return;
+ if(!notes?.length){dismiss();return hintDialog(L.silent,L.tryAgain)}
+ $('phase').textContent=L.quantize;$('fill').style.width='85%';await sleep(example?510:240);if(token!==job)return;
+ dismiss();if(s.base&&s.base!==settings()){s.locked=[];s.id=null}
+ s.prepared=example;s.base=settings();dirty();s.ver=0;s.notes=notes;s.flag=example?5:null;if(example)s.notes[5].p=68;
+ s.key=calcKey(notes);s.speed=s.bpm;sel=example?5:0;past=[];future=[];listen='piano';go(1)
+ }catch(e){if(token===job)hintDialog(L.failed,L.tryAgain)}
+}
+function spanChange(a,b){
+ stop(true);let max=pcm.length/SR;s.from=clamp(a,0,max-.01);s.to=clamp(b,s.from+.01,max);dirty();syncPlay();drawWave();renderNav()
+}
+function showTrim(){
+ stop();syncPlay();let t=pcm.length/SR;
+ modal(L.select,`<p class="muted">${L.range}</p><div class="ctrl my">${[['from',L.start],['to',L.end]].map(([k,v])=>`<label>${v} (s)<input id="trim${k}" class="field" type="number" value="${s[k].toFixed(3)}" step=".001" min="0" max="${t}"></label>`).join('')}</div><div id="err" class="failed"></div><div class="endbtn">${btn('all',L.whole)+btn('apply',L.apply,'check','strong')}</div>`)
+}
+async function loadFile(file,title){
+ if(!file)return
+ stop(true);syncPlay();if(file.size>50*1024**2)return hintDialog(L.tooBig,L.range)
+ const token=++job;modal(L.loadAudio,`<p class="muted">${L.privacy}</p><div class="my">${btn('close',L.cancel)}</div>`,'busy')
+ try{
+ const decode=new OfflineAudioContext(1,1,SR),data=await decode.decodeAudioData(await file.arrayBuffer());
+ if(token!==job)return;if(data.duration>600||data.duration<5)throw new Error('length')
+ let buf=data.getChannelData(0).slice();if(data.numberOfChannels>1){let other=data.getChannelData(1),a=0,b=0;for(let i=0;i<buf.length;i+=24){a+=Math.abs(buf[i]);b+=Math.abs(other[i])}if(b>a)buf=other.slice()}
+ dismiss();fresh(buf,(title||file.name.replace(/\.[^.]+$/,'')||L.local).slice(0,48),false);s.dirty=true;render(true);toast(data.duration>120?L.long:L.ready)
+ }catch(e){if(token===job)hintDialog(e.message==='length'?L.badAudio:L.badAudio,e.message==='length'?L.length:L.codec)}
+}
+async function record(){
+ stop();syncPlay();const token=++job;
+ modal(L.record,L.allow,'record')
+ try{
+  let a=audio();const stream=await navigator.mediaDevices.getUserMedia({audio:{echoCancellation:false,noiseSuppression:false,autoGainControl:false}});
+  if(token!==job){stream.getTracks().forEach(t=>t.stop());return}
+  media=stream;recorder=new MediaRecorder(media);let chunks=[],rec=recorder
+  rec.ondataavailable=e=>{if(e.data.size)chunks.push(e.data)}
+  rec.onstop=()=>{if(token!==job)return;releaseMic();loadFile(new Blob(chunks,{type:rec.mimeType}),L.local+' '+new Date().toLocaleTimeString(loc,{hour:'2-digit',minute:'2-digit'}))}
+  rec.onerror=()=>{if(token===job){dismiss();hintDialog(L.micFail,L.micHint)}}
+  monitor=a.createMediaStreamSource(media);let level=a.createAnalyser();level.fftSize=128;monitor.connect(level);let d=new Uint8Array(level.frequencyBinCount)
+  modal(L.recording,`<div class="recordTime num" id="elapsed">00:00.0</div><div class="meter">${'<i></i>'.repeat(32)}</div><p class="muted">${L.recordSub}</p><div class="endbtn">${btn('close',L.cancel)+act('finishrec',L.stopRec,'primary',true,'id="finishrec"')}</div>`,'record')
+  rec.start();recTime=performance.now()
+  function step(){if(token!==job||!$('elapsed'))return;let t=(performance.now()-recTime)/1000;
+   $('elapsed').textContent=clock(t,true);$('finishrec').disabled=t<5;level.getByteTimeDomainData(d);qa('.meter i').forEach((el,i)=>el.style.height=Math.min(80,5+Math.abs(128-d[i*2])*1.7)+'px');liveId=requestAnimationFrame(step)}
+  step();recordTimer=setInterval(()=>{if(performance.now()-recTime>=120000&&rec?.state==='recording')rec.stop()},200)
+ }catch(e){if(token===job){dismiss();hintDialog(L.micFail,L.micHint)}}
+}
+function db(){
+ if(!dbp)dbp=new Promise((res,rej)=>{let r=indexedDB.open('humfolio.prototypes.v1',1);r.onupgradeneeded=()=>r.result.createObjectStore('works',{keyPath:'id'});r.onsuccess=()=>res(r.result);r.onerror=()=>rej(r.error)})
+ return dbp
+}
+async function storeOp(type,fn){const d=await db();return new Promise((res,rej)=>{let tx=d.transaction('works',type),result=fn(tx.objectStore('works'));tx.oncomplete=()=>res(result.result);tx.onabort=tx.onerror=()=>rej(tx.error)})}
+function saveModal(){
+ remember();stop();syncPlay();modal(L.save,`<label>${L.title}<input class="field my" id="name" maxlength="48" value="${esc(displayTitle())}"></label><p class="muted">${L.saveSub}</p><p id="err" class="failed"></p><div class="endbtn">${btn('close',L.cancel)+btn('saveok',L.saveDevice,'save','strong')}</div>`)
+}
+async function save(){
+ const name=$('name').value.trim();if(!name)return $('err').textContent=L.empty;if(s.base&&s.base!==settings())return $('err').textContent=L.reanalyze
+ const state=clone(s),id=s.id||('p'+Date.now().toString(36)+Math.random().toString(36).slice(2,5));state.autoTitle=false;state.title=name;state.id=id;state.dirty=false;
+ const buf=pcm.slice(Math.round(s.from*SR),Math.round(s.to*SR));state.from=0;state.to=buf.length/SR;
+ for(let v of state.locked){v.from=0;v.to=state.to}
+ if(state.base)state.base=[0,state.to,state.bpm,state.meter].join('/')
+ const key=++job;modal(L.saveBusy,'','busy')
+ try{await storeOp('readwrite',st=>st.put({id,state,buf,updated:Date.now()}));if(job!==key)return;
+ s.id=id;s.dirty=false;s.autoTitle=false;s.title=name;dismiss();render();toast(L.saved)
+ }catch{if(job===key)modal(L.saveFail,L.storage)}
+}
+async function library(){
+ stop();syncPlay();const k=++job
+ try{const works=(await storeOp('readonly',st=>st.getAll())).sort((a,b)=>b.updated-a.updated);if(k!==job)return;
+ modal(L.library,`<p class="muted">${L.here}</p><div class="library my">${works.map(({id,state:v,updated})=>`<div class="row">${cover(v.isDemo?0:1)}<div class="sp narrow">${act('open:'+id,esc(v.title),'truncate full')}<small>${new Date(updated).toLocaleDateString(loc)} · ${clock(v.to)} · ${v.ver?L.melody+' v'+v.ver:L.draft}</small></div>${ib('remove:'+id,'trash',L.remove)}</div>`).join('')||L.noWork}</div><div class="between">${btn('new',L.new,'add')+btn('sample',L.example,'wave','soft')}</div>`)
+ }catch{modal(L.storage,'')}
+}
+async function openWork(key){
+ stop(true);syncPlay();const token=++job;modal(L.opening,'','busy')
+ try{let data=await storeOp('readonly',st=>st.get(key));if(token!==job)return;dismiss();if(!data)return toast(L.openFail);fresh(data.buf,'',false);s=data.state;sel=s.flag??0;render(true);toast(L.restored)}catch{if(token===job){dismiss();toast(L.openFail)}}
+}
+function rename(){modal(L.title,`<input id="name" aria-label="${L.title}" class="field" maxlength="48" value="${esc(displayTitle())}"><div class="endbtn">${btn('close',L.cancel)+btn('applyname',L.ok,'check','strong')}</div>`);$('name').select()}
+function help(){
+ stop();syncPlay();modal(L.help,`<div class="stack"><p>${L.intro} ${L.demoInfo}</p><p>${L.guide}</p><p>${L.pitchHint} ${L.editHint}</p><p class="note">${L.prototype}</p><small>Space · ${L.play} / ${L.pause} · ⌘ / Ctrl + Z · ${L.undo} · Esc · ${L.close}</small>${btn('close',L.ok,'','strong')}</div>`)
+}
+
+
+function changeRange(k,t){let L=pcm.length/SR;
+ t=Math.round(t*1000)/1000;
+ k==='from'?spanChange(clamp(t,0,s.to-.01),s.to):spanChange(s.from,clamp(t,s.from+.01,L))
+}
+function chooseFile(file){if(file)guard(()=>loadFile(file))}
+function tempo(input){return clamp(Math.round(+input.value||96),50,180)}
+function tap(){
+ const t=performance.now();if(t-(taps.at(-1)||0)>1500)taps=[];taps.push(t);if(taps.length>8)taps.shift();
+ if(taps.length<4){toast(L.tap+' · '+taps.length+' / 4');return}
+ let dt=taps.slice(1).map((v,i)=>v-taps[i]).sort((a,b)=>a-b)
+ s.bpm=clamp(Math.round(60000/dt[dt.length>>1]),50,180);dirty();$('bpm').value=s.bpm;renderNav();updateAnalyze();toast(L.tempo+' · '+s.bpm+' BPM')
+}
+function modify(fn){changed(()=>{fn();s.recalling=false;dirty()})}
+function newWork(){
+ stop();syncPlay();modal(L.new,`<div class="stack"><p class="muted">${L.intro}</p>${btn('rec',L.record,'mic','strong')+btn('import',L.import,'upload')+btn('sample',L.example,'wave')}</div>`)
+}
+function activate(el){
+ let [action,v]=el.dataset.a.split(':'),i=Number(v)
+ switch(action){
+ case 'play':if(playing){stop();syncPlay()}else start();break
+ case 'rewind':seek(0);break
+ case 'loop':{let t=nowPos(),on=playing;stop();pos=t;loop=!loop;if(on)start()}el.classList.toggle('on',loop);el.setAttribute('aria-pressed',loop);break
+ case 'close':dismiss();break
+ case 'accept':{let cb=pending;dismiss();cb?.();break}
+ case 'step':if(allowed(i))go(i);break
+ case 'library':library();break
+ case 'new':newWork();break
+ case 'help':help();break
+ case 'sample':dismiss();guard(()=>{fresh();render(true)});break
+ case 'rec':dismiss();guard(record);break
+ case 'finishrec':if(recorder?.state==='recording'){el.disabled=true;cancelAnimationFrame(liveId);recorder.stop()}break
+ case 'import':if(box.open)dismiss();$('picker').click();break
+ case 'trim':showTrim();break
+ case 'apply':{
+ let a=$('trimfrom').valueAsNumber,b=$('trimto').valueAsNumber,max=pcm.length/SR
+ if(!Number.isFinite(a+b)||a<0||b>max+.00051||b<=a)return $('err').textContent=L.badRange
+ if(b-a<4.999999||b-a>120.000001)return $('err').textContent=L.range
+ dismiss();spanChange(a,Math.min(max,b));break}
+ case 'all':$('trimfrom').value=0;$('trimto').value=(pcm.length/SR).toFixed(3);$('err').textContent='';break
+ case 'short':spanChange(s.from,s.from+120);break
+ case 'tap':tap();break
+ case 'rename':rename();break
+ case 'applyname':{let t=$('name').value.trim();if(!t){$('name').setCustomValidity(L.empty);$('name').reportValidity();$('name').oninput=()=>$('name').setCustomValidity('');return}s.autoTitle=false;s.title=t;dirty();dismiss();render();break}
+ case 'analyze':
+ if(s.base&&s.base===settings()){go(1);break}
+ if(s.base)confirmAction(L.reanalyze,L.again,L.reanalyze,transcribe)
+ else transcribe();break
+ case 'staff':case 'names':preference(action,v);break
+ case 'compare':compare();break
+ case 'move':i+=sel;if(i<0||i>=s.notes.length)return;selectNote(i,true);break
+ case 'listen':changed(()=>listen=v);break
+ case 'note':selectNote(i,false);break
+ case 'hear':stop();syncPlay();preview(s.notes[sel].p);break
+ case 'correct':case 'ignore':case 'higher':case 'lower':case 'extend':case 'shrink':case 'split':case 'merge':case 'delnote':case 'insert':edit(action,i);break
+ case 'undo':case 'redo':rewindEdit(action==='undo');break
+ case 'lock':locked();break
+ case 'style':modify(()=>s.style=i);break
+ case 'voice':modify(()=>s.voice=v);break
+ case 'bar':barSel=i;seek(i*measure()*beatTime());if(s.step===2)render();break
+ case 'pin':modify(()=>s.pins[barSel]=!s.pins[barSel]);break
+ case 'reharm':if(!s.pins[barSel])modify(()=>s.alts[barSel]=s.alts[barSel]?0:1);break
+ case 'mute':modify(()=>{s.volBefore??=[80,73,75,76];if(s.vol[i]){s.volBefore[i]=s.vol[i];s.vol[i]=0}else s.vol[i]=s.volBefore[i]||75});break
+ case 'favorite':s.locked.push({...snapshot(),mark:true});dirty();render();toast(L.saveFirst);break
+ case 'versions':versions();break
+ case 'openver':useVersion(i);break
+ case 'save':saveModal();break
+ case 'saveok':save();break
+ case 'open':dismiss();guard(()=>openWork(v));break
+ case 'remove':confirmAction(L.remove,L.delSub,L.remove,async()=>{
+  try{await storeOp('readwrite',st=>st.delete(v));if(s.id===v){s.id=null;dirty()}await library()}catch{toast(L.storage)}
+ });break
+ case 'format':stop(true);format=v;render();break
+ case 'download':try{download()}catch{toast(L.exportFail)}break
+ }
+}
+document.addEventListener('click',e=>{
+ const el=e.target.closest('[data-a]');if(!el||el.disabled||el.closest('#sheetprint'))return;
+ const keyboard=e.detail===0;activate(el)
+ if(keyboard&&!box.open&&!el.isConnected)qa('button[data-a]').find(o=>o.dataset.a===el.dataset.a&&!o.disabled)?.focus({preventScroll:true})
+})
+$('picker').onchange=e=>{const file=e.target.files[0];e.target.value='';chooseFile(file)}
+document.addEventListener('input',e=>{
+ const x=e.target;if(x.dataset.vol!==undefined){x.nextElementSibling.textContent=x.value}
+})
+document.addEventListener('change',e=>{if(e.target.id==='language'){preference('language',e.target.value);$('language').focus({preventScroll:true});return}
+ let x=e.target;
+ if(x.id==='bpm'||x.id==='meter'){s[x.id]=x.id==='bpm'?tempo(x):Number(x.value);x.value=s[x.id];dirty();taps=[];renderNav();updateAnalyze()}
+ if(x.id==='speed')modify(()=>{let q=pos/beatTime();s.speed=tempo(x);pos=q*beatTime();if(!demoSync()&&s.voice==='raw')s.voice='guide'})
+ if(x.dataset.vol!==undefined)modify(()=>s.vol[+x.dataset.vol]=+x.value)
+})
+function moveWave(e){
+ const b=drag.el.getBoundingClientRect(),f=clamp((e.clientX-b.left)/b.width,0,1),total=pcm.length/SR
+ if(drag.handle)changeRange(drag.handle,f*total)
+ else{pos=s.step?f*dur():clamp(f*total-s.from,0,rawDuration());syncPlay()}
+}
+app.addEventListener('pointerdown',e=>{
+ const el=e.target.closest('#wave');if(!el||e.button!==0||drag)return;
+ drag={el,handle:e.target.dataset.handle,playing,id:e.pointerId};el.setPointerCapture(e.pointerId);stop();moveWave(e)
+})
+app.addEventListener('pointermove',e=>{if(drag&&drag.id===e.pointerId)moveWave(e)})
+for(let ev of ['pointerup','pointercancel','lostpointercapture'])app.addEventListener(ev,e=>{
+ if(!drag||e.pointerId!==drag.id)return;let d=drag;drag=null;if(d.playing&&!d.handle)start()
+})
+for(let event of ['dragover','drop','dragleave'])document.addEventListener(event,e=>{
+ if(box.open||s.step!==0){e.preventDefault();return}
+ const x=document.querySelector('.pick.import');e.preventDefault()
+ x.classList.toggle('dragover',event==='dragover')
+ if(event==='drop')chooseFile(e.dataTransfer.files[0])
+})
+document.addEventListener('keydown',e=>{
+ if(box.open){if(e.key==='Enter'&&e.target.id==='name')box.querySelector('[data-a="saveok"],[data-a="applyname"]')?.click();return}
+ if(e.target.matches('input,textarea,select'))return
+ let k=e.target.dataset.handle
+ if(k&&['ArrowRight','ArrowLeft'].includes(e.key)){e.preventDefault();changeRange(k,s[k]+(e.key==='ArrowRight'?1:-1)*(e.shiftKey?1:.1));return}
+ if(e.code==='Space'&&!e.repeat){e.preventDefault();$('player').click()}
+ if((e.metaKey||e.ctrlKey)&&e.key.toLowerCase()==='z'&&s.step===1){e.preventDefault();rewindEdit(!e.shiftKey)}
+})
+window.addEventListener('resize',drawWave)
+window.addEventListener('pagehide',()=>{job++;releaseMic();stop();syncPlay()})
+window.addEventListener('beforeunload',e=>{if(s.dirty){e.preventDefault();e.returnValue=true}})
+function updateAnalyze(){if($('analyze'))$('analyze').innerHTML=(s.base===settings()?L.resume:s.base?L.reanalyze:L.analyze)+' '+ico('arrow',19)}
+fresh();render(true)
+
+</script></body></html>
