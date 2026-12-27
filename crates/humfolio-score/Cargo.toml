@@ -1,0 +1,13 @@
+[package]
+name = "humfolio-score"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+humfolio-core.workspace = true
+humfolio-synth.workspace = true
+midly.workspace = true
+quick-xml.workspace = true
+svg2pdf.workspace = true
+serde.workspace = true
