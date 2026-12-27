@@ -1,0 +1,20 @@
+[package]
+name = "humfolio-desktop"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+humfolio-core.workspace = true
+humfolio-project.workspace = true
+humfolio-media.workspace = true
+humfolio-infer.workspace = true
+humfolio-audio.workspace = true
+humfolio-synth.workspace = true
+humfolio-score.workspace = true
+dioxus.workspace = true
+serde.workspace = true
+uuid.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true
