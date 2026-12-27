@@ -2,13 +2,13 @@
 resolver = "2"
 members = [
     "crates/humfolio-core",
+    "crates/humfolio-project",
 ]
 
 [workspace.package]
 version = "0.1.0"
 edition = "2021"
 license = "MIT OR Apache-2.0"
-authors = ["Humfolio Contributors"]
 
 [workspace.dependencies]
 serde = { version = "1.0.230", features = ["derive"] }
@@ -17,4 +17,8 @@ thiserror = "2.0.24"
 sha2 = "0.10.9"
 uuid = { version = "1.16.0", features = ["v4", "serde"] }
 unicode-segmentation = "1.12.0"
+redb = "2.6.0"
+directories = "6.0.0"
+tempfile = "3.19.1"
 humfolio-core = { path = "crates/humfolio-core" }
+humfolio-project = { path = "crates/humfolio-project" }
