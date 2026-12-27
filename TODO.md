@@ -1,6 +1,6 @@
 # Humfolio 后续 TODO 清单
 
-> 基线对照：[01-产品需求.md](Agent/01-产品需求.md)（`HUMFOLIO-PRD v1.3`）与 [02-技术实现.md](Agent/02-技术实现.md)（`HUMFOLIO-TECH v1.3`）  
+> 基线对照：[01-产品需求.md](docs/01-产品需求.md)（`HUMFOLIO-PRD v1.3`）与 [02-技术实现.md](docs/02-技术实现.md)（`HUMFOLIO-TECH v1.3`）  
 > 更新日期：2026-12-27
 
 本清单遵循 `HR-01 / HR-05 / HR-06 / I-10` 原则，明确区分**已完成的自动化工程闭环**与**仍需推进的深化开发、外部资源授权、跨平台真机验收及真人盲测项**。
@@ -54,7 +54,8 @@
 
 ## 3. 优先级 P1：桌面交互体验深化（本地可持续迭代）
 
-以下为在现有可用闭环基础上进一步向 [03-交互原型.md](Agent/03-交互原型.md) 对齐的精细体验打磨项：
+以下为在现有可用闭环基础上进一步向 [03-交互原型.md](docs/03-交互原型.md) 对齐的精细体验打磨项：
+- [ ] **接入 `[workspace.lints]` 严格门禁（`ohmyrust`）**：为全部 9 个 crate 添加 `[lints] workspace = true`，消除剩余生产路径 `unwrap_used / expect_used / cast_*` 告警并接入 `ohmyrust gate` 与 `cargo deny`。
 - [ ] **异步非阻塞分析/渲染进度弹窗**：将 `AppController` 中的 `Analyze / Arrange / Export` 与 `humfolio_infer_worker` 独立子进程接入后台线程 + `JobDialog` 进度条与中途取消按钮，保证分析期间 UI 零卡顿。
 - [ ] **波形与谱面直接指针交互**：在 `InputPage` 波形上支持鼠标拖动起止选区手柄与方向键 `0.1 s / 1 s` 微调；在 `PitchRoll / Staff` SVG 上直接点击音符块选中、点击休止插入音符、拖动音块先展示局部预览松手再提交一次 `ApplyEdits`。
 - [ ] **完整快捷键与无障碍**：补齐 `Space` 播停、`⌘/Ctrl+Z` / `Shift` 撤销重做、方向键前后切音、`aria-current="step"` 与完整读屏标签；运行 7 语言 × 4 页 × 7 档宽度（320–1280 px）WebView 自动化截图/溢出回归。

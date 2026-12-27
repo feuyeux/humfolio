@@ -40,7 +40,7 @@ flowchart LR
 | `crates/humfolio-score` | 同源五线谱/音高图矢量 SVG、`svg2pdf` PDF（支持离线字体目录）、MusicXML 4.0（`divisions=480`, `tie/tied` + 独立回读）、MIDI Type 1（`480 PPQ` + `midly` 回读）、48 kHz / 24-bit / stereo WAV |
 | `crates/humfolio-desktop` | Dioxus Desktop `0.7.10` 四步离线桌面应用（WebView 本地白名单导航拦截、`rfd` 原生文件框、作品库、隐私诊断预览）及 `wp03_bench` 基准 |
 | `crates/humfolio-egui-probe` | `WP-03` 框架同场对照的 `egui + eframe` 校谱页对照应用（复用同一 `humfolio-core` 数据集） |
-| `Agent/` | 完整规范文档：[01-产品需求.md](Agent/01-产品需求.md)、[02-技术实现.md](Agent/02-技术实现.md)、[03-交互原型.md](Agent/03-交互原型.md) 与单文件交互原型 [prototype/index.html](Agent/prototype/index.html) |
+| `docs/` | 完整规范文档：[01-产品需求.md](docs/01-产品需求.md)、[02-技术实现.md](docs/02-技术实现.md)、[03-交互原型.md](docs/03-交互原型.md) 与单文件交互原型 [prototype/index.html](docs/prototype/index.html) |
 | `scripts/audit_release.sh` | 发布前一键回归、特性核验、`clippy` 严检、`humfolio-core` 纯度审计、release 动态库检查与性能基准脚本 |
 
 ---
@@ -81,14 +81,14 @@ cargo run --release -p humfolio-egui-probe
 cargo run --release -p humfolio-desktop --bin wp03_bench
 
 # 交互参照单文件网页原型（仅作行为参照，非桌面正式版）
-python3 -m http.server 8765 --bind 127.0.0.1 --directory Agent/prototype
+python3 -m http.server 8765 --bind 127.0.0.1 --directory docs/prototype
 ```
 
 ---
 
 ## 4. 规范文档与后续计划
 
-- 产品需求与发布门禁：[Agent/01-产品需求.md](Agent/01-产品需求.md)
-- 架构、默认决策（`D1–D10`）、Schema、状态机与工作包清单：[Agent/02-技术实现.md](Agent/02-技术实现.md)
-- 原型行为、原型-桌面差异防坑表与走查脚本：[Agent/03-交互原型.md](Agent/03-交互原型.md)
+- 产品需求与发布门禁：[docs/01-产品需求.md](docs/01-产品需求.md)
+- 架构、默认决策（`D1–D10`）、Schema、状态机与工作包清单：[docs/02-技术实现.md](docs/02-技术实现.md)
+- 原型行为、原型-桌面差异防坑表与走查脚本：[docs/03-交互原型.md](docs/03-交互原型.md)
 - 剩余工程、真机、许可与真人盲测事项：[TODO.md](TODO.md)
