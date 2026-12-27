@@ -10,7 +10,7 @@ use humfolio_core::{
     EditOp, ErrorCode, ExportFormat, Locale, MessageCatalog, Meter, PlaybackMode, ScoreView,
     Style, BRAND_NAME, SAMPLE_RATE,
 };
-use humfolio_desktop::AppController;
+use humfolio_desktop::{is_allowed_local_webview_url, AppController};
 use humfolio_project::DataDir;
 use humfolio_score::{
     inspect_wav_header, parse_midi_melody_roundtrip, parse_musicxml_melody_roundtrip,
@@ -250,3 +250,58 @@ fn t_p02_hundred_consecutive_arrange_cycles() {
     }
     assert_eq!(app.current_snapshot().unwrap().arrangements.len(), 101);
 }
+
+/// Extended WP-08/09/10/11 checks: WebView allowlist (I-09), Tap Tempo, 120s clamp, collision-safe export,
+/// local single-bar re-arrange + pin + fork, and privacy-safe diagnostic summary (R12).
+#[test]
+fn extended_desktop_workflows_webview_guard_and_privacy_diagnostics() {
+    // 1. WebView navigation allowlist (`02 §9 / I-09`)
+    assert!(is_allowed_local_webview_url("dioxus://index.html"));
+    assert!(is_allowed_local_webview_url("about:blank"));
+    assert!(is_allowed_local_webview_url("data:image/svg+xml;base64,abc"));
+    assert!(!is_allowed_local_webview_url("https://example.com"));
+    assert!(!is_allowed_local_webview_url("http://127.0.0.1:8080"));
+    assert!(!is_allowed_local_webview_url("file:///etc/passwd"));
+
+    let tmp = TempDir::new().unwrap();
+    let dd = DataDir::at(tmp.path().join("appdata")).unwrap();
+    let mut app = AppController::open(dd, vec!["zh-Hans".into()]).unwrap();
+
+    // 2. Tap Tempo (>= 4 taps at 500 ms intervals -> 120 BPM; gap > 1.5s resets)
+    assert_eq!(app.tap_tempo(0), None);
+    assert_eq!(app.tap_tempo(500), None);
+    assert_eq!(app.tap_tempo(1000), None);
+    assert_eq!(app.tap_tempo(1500), Some(120));
+    // Big pause > 1500 ms resets counter
+    assert_eq!(app.tap_tempo(4000), None);
+
+    // 3. 121s selection clamp keeps start and cuts end to start + 120s (`01 R02`)
+    app.trim_start_sec = 10.0;
+    app.trim_end_sec = 135.0;
+    app.clamp_selection_to_120s();
+    assert!((app.trim_start_sec - 10.0).abs() < 1e-9);
+    assert!((app.trim_end_sec - 130.0).abs() < 1e-9);
+
+    // 4. Local single-bar re-arrange + pin + ForkDraft preserves locked v1
+    let pid = app.load_builtin_demo().unwrap();
+    let (v1, arr1) = app.lock_and_arrange(Style::LightPop, 10).unwrap();
+    app.toggle_pin_bar(4);
+    let arr2 = app.rearrange_single_bar(5, 99).unwrap();
+    assert_eq!(arr2.chords[3].chord, arr1.chords[3].chord);
+    let forked = app.fork_draft_from_active().unwrap();
+    assert_eq!(forked.base_melody_id.as_deref(), Some(v1.melody_id()));
+
+    // 5. Collision-safe export path (`01 R10`: same filename -> auto suffix `(2)`)
+    let p1 = tmp.path().join("demo.wav");
+    fs::write(&p1, b"existing").unwrap();
+    let p2 = AppController::collision_safe_path(&p1);
+    assert_eq!(p2, tmp.path().join("demo (2).wav"));
+
+    // 6. Privacy-safe diagnostic summary (`01 R12 / I-09`): NEVER includes user title or paths
+    let secret_title = "SECRET_PRIVATE_LYRICS_TITLE_XYZ";
+    app.service_mut().save_project(&pid, secret_title).unwrap();
+    let diag_json = serde_json::to_string(&app.diagnostic_summary()).unwrap();
+    assert!(!diag_json.contains(secret_title));
+    assert!(diag_json.contains("Humfolio"));
+}
+
