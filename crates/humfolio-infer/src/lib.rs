@@ -4,6 +4,7 @@
 //! and `mir_eval`-compatible evaluator (`WP-05`).
 
 pub mod evaluator;
+pub mod onnx_tract;
 
 use std::fs;
 use std::path::{Path, PathBuf};

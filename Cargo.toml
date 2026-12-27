@@ -9,6 +9,7 @@ members = [
     "crates/humfolio-synth",
     "crates/humfolio-score",
     "crates/humfolio-desktop",
+    "crates/humfolio-egui-probe",
 ]
 
 [workspace.package]
@@ -35,6 +36,8 @@ quick-xml = "0.37.5"
 svg2pdf = "0.13.0"
 dioxus = { version = "0.7.10", features = ["desktop"] }
 rfd = "0.17.2"
+eframe = "0.31.1"
+tract-onnx = "0.21.13"
 humfolio-core = { path = "crates/humfolio-core" }
 humfolio-project = { path = "crates/humfolio-project" }
 humfolio-media = { path = "crates/humfolio-media" }
