@@ -5,6 +5,7 @@
 //! Zero platform, UI, audio device, filesystem, or ML runtime dependencies (`02 §1.3`).
 //! Enforces invariants I-01, I-02, I-03, I-04, I-05, I-08 at the type and contract level.
 
+pub mod arrange;
 pub mod edit;
 pub mod error;
 pub mod i18n;

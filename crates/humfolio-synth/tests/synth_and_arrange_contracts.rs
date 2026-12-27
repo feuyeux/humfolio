@@ -1,0 +1,372 @@
+#![forbid(unsafe_code)]
+
+//! WP-07 & WP-09 DoD contract tests:
+//! - `T-S01`: Local re-arrangement (fixed bar 4, target bar 5), frozen exterior events, deterministic seed
+//! - `T-S02`: Pure-backing bus guard rejects MelodyGuide / raw vocal & AUDIO_ALL_MUTED
+//! - `T-P01` (callback budget segment): lock-free SPSC callback P99 < 25% of 5.33 ms block with 0 underruns + A/B clock mutual exclusion
+
+use std::thread;
+
+use humfolio_audio::{
+    create_capture_ring, create_playback_ring, render_preroll_click_48k, AuditionSource,
+    TransportClock, TransportState,
+};
+use humfolio_core::arrange::{generate_arrangement, ArrangeParams};
+use humfolio_core::{
+    ArrangementTrack, BeatAnchor, BeatMap, Draft, ErrorCode, KeySignature, Melody, Meter,
+    PlaybackMode, ScoreNote, Style, TrackEvent, TrackRole, SAMPLE_RATE,
+};
+use humfolio_synth::{render_arrangement_offline, MixBusMode};
+
+fn sample_8bar_melody() -> Melody {
+    // 8 bars in 4/4 (1920 ticks/bar), simple memorable C-major phrase
+    let pitches = [60, 62, 64, 67, 69, 67, 64, 62, 60, 64, 67, 72, 71, 69, 67, 60];
+    let notes: Vec<ScoreNote> = pitches
+        .iter()
+        .enumerate()
+        .map(|(i, &p)| ScoreNote {
+            event_id: format!("n{}", i + 1),
+            pitch: p,
+            onset_tick: (i as u64) * 960,
+            duration_tick: 960,
+            source_event_ids: vec![format!("r{}", i + 1)],
+            source_frame_range: None,
+            spelling_override: None,
+            confirmed_doubt: false,
+            doubt_reasons: Vec::new(),
+        })
+        .collect();
+    let draft = Draft {
+        draft_id: "d1".into(),
+        project_id: "p1".into(),
+        draft_rev: 1,
+        base_melody_id: None,
+        clip_id: "c1".into(),
+        meter: Meter::FourFour,
+        bpm: 96,
+        key_sig: KeySignature::C_MAJOR,
+        pickup_ticks: 0,
+        has_beat_grid: true,
+        notes,
+        manual_edit_ids: Vec::new(),
+    };
+    Melody::lock_from_draft(&draft, "m3".into(), 1, 1000).unwrap()
+}
+
+/// T-S01: Local re-arrangement (`fixedBars=[4], targetBars=[5], seed=41`) is 100% deterministic
+/// and leaves bar 4 chord and ALL events outside bar 5 verbatim unchanged (`01 R08 / 02 §7.4`).
+#[test]
+fn t_s01_local_rearrangement_determinism_and_exterior_freeze() {
+    let mel = sample_8bar_melody();
+    let parent = generate_arrangement(
+        &mel,
+        &ArrangeParams {
+            arrangement_id: "a2".into(),
+            style: Style::LightPop,
+            seed: 10,
+            fixed_bars: vec![],
+            target_bars: vec![],
+            parent: None,
+            created_at: 100,
+        },
+    )
+    .unwrap();
+    assert_eq!(parent.chords.len(), 8);
+    assert_eq!(parent.tracks.len(), 3); // Keyboard, Bass, Drums
+
+    let params = ArrangeParams {
+        arrangement_id: "a3".into(),
+        style: Style::LightPop,
+        seed: 41,
+        fixed_bars: vec![4],
+        target_bars: vec![5],
+        parent: Some(&parent),
+        created_at: 200,
+    };
+    let a3_run1 = generate_arrangement(&mel, &params).unwrap();
+    let a3_run2 = generate_arrangement(&mel, &params).unwrap();
+
+    // Exact byte/event determinism for identical `(Melody, params, template_version, seed)`
+    assert_eq!(a3_run1, a3_run2);
+
+    // Fixed bar 4 chord unchanged and marked fixed
+    assert_eq!(a3_run1.chords[3].chord, parent.chords[3].chord);
+    assert!(a3_run1.chords[3].fixed);
+
+    // Every track event outside bar 5 is verbatim identical to parent `a2`!
+    for (tr_new, tr_old) in a3_run1.tracks.iter().zip(parent.tracks.iter()) {
+        let ext_new: Vec<_> = tr_new.events.iter().filter(|e| e.bar_index != 5).collect();
+        let ext_old: Vec<_> = tr_old.events.iter().filter(|e| e.bar_index != 5).collect();
+        assert_eq!(
+            ext_new, ext_old,
+            "track '{}' mutated events outside target bar 5!",
+            tr_new.name
+        );
+    }
+
+    // Also verify 3/4 style generates distinct patterns and zero drum fill overflow past bar end
+    let mut d34 = Draft {
+        draft_id: "d34".into(),
+        project_id: "p1".into(),
+        draft_rev: 1,
+        base_melody_id: None,
+        clip_id: "c1".into(),
+        meter: Meter::ThreeFour,
+        bpm: 100,
+        key_sig: KeySignature::C_MAJOR,
+        pickup_ticks: 0,
+        has_beat_grid: true,
+        notes: mel.notes()[..6].to_vec(),
+        manual_edit_ids: Vec::new(),
+    };
+    for (i, n) in d34.notes.iter_mut().enumerate() {
+        n.onset_tick = (i as u64) * 480;
+        n.duration_tick = 480;
+    }
+    let mel34 = Melody::lock_from_draft(&d34, "m34".into(), 1, 100).unwrap();
+    let arr34 = generate_arrangement(
+        &mel34,
+        &ArrangeParams {
+            arrangement_id: "a34".into(),
+            style: Style::LightPop,
+            seed: 5,
+            fixed_bars: vec![],
+            target_bars: vec![],
+            parent: None,
+            created_at: 100,
+        },
+    )
+    .unwrap();
+    let drums34 = arr34
+        .tracks
+        .iter()
+        .find(|t| t.role == TrackRole::Drums)
+        .unwrap();
+    for ev in &drums34.events {
+        let bar_end = (ev.bar_index as u64) * Meter::ThreeFour.bar_ticks();
+        assert!(ev.onset_tick + ev.duration_tick <= bar_end);
+    }
+}
+
+/// T-S02: Pure-backing bus guard intercepts raw vocal / MelodyGuide injection (`EXPORT_FAILED`)
+/// and blocks all-muted backing tracks (`AUDIO_ALL_MUTED`) (`I-05`).
+#[test]
+fn t_s02_pure_backing_bus_isolation_and_all_muted_guard() {
+    let mel = sample_8bar_melody();
+    let mut arr = generate_arrangement(
+        &mel,
+        &ArrangeParams {
+            arrangement_id: "a1".into(),
+            style: Style::LightPop,
+            seed: 1,
+            fixed_bars: vec![],
+            target_bars: vec![],
+            parent: None,
+            created_at: 100,
+        },
+    )
+    .unwrap();
+
+    // 1. Clean pure backing succeeds (48 kHz stereo, non-silent, no clipping > 0.98)
+    let clean = render_arrangement_offline(
+        &mel,
+        &arr,
+        PlaybackMode::SteadyTempo,
+        MixBusMode::PureBacking,
+        None,
+        None,
+        1,
+        None,
+        None,
+    )
+    .unwrap();
+    assert_eq!(clean.sample_rate, SAMPLE_RATE);
+    assert_eq!(clean.channels, 2);
+    assert!(clean.peak_abs > 0.01 && clean.peak_abs <= 0.99);
+
+    // 2. Injecting raw vocal into PureBacking MUST fail with EXPORT_FAILED (`I-05`)
+    let fake_vocal = vec![0.1f32; 48_000];
+    let err_vocal = render_arrangement_offline(
+        &mel,
+        &arr,
+        PlaybackMode::SteadyTempo,
+        MixBusMode::PureBacking,
+        None,
+        Some(&fake_vocal),
+        1,
+        None,
+        None,
+    )
+    .unwrap_err();
+    assert_eq!(err_vocal.code, ErrorCode::ExportFailed);
+
+    // 3. Injecting MelodyGuide track into PureBacking MUST fail with EXPORT_FAILED (`I-05`)
+    let mut arr_with_guide = arr.clone();
+    arr_with_guide.tracks.push(ArrangementTrack {
+        track_id: "bad_guide".into(),
+        name: "Injected Guide".into(),
+        role: TrackRole::MelodyGuide,
+        gain_db: 0.0,
+        muted: false,
+        events: vec![TrackEvent {
+            bar_index: 1,
+            pitch: 60,
+            onset_tick: 0,
+            duration_tick: 480,
+            velocity: 90,
+        }],
+    });
+    let err_guide = render_arrangement_offline(
+        &mel,
+        &arr_with_guide,
+        PlaybackMode::SteadyTempo,
+        MixBusMode::PureBacking,
+        None,
+        None,
+        1,
+        None,
+        None,
+    )
+    .unwrap_err();
+    assert_eq!(err_guide.code, ErrorCode::ExportFailed);
+
+    // 4. All backing tracks muted -> AUDIO_ALL_MUTED (`I-05`)
+    for tr in &mut arr.tracks {
+        tr.muted = true;
+    }
+    let err_muted = render_arrangement_offline(
+        &mel,
+        &arr,
+        PlaybackMode::SteadyTempo,
+        MixBusMode::PureBacking,
+        None,
+        None,
+        1,
+        None,
+        None,
+    )
+    .unwrap_err();
+    assert_eq!(err_muted.code, ErrorCode::AudioAllMuted);
+
+    // 5. VocalMix with unreliable BeatMap -> INVALID_BEAT_MAP (`I-04`)
+    for tr in &mut arr.tracks {
+        tr.muted = false;
+    }
+    let bad_bm = BeatMap::new(
+        "bm_bad".into(),
+        "p1".into(),
+        mel.melody_id().into(),
+        vec![
+            BeatAnchor { tick: 0, frame: 0 },
+            BeatAnchor {
+                tick: 1920,
+                frame: 120_000,
+            },
+        ],
+        Some(150.0), // > 100 ms -> Unreliable
+        1,
+    )
+    .unwrap();
+    let err_mix = render_arrangement_offline(
+        &mel,
+        &arr,
+        PlaybackMode::FollowVocal,
+        MixBusMode::VocalMix,
+        Some(&bad_bm),
+        Some(&fake_vocal),
+        1,
+        None,
+        None,
+    )
+    .unwrap_err();
+    assert_eq!(err_mix.code, ErrorCode::InvalidBeatMap);
+}
+
+/// T-P01 (automated callback & SPSC budget segment): 48 kHz / 256-frame callback P99 < 1.33 ms, 0 underruns,
+/// capture ring zero drop, pre-roll click isolation, and Normal vs A/B transport mutual exclusion.
+#[test]
+fn t_p01_realtime_spsc_callback_budget_and_transport_clock() {
+    let block_frames = 256usize;
+    let block_samples = block_frames * 2; // stereo
+    let (mut prod, mut rt_play) = create_playback_ring(block_samples * 64);
+    let (mut rt_cap, mut cap_cons) = create_capture_ring(block_samples * 64);
+
+    // Pre-fill playback ring before starting callbacks
+    let chunk = vec![0.25f32; block_samples];
+    for _ in 0..32 {
+        assert_eq!(prod.push_samples(&chunk), block_samples);
+    }
+
+    // Run 4,000 callbacks (~21.3 seconds of real-time 256-frame blocks) alongside background producer
+    let bg = thread::spawn(move || {
+        let mut pushed_blocks = 0usize;
+        while pushed_blocks < 4000 {
+            if prod.vacant_len() >= block_samples {
+                let _ = prod.push_samples(&chunk);
+                pushed_blocks += 1;
+            } else {
+                thread::yield_now();
+            }
+        }
+        prod
+    });
+
+    let mut out_block = vec![0.0f32; block_samples];
+    let mut cap_in = vec![0.1f32; block_samples];
+    let mut cap_sink = Vec::new();
+    let mut durations_ns = Vec::with_capacity(4000);
+
+    for _ in 0..4000 {
+        durations_ns.push(rt_play.process_block(&mut out_block));
+        let _ = rt_cap.push_captured_block(&cap_in);
+        cap_in[0] = -cap_in[0];
+        cap_cons.drain_into(&mut cap_sink);
+    }
+    let prod = bg.join().unwrap();
+
+    durations_ns.sort_unstable();
+    let p99_us = durations_ns[(durations_ns.len() * 99) / 100] as f64 / 1000.0;
+    let metrics = prod.telemetry().snapshot(block_frames, SAMPLE_RATE);
+    assert_eq!(metrics.playback_underruns, 0);
+    assert_eq!(cap_cons.telemetry().snapshot(block_frames, SAMPLE_RATE).capture_dropped_frames, 0);
+    // Hard budget: 25% of 5.33 ms = 1333.3 us (`02 §5.2`)
+    assert!(
+        p99_us < metrics.block_budget_us,
+        "RT callback P99 {p99_us:.2}us exceeded 25% budget {:.2}us",
+        metrics.block_budget_us
+    );
+
+    // Pre-roll click length check (4 beats @ 120 BPM = 2.0 s = 96,000 frames)
+    let preroll = render_preroll_click_48k(120, 4);
+    assert_eq!(preroll.len(), 96_000);
+
+    // Transport mutual exclusion: Normal <-> A/B compare, source switch preserves beat
+    let mut clock = TransportClock::default();
+    clock.seek(2400);
+    clock.start_normal(AuditionSource::VocalRaw, None);
+    clock.switch_source(AuditionSource::PianoGuide);
+    assert_eq!(
+        clock.state(),
+        &TransportState::NormalPlaying {
+            source: AuditionSource::PianoGuide,
+            tick: 2400,
+            loop_range: None,
+        }
+    );
+    clock.start_ab_compare("n6".into(), 2400, 480, 15_360);
+    assert_eq!(
+        clock.state(),
+        &TransportState::AbComparing {
+            target_event_id: "n6".into(),
+            window_start_tick: 1920,
+            window_end_tick: 3360,
+            phase: 1,
+            gap_ms: 220,
+        }
+    );
+    clock.advance_ab_to_piano();
+    assert!(matches!(
+        clock.state(),
+        TransportState::AbComparing { phase: 2, .. }
+    ));
+}
