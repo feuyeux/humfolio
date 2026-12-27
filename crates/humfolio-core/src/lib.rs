@@ -9,6 +9,7 @@ pub mod edit;
 pub mod error;
 pub mod i18n;
 pub mod model;
+pub mod quantize;
 pub mod score_math;
 
 pub use edit::{DraftEditor, EditOp, EditResult, OverlapResolution};

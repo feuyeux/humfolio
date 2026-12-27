@@ -3,6 +3,8 @@ resolver = "2"
 members = [
     "crates/humfolio-core",
     "crates/humfolio-project",
+    "crates/humfolio-media",
+    "crates/humfolio-infer",
 ]
 
 [workspace.package]
@@ -20,5 +22,8 @@ unicode-segmentation = "1.12.0"
 redb = "2.6.0"
 directories = "6.0.0"
 tempfile = "3.19.1"
+symphonia = { version = "0.5.4", default-features = false, features = ["pcm", "wav", "mp3", "aac", "isomp4"] }
 humfolio-core = { path = "crates/humfolio-core" }
 humfolio-project = { path = "crates/humfolio-project" }
+humfolio-media = { path = "crates/humfolio-media" }
+humfolio-infer = { path = "crates/humfolio-infer" }
