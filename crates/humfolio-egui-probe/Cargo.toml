@@ -7,3 +7,6 @@ license.workspace = true
 [dependencies]
 humfolio-core.workspace = true
 eframe.workspace = true
+
+[lints]
+workspace = true

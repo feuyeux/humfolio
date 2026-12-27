@@ -99,7 +99,11 @@ impl SourceClip {
     ///
     /// Example: source offset 12.0 s (`576_000`), trimmed silence 0.4 s (`19_200`),
     /// model onset 0.2 s (`9_600`) -> project frame `28_800` (0.6 s), source time `12.6 s`.
-    pub fn map_model_time(&self, trimmed_leading_silence_frames: u64, model_sec: f64) -> Result<(u64, f64)> {
+    pub fn map_model_time(
+        &self,
+        trimmed_leading_silence_frames: u64,
+        model_sec: f64,
+    ) -> Result<(u64, f64)> {
         if !model_sec.is_finite() || model_sec < 0.0 {
             return Err(HumfolioError::new(
                 ErrorCode::UnsupportedAudio,
@@ -462,10 +466,7 @@ impl Melody {
 
     /// Total duration in ticks up to the end of the last note.
     pub fn end_tick(&self) -> u64 {
-        self.notes
-            .last()
-            .and_then(|n| n.end_tick())
-            .unwrap_or(0)
+        self.notes.last().and_then(|n| n.end_tick()).unwrap_or(0)
     }
 
     /// Verify internal `(eventId, pitch, onsetTick, durationTick)` identity (`I-01 / K3`).
@@ -518,7 +519,8 @@ impl Melody {
                 ),
             ));
         }
-        for (idx, (a, &(pitch, onset, dur))) in self.notes.iter().zip(roundtripped.iter()).enumerate()
+        for (idx, (a, &(pitch, onset, dur))) in
+            self.notes.iter().zip(roundtripped.iter()).enumerate()
         {
             if a.pitch != pitch || a.onset_tick != onset || a.duration_tick != dur {
                 return Err(HumfolioError::new(
@@ -705,14 +707,18 @@ impl ChordSymbol {
         ints.iter().map(|i| (self.root_pc + i) % 12).collect()
     }
 
-    pub fn display_name(self, prefer_flats: bool) -> String {
+    #[expect(
+        clippy::fn_params_excessive_bools,
+        reason = "the chord spelling toggle is a two-state display choice"
+    )]
+    pub fn display_name(self, use_flats: bool) -> String {
         const SHARPS: [&str; 12] = [
             "C", "C#", "D", "D#", "E", "F", "F#", "G", "G#", "A", "A#", "B",
         ];
         const FLATS: [&str; 12] = [
             "C", "Db", "D", "Eb", "E", "F", "Gb", "G", "Ab", "A", "Bb", "B",
         ];
-        let root = if prefer_flats {
+        let root = if use_flats {
             FLATS[self.root_pc as usize]
         } else {
             SHARPS[self.root_pc as usize]

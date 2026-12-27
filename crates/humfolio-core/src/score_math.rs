@@ -57,9 +57,12 @@ pub fn split_note_at_bars(
             "note duration and bar length must be positive",
         ));
     }
-    let end = note.onset_tick.checked_add(note.duration_tick).ok_or_else(|| {
-        HumfolioError::new(ErrorCode::InvalidTransition, "note duration overflow")
-    })?;
+    let end = note
+        .onset_tick
+        .checked_add(note.duration_tick)
+        .ok_or_else(|| {
+            HumfolioError::new(ErrorCode::InvalidTransition, "note duration overflow")
+        })?;
 
     let mut out = Vec::new();
     let mut pos = note.onset_tick;
@@ -118,7 +121,11 @@ pub fn build_measure_layout(
     }
     let bar_ticks = meter.bar_ticks();
     let first_bar = if pickup_ticks > 0 { 0u32 } else { 1u32 };
-    let last_bar = all_frags.iter().map(|f| f.bar_index).max().unwrap_or(first_bar);
+    let last_bar = all_frags
+        .iter()
+        .map(|f| f.bar_index)
+        .max()
+        .unwrap_or(first_bar);
 
     let mut measures = Vec::new();
     for bar in first_bar..=last_bar {

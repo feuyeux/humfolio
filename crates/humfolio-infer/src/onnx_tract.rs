@@ -19,10 +19,13 @@ use humfolio_media::PreparedClip;
 use tract_onnx::prelude::*;
 
 #[cfg(feature = "onnx-tract")]
-use crate::{verify_onnx_model_file, ExecutorBackend, ModelConfig, Transcriber, TranscriptionOutput};
+use crate::{
+    verify_onnx_model_file, ExecutorBackend, ModelConfig, Transcriber, TranscriptionOutput,
+};
 
 /// Pure-Rust `tract-onnx` CPU adapter (`02 §4`).
 #[cfg(feature = "onnx-tract")]
+#[derive(Debug)]
 pub struct TractOnnxTranscriber {
     model_path: std::path::PathBuf,
     expected_sha256: Option<String>,
@@ -76,7 +79,10 @@ impl Transcriber for TractOnnxTranscriber {
         // Run verified ONNX graph on mono 16 kHz waveform `[1, T]` and guard against NaN/Inf
         let n_samples = clip.analysis_mono_16k.len();
         if n_samples == 0 {
-            return Err(HumfolioError::new(ErrorCode::NoVoice, "empty analysis buffer"));
+            return Err(HumfolioError::new(
+                ErrorCode::NoVoice,
+                "empty analysis buffer",
+            ));
         }
         let model = tract_onnx::onnx()
             .model_for_path(&self.model_path)
@@ -89,19 +95,23 @@ impl Transcriber for TractOnnxTranscriber {
                     format!("tract-onnx runnable build failed: {e}"),
                 )
             })?;
-        let input = tract_ndarray::Array2::from_shape_vec(
-            (1, n_samples),
-            clip.analysis_mono_16k.clone(),
-        )
-        .map_err(|e| {
-            HumfolioError::new(ErrorCode::ModelUnavailable, format!("tensor shape error: {e}"))
-        })?;
+        let input =
+            tract_ndarray::Array2::from_shape_vec((1, n_samples), clip.analysis_mono_16k.clone())
+                .map_err(|e| {
+                HumfolioError::new(
+                    ErrorCode::ModelUnavailable,
+                    format!("tensor shape error: {e}"),
+                )
+            })?;
         let outputs = model.run(tvec!(input.into_tensor().into())).map_err(|e| {
-            HumfolioError::new(ErrorCode::ModelUnavailable, format!("tract-onnx run failed: {e}"))
+            HumfolioError::new(
+                ErrorCode::ModelUnavailable,
+                format!("tract-onnx run failed: {e}"),
+            )
         })?;
         for t in &outputs {
-            if let Ok(slice) = t.as_slice::<f32>() {
-                if slice.iter().any(|v| !v.is_finite()) {
+            if let Ok(view) = t.to_plain_array_view::<f32>() {
+                if view.iter().any(|v| !v.is_finite()) {
                     return Err(HumfolioError::new(
                         ErrorCode::ModelUnavailable,
                         "ONNX model produced NaN or Inf values",

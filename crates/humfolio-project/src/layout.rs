@@ -159,7 +159,10 @@ impl DataDir {
     /// Persist device-local `UiPreferences` atomically (never touches any project `rev`).
     pub fn save_ui_preferences(&self, prefs: &UiPreferences) -> Result<()> {
         let bytes = serde_json::to_vec_pretty(prefs).map_err(|e| {
-            HumfolioError::new(ErrorCode::StorageFull, format!("serialize prefs failed: {e}"))
+            HumfolioError::new(
+                ErrorCode::StorageFull,
+                format!("serialize prefs failed: {e}"),
+            )
         })?;
         atomic_write_bytes(&self.ui_preferences_path(), &bytes, WriteFault::None)
     }
@@ -180,7 +183,8 @@ fn sweep_tmps_in_tree(dir: &Path, removed: &mut usize) {
         if path.is_dir() {
             sweep_tmps_in_tree(&path, removed);
         } else if let Some(name) = path.file_name().and_then(|n| n.to_str()) {
-            if (name.ends_with(".tmp") || name.contains(".tmp.")) && fs::remove_file(&path).is_ok() {
+            if (name.ends_with(".tmp") || name.contains(".tmp.")) && fs::remove_file(&path).is_ok()
+            {
                 *removed += 1;
             }
         }
@@ -193,7 +197,10 @@ fn sweep_tmps_in_tree(dir: &Path, removed: &mut usize) {
 /// On `SimulateCrashBeforeRename`, leaves `.tmp` intact and returns `STORAGE_FULL` so startup sweep can be tested.
 pub fn atomic_write_bytes(target: &Path, bytes: &[u8], fault: WriteFault) -> Result<()> {
     let parent = target.parent().ok_or_else(|| {
-        HumfolioError::new(ErrorCode::StorageFull, "target path has no parent directory")
+        HumfolioError::new(
+            ErrorCode::StorageFull,
+            "target path has no parent directory",
+        )
     })?;
     fs::create_dir_all(parent).map_err(|e| {
         HumfolioError::new(
@@ -220,9 +227,16 @@ pub fn atomic_write_bytes(target: &Path, bytes: &[u8], fault: WriteFault) -> Res
 
     if fault == WriteFault::SimulateDiskFull {
         let partial_len = bytes.len() / 2;
-        let _ = file.write_all(&bytes[..partial_len]);
-        let _ = file.flush();
+        let partial_result = file
+            .write_all(&bytes[..partial_len])
+            .and_then(|_| file.flush());
         drop(file);
+        if let Err(error) = partial_result {
+            return Err(HumfolioError::new(
+                ErrorCode::StorageFull,
+                format!("simulated disk full could not write partial temp file: {error}"),
+            ));
+        }
         // Simulate interrupted write leaving partial orphan `.tmp` on disk; target remains untouched.
         return Err(HumfolioError::new(
             ErrorCode::StorageFull,
@@ -232,20 +246,26 @@ pub fn atomic_write_bytes(target: &Path, bytes: &[u8], fault: WriteFault) -> Res
 
     if let Err(e) = file.write_all(bytes).and_then(|_| file.sync_all()) {
         drop(file);
-        let _ = fs::remove_file(&tmp_path);
+        let cleanup = cleanup_temp_file(&tmp_path);
         return Err(HumfolioError::new(
             ErrorCode::StorageFull,
-            format!("write/fsync failed for {}: {e}", tmp_path.display()),
+            format!(
+                "write/fsync failed for {}: {e}{cleanup}",
+                tmp_path.display()
+            ),
         ));
     }
     drop(file);
 
     let meta_len = fs::metadata(&tmp_path).map(|m| m.len()).unwrap_or(0);
     if meta_len != bytes.len() as u64 {
-        let _ = fs::remove_file(&tmp_path);
+        let cleanup = cleanup_temp_file(&tmp_path);
         return Err(HumfolioError::new(
             ErrorCode::StorageFull,
-            format!("written length mismatch: expected {}, got {meta_len}", bytes.len()),
+            format!(
+                "written length mismatch: expected {}, got {meta_len}{cleanup}",
+                bytes.len()
+            ),
         ));
     }
 
@@ -257,11 +277,23 @@ pub fn atomic_write_bytes(target: &Path, bytes: &[u8], fault: WriteFault) -> Res
     }
 
     fs::rename(&tmp_path, target).map_err(|e| {
-        let _ = fs::remove_file(&tmp_path);
+        let cleanup = cleanup_temp_file(&tmp_path);
         HumfolioError::new(
             ErrorCode::StorageFull,
-            format!("atomic rename failed to {}: {e}", target.display()),
+            format!("atomic rename failed to {}: {e}{cleanup}", target.display()),
         )
     })?;
     Ok(())
+}
+
+/// Best-effort removal of a temporary write artifact; any failure is folded into the
+/// primary error message by the caller instead of being silently discarded.
+fn cleanup_temp_file(path: &Path) -> String {
+    match fs::remove_file(path) {
+        Ok(()) => String::new(),
+        Err(error) => format!(
+            "; temporary file cleanup failed for {}: {error}",
+            path.display()
+        ),
+    }
 }

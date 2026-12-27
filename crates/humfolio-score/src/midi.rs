@@ -8,7 +8,9 @@ use humfolio_core::{
     Arrangement, ErrorCode, HumfolioError, KeyMode, Melody, Result, TrackRole, TICKS_PER_QUARTER,
 };
 use midly::num::{u15, u24, u28, u4, u7};
-use midly::{Format, Header, MetaMessage, MidiMessage, Smf, Timing, Track, TrackEvent, TrackEventKind};
+use midly::{
+    Format, Header, MetaMessage, MidiMessage, Smf, Timing, Track, TrackEvent, TrackEventKind,
+};
 
 /// Export `Melody` + optional `Arrangement` as Type-1 `480 PPQ` MIDI (`02 §7.5`).
 ///

@@ -3,22 +3,34 @@
 //! Humfolio vocal transcription adapters, license gate (`HR-05`), worker recovery (`02 §9`),
 //! and `mir_eval`-compatible evaluator (`WP-05`).
 
+#![expect(
+    clippy::cast_precision_loss,
+    clippy::cast_possible_truncation,
+    clippy::cast_sign_loss,
+    clippy::fn_params_excessive_bools,
+    reason = "Audio sample indices and YIN pitch arithmetic are bounded non-negative 16 kHz frame quantities; evaluator options are explicit command flags."
+)]
+
 pub mod evaluator;
 pub mod onnx_tract;
+pub mod worker_ipc;
 
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 
-use humfolio_core::{
-    ErrorCode, HumfolioError, NoteSource, RawNote, Result, SAMPLE_RATE,
-};
+use humfolio_core::{ErrorCode, HumfolioError, NoteSource, RawNote, Result, SAMPLE_RATE};
 use humfolio_media::PreparedClip;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
-pub use evaluator::{evaluate_k2a, evaluate_k2b_rhythm, verify_executor_parity, EvalNote, PrfMetrics};
+pub use evaluator::{
+    evaluate_k2a, evaluate_k2b_rhythm, verify_executor_parity, EvalNote, PrfMetrics,
+};
+pub use worker_ipc::{
+    SubprocessWorkerClient, WorkerRequest, WorkerResponse, WorkerTranscription, MAX_IPC_MSG_BYTES,
+};
 
 /// Model backend choice (`02 §4`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -131,7 +143,7 @@ pub trait Transcriber: Send + Sync {
 ///
 /// Extends the verified `pitch_probe.rs` core (`16 kHz, hop=160, win=640`) with sub-sample interpolation
 /// (< 5 cents accuracy on steady tones), energy hysteresis, and note boundary tracking.
-#[derive(Clone, Default)]
+#[derive(Clone, Debug, Default)]
 pub struct LocalYinTranscriber;
 
 impl LocalYinTranscriber {
@@ -214,10 +226,15 @@ impl Transcriber for LocalYinTranscriber {
         // Calibration check: 0.2 s 200 Hz sine must detect ~200 Hz (within 2 Hz)
         let n = Self::FS / 5;
         let sine: Vec<f32> = (0..n)
-            .map(|i| 0.4 * (std::f64::consts::TAU * 200.0 * (i as f64) / Self::FS as f64).sin() as f32)
+            .map(|i| {
+                0.4 * (std::f64::consts::TAU * 200.0 * (i as f64) / Self::FS as f64).sin() as f32
+            })
             .collect();
         let det = Self::yin_f0_hz(&sine).ok_or_else(|| {
-            HumfolioError::new(ErrorCode::ModelUnavailable, "YIN self-check failed on 200 Hz tone")
+            HumfolioError::new(
+                ErrorCode::ModelUnavailable,
+                "YIN self-check failed on 200 Hz tone",
+            )
         })?;
         if !det.is_finite() || (det - 200.0).abs() > 2.0 {
             return Err(HumfolioError::new(
@@ -395,6 +412,10 @@ pub fn verify_onnx_model_file(path: &Path, expected_sha256: Option<&str>) -> Res
 }
 
 /// Fault-tolerant worker supervisor catching panics/crashes in transcription workers (`02 §9 / T-P03`).
+#[expect(
+    missing_debug_implementations,
+    reason = "holds a trait-object transcriber that intentionally does not implement Debug"
+)]
 pub struct WorkerSupervisor {
     transcriber: Arc<dyn Transcriber>,
     restarts: usize,

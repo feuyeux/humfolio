@@ -5,35 +5,13 @@
 //! runs `LocalYinTranscriber`, and writes a bounded JSON response on stdout.
 
 use std::io::{self, Read, Write};
-use std::path::PathBuf;
 use std::sync::atomic::AtomicBool;
 
 use humfolio_core::{OriginKind, RawNote, SAMPLE_RATE};
-use humfolio_infer::{LocalYinTranscriber, ModelConfig, Transcriber};
+use humfolio_infer::{
+    LocalYinTranscriber, ModelConfig, Transcriber, WorkerRequest, WorkerResponse, MAX_IPC_MSG_BYTES,
+};
 use humfolio_media::{decode_file_to_48k, prepare_clip_selection};
-use serde::{Deserialize, Serialize};
-
-const MAX_IPC_MSG_BYTES: usize = 64 * 1024;
-
-#[derive(Deserialize)]
-#[serde(rename_all = "camelCase")]
-struct WorkerRequest {
-    audio_path: PathBuf,
-    project_id: String,
-    clip_id: String,
-    start_frame: u64,
-    end_frame: u64,
-}
-
-#[derive(Serialize)]
-#[serde(rename_all = "camelCase")]
-struct WorkerResponse {
-    ok: bool,
-    error_code: Option<String>,
-    error_message: Option<String>,
-    raw_notes: Vec<RawNote>,
-    trimmed_leading_silence_frames: u64,
-}
 
 fn main() {
     let mut buf = Vec::new();
@@ -69,7 +47,10 @@ fn main() {
 
     let res = (|| -> humfolio_core::Result<(Vec<RawNote>, u64)> {
         let dec = decode_file_to_48k(&req.audio_path, true)?;
-        let end_f = req.end_frame.min(dec.frame_count).max(req.start_frame + 5 * SAMPLE_RATE);
+        let end_f = req
+            .end_frame
+            .min(dec.frame_count)
+            .max(req.start_frame + 5 * SAMPLE_RATE);
         let prep = prepare_clip_selection(
             &dec,
             &req.project_id,
@@ -111,8 +92,30 @@ fn main() {
 }
 
 fn write_resp(resp: &WorkerResponse) {
-    if let Ok(bytes) = serde_json::to_vec(resp) {
-        let _ = io::stdout().write_all(&bytes);
-        let _ = io::stdout().flush();
+    let bytes = match serde_json::to_vec(resp) {
+        Ok(bytes) if bytes.len() <= MAX_IPC_MSG_BYTES => bytes,
+        Ok(bytes) => {
+            let overflow = WorkerResponse {
+                ok: false,
+                error_code: Some("MODEL_UNAVAILABLE".into()),
+                error_message: Some(format!(
+                    "worker response exceeded {MAX_IPC_MSG_BYTES}-byte bound ({} bytes)",
+                    bytes.len()
+                )),
+                raw_notes: vec![],
+                trimmed_leading_silence_frames: 0,
+            };
+            serde_json::to_vec(&overflow).unwrap_or_default()
+        }
+        Err(error) => {
+            eprintln!("failed to serialize worker response: {error}");
+            return;
+        }
+    };
+    if let Err(error) = io::stdout()
+        .write_all(&bytes)
+        .and_then(|()| io::stdout().flush())
+    {
+        eprintln!("failed to write worker response: {error}");
     }
 }

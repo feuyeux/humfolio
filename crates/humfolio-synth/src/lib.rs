@@ -6,6 +6,12 @@
 //! - Hard Pure-Backing bus isolation guard (`I-05 / T-S02`)
 //! - FollowVocal vs SteadyTempo rendering with peak/silence/non-finite validation
 
+#![expect(
+    clippy::cast_precision_loss,
+    clippy::cast_possible_truncation,
+    reason = "Synthesis sample indices and gain arithmetic stay within validated 48 kHz bounds and non-negative lengths."
+)]
+
 use std::io::Cursor;
 use std::sync::Arc;
 
@@ -39,6 +45,7 @@ pub enum MixBusMode {
 }
 
 /// Optional SoundFont handle loaded into `RustySynth`.
+#[derive(Debug)]
 pub struct Sf2Bank {
     sf: Arc<SoundFont>,
 }
@@ -63,7 +70,10 @@ impl Sf2Bank {
 /// - `I-04`: `VocalMix` requires `FollowVocal` + reliable `BeatMap`
 /// - `I-05`: `PureBacking` strictly rejects any `MelodyGuide` track OR non-None `vocal_pcm_48k` (`EXPORT_FAILED`),
 ///   and rejects all-muted backing tracks (`AUDIO_ALL_MUTED`)!
-#[allow(clippy::too_many_arguments)]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "the offline renderer mirrors the normative mix inputs"
+)]
 pub fn render_arrangement_offline(
     melody: &Melody,
     arrangement: &Arrangement,
@@ -370,9 +380,7 @@ fn render_track_builtin(
             };
             let phase = std::f64::consts::TAU * freq * t;
             let sample = match track.role {
-                TrackRole::Bass => {
-                    (0.75 * phase.sin() + 0.25 * (2.0 * phase).sin()) * env
-                }
+                TrackRole::Bass => (0.75 * phase.sin() + 0.25 * (2.0 * phase).sin()) * env,
                 TrackRole::Keyboard => {
                     (0.65 * phase.sin() + 0.22 * (2.0 * phase).sin() + 0.10 * (3.0 * phase).sin())
                         * env

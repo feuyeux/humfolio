@@ -3,6 +3,14 @@
 //! WP-04 DoD tests: container probing, WAV/M4A/MP3 pulse alignment, 50 MiB/600 s bounds,
 //! anti-phase selection, quiet singing retention, and `NO_VOICE` rejection (`T-C05 / T-P03`).
 
+#![expect(
+    clippy::cast_precision_loss,
+    clippy::cast_possible_truncation,
+    clippy::cast_sign_loss,
+    clippy::cast_lossless,
+    reason = "Synthetic audio fixtures perform bounded non-negative sample-index and signal-level arithmetic."
+)]
+
 use std::path::Path;
 use std::process::Command;
 

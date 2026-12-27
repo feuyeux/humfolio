@@ -7,6 +7,14 @@
 //! - MIDI Type 1 (`480 PPQ`) + independent `midly` parser
 //! - `48 kHz / 24-bit / stereo` PCM WAV encoder + header verifier
 
+#![expect(
+    clippy::cast_precision_loss,
+    clippy::cast_possible_truncation,
+    clippy::cast_lossless,
+    clippy::fn_params_excessive_bools,
+    reason = "Score engraving works in bounded non-negative musical ticks and sample indices; visibility flags reflect the SVG rendering contract."
+)]
+
 pub mod midi;
 pub mod musicxml;
 pub mod pdf;

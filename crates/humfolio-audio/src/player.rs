@@ -19,6 +19,10 @@ use humfolio_core::{ErrorCode, HumfolioError, Result, SAMPLE_RATE};
 use crate::{create_playback_ring, AudioCallbackMetrics, RtTelemetry};
 
 /// Active playback handle owning the CPAL stream and background feeder thread.
+#[expect(
+    missing_debug_implementations,
+    reason = "owns a platform CPAL stream that intentionally does not implement Debug"
+)]
 pub struct AudioPlayer {
     _stream: Option<Stream>,
     feeder: Option<JoinHandle<()>>,
@@ -43,7 +47,9 @@ impl AudioPlayer {
         let device = match device_name {
             Some(target) => host
                 .output_devices()
-                .map_err(|e| HumfolioError::new(ErrorCode::DeviceLost, format!("output_devices failed: {e}")))?
+                .map_err(|e| {
+                    HumfolioError::new(ErrorCode::DeviceLost, format!("output_devices failed: {e}"))
+                })?
                 .find(|d| d.name().ok().as_deref() == Some(target))
                 .ok_or_else(|| {
                     HumfolioError::new(
@@ -52,7 +58,10 @@ impl AudioPlayer {
                     )
                 })?,
             None => host.default_output_device().ok_or_else(|| {
-                HumfolioError::new(ErrorCode::DeviceLost, "no default audio output device available")
+                HumfolioError::new(
+                    ErrorCode::DeviceLost,
+                    "no default audio output device available",
+                )
             })?,
         };
 
@@ -212,7 +221,10 @@ impl AudioPlayer {
         }
         .map_err(|e| {
             stop_flag.store(true, Ordering::Relaxed);
-            HumfolioError::new(ErrorCode::DeviceLost, format!("build_output_stream failed: {e}"))
+            HumfolioError::new(
+                ErrorCode::DeviceLost,
+                format!("build_output_stream failed: {e}"),
+            )
         })?;
 
         stream.play().map_err(|e| {

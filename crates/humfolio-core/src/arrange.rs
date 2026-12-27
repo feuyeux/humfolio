@@ -35,7 +35,11 @@ pub fn estimate_key_signature(melody: &Melody) -> KeySignature {
     for (idx, n) in melody.notes().iter().enumerate() {
         let dur_beats = n.duration_tick as f64 / TICKS_PER_QUARTER as f64;
         let rel = n.onset_tick.saturating_sub(pickup);
-        let strong_bonus = if rel.is_multiple_of(bar_ticks) { 1.4 } else { 1.0 };
+        let strong_bonus = if rel.is_multiple_of(bar_ticks) {
+            1.4
+        } else {
+            1.0
+        };
         let cadence_bonus = if idx == last_idx { 2.0 } else { 1.0 };
         pc_weights[(n.pitch % 12) as usize] += dur_beats * strong_bonus * cadence_bonus;
     }
@@ -298,7 +302,96 @@ pub fn generate_arrangement(melody: &Melody, params: &ArrangeParams<'_>) -> Resu
     })
 }
 
-#[allow(clippy::too_many_arguments)]
+/// Swap `bar_index`'s chord with its precomputed runner-up `alternative` and regenerate ONLY
+/// that bar's backing track events, preserving all exterior bars verbatim (`01 R08 / I-01 / T-S01`).
+pub fn swap_bar_chord_with_alternative(
+    melody: &Melody,
+    parent: &Arrangement,
+    bar_index: u32,
+    new_arrangement_id: String,
+    created_at: u64,
+) -> Result<Arrangement> {
+    melody.verify_unchanged(melody.notes())?;
+    if parent.melody_id != melody.melody_id() {
+        return Err(HumfolioError::new(
+            ErrorCode::InvalidTransition,
+            "parent arrangement does not belong to target melody",
+        ));
+    }
+    let Some(slot_pos) = parent.chords.iter().position(|c| c.bar_index == bar_index) else {
+        return Err(HumfolioError::new(
+            ErrorCode::InvalidTransition,
+            format!("bar {bar_index} not found in arrangement"),
+        ));
+    };
+    let current_slot = &parent.chords[slot_pos];
+    if current_slot.fixed {
+        return Err(HumfolioError::new(
+            ErrorCode::InvalidTransition,
+            format!("bar {bar_index} is pinned; unpin before switching chord"),
+        ));
+    }
+    let Some(alt_chord) = current_slot.alternative else {
+        return Err(HumfolioError::new(
+            ErrorCode::InvalidTransition,
+            format!("bar {bar_index} has no alternative chord"),
+        ));
+    };
+
+    let mut new_chords = parent.chords.clone();
+    let old_chord = new_chords[slot_pos].chord;
+    new_chords[slot_pos].chord = alt_chord;
+    new_chords[slot_pos].alternative = Some(old_chord);
+
+    let target_set: BTreeSet<u32> = BTreeSet::from([bar_index]);
+    let params = ArrangeParams {
+        arrangement_id: new_arrangement_id.clone(),
+        style: parent.style,
+        seed: parent.seed.wrapping_add(1),
+        fixed_bars: parent.fixed_bars.clone(),
+        target_bars: vec![bar_index],
+        parent: Some(parent),
+        created_at,
+    };
+
+    let tracks = parent
+        .tracks
+        .iter()
+        .map(|track| {
+            build_track_with_local_freeze(
+                melody,
+                &new_chords,
+                track.role,
+                &track.name,
+                &track.track_id,
+                &params,
+                &target_set,
+                true,
+            )
+        })
+        .collect();
+
+    Ok(Arrangement {
+        arrangement_id: new_arrangement_id,
+        project_id: melody.project_id().to_string(),
+        melody_id: melody.melody_id().to_string(),
+        parent_arrangement_id: Some(parent.arrangement_id.clone()),
+        style: parent.style,
+        seed: params.seed,
+        template_version: TEMPLATE_VERSION.to_string(),
+        chords: new_chords,
+        fixed_bars: parent.fixed_bars.clone(),
+        tracks,
+        favorited: false,
+        created_at,
+    })
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    clippy::fn_params_excessive_bools,
+    reason = "the internal track builder threads the arrangement inputs explicitly"
+)]
 fn build_track_with_local_freeze(
     melody: &Melody,
     chords: &[ChordSlot],
@@ -354,11 +447,14 @@ fn build_track_with_local_freeze(
         track_id: track_id.to_string(),
         name: name.to_string(),
         role,
-        gain_db: match role {
-            TrackRole::Drums => -3.0,
-            TrackRole::Bass => -2.0,
-            _ => -1.5,
-        },
+        gain_db: parent_track.map_or(
+            match role {
+                TrackRole::Drums => -3.0,
+                TrackRole::Bass => -2.0,
+                _ => -1.5,
+            },
+            |pt| pt.gain_db,
+        ),
         muted: parent_track.is_some_and(|pt| pt.muted),
         events,
     }
@@ -366,6 +462,10 @@ fn build_track_with_local_freeze(
 
 /// Piano ballad: left-hand bass anchoring strong beats, right-hand close-position arpeggio,
 /// sparser at phrase ends, leaving pickup bar 0 silent (`01 R08 / 02 §7.4`).
+#[expect(
+    clippy::fn_params_excessive_bools,
+    reason = "the bar renderer takes the phrase-end flag used by the arrangement contract"
+)]
 fn render_piano_ballad_bar(
     slot: &ChordSlot,
     meter: Meter,
@@ -439,6 +539,10 @@ fn render_piano_ballad_bar(
 }
 
 /// Light pop keyboard: syncopated chord stabs with breathing space (`02 §7.4`).
+#[expect(
+    clippy::fn_params_excessive_bools,
+    reason = "the bar renderer takes the phrase-end flag used by the arrangement contract"
+)]
 fn render_pop_keyboard_bar(
     slot: &ChordSlot,
     meter: Meter,
@@ -541,6 +645,10 @@ fn render_pop_bass_bar(
 }
 
 /// Light pop drums: separate 3/4 and 4/4 patterns; short fill strictly ends BEFORE next phrase downbeat (`01 R08`).
+#[expect(
+    clippy::fn_params_excessive_bools,
+    reason = "the bar renderer takes the phrase-end flag used by the arrangement contract"
+)]
 fn render_pop_drums_bar(
     slot: &ChordSlot,
     meter: Meter,
@@ -570,7 +678,13 @@ fn render_pop_drums_bar(
     match meter {
         Meter::FourFour => {
             for step in 0..8u64 {
-                push(&mut ev, CLOSED_HH, step * 240, 120, if step.is_multiple_of(2) { 68 } else { 52 });
+                push(
+                    &mut ev,
+                    CLOSED_HH,
+                    step * 240,
+                    120,
+                    if step.is_multiple_of(2) { 68 } else { 52 },
+                );
             }
             push(&mut ev, KICK, 0, 180, 92);
             push(&mut ev, SNARE, 480, 180, 82);
@@ -584,7 +698,13 @@ fn render_pop_drums_bar(
         }
         Meter::ThreeFour => {
             for step in 0..6u64 {
-                push(&mut ev, CLOSED_HH, step * 240, 120, if step.is_multiple_of(2) { 64 } else { 48 });
+                push(
+                    &mut ev,
+                    CLOSED_HH,
+                    step * 240,
+                    120,
+                    if step.is_multiple_of(2) { 64 } else { 48 },
+                );
             }
             push(&mut ev, KICK, 0, 180, 90);
             push(&mut ev, SNARE, 480, 180, 74);
@@ -633,7 +753,11 @@ fn build_candidate_chords(key: KeySignature) -> Vec<ChordSymbol> {
     out
 }
 
-#[allow(clippy::too_many_arguments)]
+#[expect(
+    clippy::too_many_arguments,
+    clippy::fn_params_excessive_bools,
+    reason = "the fit score needs independent bar, key, style, and seed inputs"
+)]
 fn chord_melody_fit(
     melody: &Melody,
     chord: ChordSymbol,
@@ -671,7 +795,11 @@ fn chord_melody_fit(
                 .iter()
                 .any(|&c| (pc + 12 - c) % 12 == 1 || (c + 12 - pc) % 12 == 1);
             let penalty_mult = if is_strong && dur_beats >= 0.5 {
-                if has_semitone_rub { 2.4 } else { 1.2 }
+                if has_semitone_rub {
+                    2.4
+                } else {
+                    1.2
+                }
             } else {
                 0.25
             };
@@ -685,8 +813,13 @@ fn chord_melody_fit(
         0.0
     };
     // Subtle deterministic tie-break from seed so re-rolling with new seed explores musical alternatives
-    let tie = (derive_seed(melody.project_id(), bar_index, "chord", seed, chord.root_pc as u32)
-        % 100) as f64
+    let tie = (derive_seed(
+        melody.project_id(),
+        bar_index,
+        "chord",
+        seed,
+        chord.root_pc as u32,
+    ) % 100) as f64
         * 0.0005;
 
     strong_fit + long_fit + cadence_fit - clash + tie
@@ -695,8 +828,8 @@ fn chord_melody_fit(
 fn style_opening_prior(chord: ChordSymbol, key: KeySignature, style: Style) -> f64 {
     let rel = (chord.root_pc + 12 - key.tonic_pc) % 12;
     match (style, rel) {
-        (_, 0) => 1.5,                // Tonic opening
-        (Style::LightPop, 9) => 0.8,  // vi opening common in pop
+        (_, 0) => 1.5,               // Tonic opening
+        (Style::LightPop, 9) => 0.8, // vi opening common in pop
         (Style::PianoBallad, 5) => 0.6,
         _ => 0.0,
     }
@@ -705,8 +838,8 @@ fn style_opening_prior(chord: ChordSymbol, key: KeySignature, style: Style) -> f
 fn chord_transition(prev: ChordSymbol, next: ChordSymbol, key: KeySignature, style: Style) -> f64 {
     let interval = (next.root_pc + 12 - prev.root_pc) % 12;
     let bass_leap_cost = match interval {
-        0 => 0.25,          // static harmony slight penalty to encourage motion
-        5 | 7 => 0.0,       // circle-of-fifths motion strongly favored
+        0 => 0.25,    // static harmony slight penalty to encourage motion
+        5 | 7 => 0.0, // circle-of-fifths motion strongly favored
         2 | 10 | 3 | 9 => 0.2,
         _ => 0.8,
     };

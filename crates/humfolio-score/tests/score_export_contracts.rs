@@ -2,6 +2,14 @@
 
 //! WP-10 DoD contract tests (`T-S03`, `T-U03`, `A05`, and full cross-bar `T-C01` MusicXML + MIDI round-trip).
 
+#![expect(
+    clippy::cast_precision_loss,
+    clippy::cast_possible_truncation,
+    clippy::cast_lossless,
+    clippy::unwrap_used,
+    reason = "Score export fixtures use bounded non-negative ticks/sample counts and unwrap verified local fixtures."
+)]
+
 use humfolio_core::arrange::{generate_arrangement, ArrangeParams};
 use humfolio_core::{
     BeatAnchor, BeatMap, Draft, KeySignature, Melody, Meter, PlaybackMode, ScoreNote, Style,

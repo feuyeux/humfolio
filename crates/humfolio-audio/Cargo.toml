@@ -9,3 +9,6 @@ humfolio-core.workspace = true
 cpal.workspace = true
 ringbuf.workspace = true
 serde.workspace = true
+
+[lints]
+workspace = true

@@ -18,7 +18,7 @@
 | `WP-07` `humfolio-audio` | `partial (real-device pending)` | 无锁 SPSC 回调（实测远低于 25% 预算）、CPAL `AudioPlayer / AudioRecorder`、220 ms 短对比已落地；**待双平台物理声卡 30 分钟长稳与 20 轮热拔插验收** |
 | `WP-08 / 09 / 10` 桌面闭环与导出 | `done (core E2E)` | 四步 Dioxus Desktop UI、DP 和声与局部重编、RustySynth/内置合成、PDF/MusicXML/MIDI/24-bit WAV 及 `A01–A07` 自动化段全绿 |
 | `WP-03` UI 框架同场对照 | `blocked (real-device)` | 已交付 `wp03_bench`（30 s P95 `0.051 ms`、120 s P95 `0.065 ms`）与 `humfolio-egui-probe`；**待在 Windows 11 x64 与 macOS M2 干净真机上完成 60 Hz 实际呈现帧间隔对照** |
-| `WP-05` 真实 ONNX 识别模型接入 | `blocked (weights & license)` | 已交付 `tract-onnx` 适配、OS 子进程工作器 `humfolio_infer_worker`、`mir_eval` 评分器与许可拦截门禁；**待接入真实权重并解决 `CC-BY-NC-SA-4.0` 授权** |
+| `WP-05` 真实 ONNX 识别模型接入 | `blocked (weights & license)` | 已交付 `tract-onnx` 适配、OS 子进程工作器 `humfolio_infer_worker` 及宿主 `SubprocessWorkerClient` 集成闭环、`mir_eval` 评分器与许可拦截门禁；**待接入真实权重并解决 `CC-BY-NC-SA-4.0` 授权** |
 | `WP-11 / 12 / 13` 离线打包与真机验收 | `blocked (real-device)` | 已交付 `scripts/audit_release.sh`、离线字体目录支持与 WebView 白名单拦截；**待补齐签名安装包、离线字体/SF2 随包资源及三平台真机验收** |
 | `WP-14` 授权终审与真人盲测 | `blocked (human-study)` | 待完成 240 段清唱数据集、24 人任务、7 语言母语任务与法务终审 |
 
@@ -55,16 +55,19 @@
 ## 3. 优先级 P1：桌面交互体验深化（本地可持续迭代）
 
 以下为在现有可用闭环基础上进一步向 [03-交互原型.md](docs/03-交互原型.md) 对齐的精细体验打磨项：
-- [ ] **接入 `[workspace.lints]` 严格门禁（`ohmyrust`）**：为全部 9 个 crate 添加 `[lints] workspace = true`，消除剩余生产路径 `unwrap_used / expect_used / cast_*` 告警并接入 `ohmyrust gate` 与 `cargo deny`。
-- [ ] **异步非阻塞分析/渲染进度弹窗**：将 `AppController` 中的 `Analyze / Arrange / Export` 与 `humfolio_infer_worker` 独立子进程接入后台线程 + `JobDialog` 进度条与中途取消按钮，保证分析期间 UI 零卡顿。
-- [ ] **波形与谱面直接指针交互**：在 `InputPage` 波形上支持鼠标拖动起止选区手柄与方向键 `0.1 s / 1 s` 微调；在 `PitchRoll / Staff` SVG 上直接点击音符块选中、点击休止插入音符、拖动音块先展示局部预览松手再提交一次 `ApplyEdits`。
-- [ ] **完整快捷键与无障碍**：补齐 `Space` 播停、`⌘/Ctrl+Z` / `Shift` 撤销重做、方向键前后切音、`aria-current="step"` 与完整读屏标签；运行 7 语言 × 4 页 × 7 档宽度（320–1280 px）WebView 自动化截图/溢出回归。
-- [ ] **校谱与编曲高级微调 UI**：
+- [x] **接入 `[workspace.lints]` 严格门禁（`ohmyrust`）**：全部 9 个 crate 已接入 `[lints] workspace = true`，`cargo clippy --workspace --all-targets --all-features -- -D warnings`、`cargo machete`、`cargo deny check` 与 `ohmyrust audit --strict` 均为 0 错误；已升级 `ringbuf 0.5.3`、`quick-xml 0.41`、`tract-onnx 0.23.12`/`time 0.3.55` 修复可升级的安全公告，`deny.toml` 对剩余第三方 UI 传递项记录了许可证白名单与具名 RustSec 例外；CI 已接入 `ohmyrust gate --strict --receipt`。
+- [x] **独立 OS 子进程宿主客户端与桌面混音/和弦/版本管理闭环**：
+  - [x] `humfolio-infer` 交付共享 64 KiB IPC 协议与 `SubprocessWorkerClient`（含真实 `humfolio_infer_worker` 子进程端到端集成测试）。
+  - [x] 编曲页落地备选和弦一键切换（`swap_bar_chord` 仅重算目标小节、外部事件冻结）、分轨独立音量增减/静音持久化（全静音拦截纯伴奏 WAV 报 `AUDIO_ALL_MUTED`，MIDI 仍可导出）、收藏版本管理及 `v1 / v2` 锁定旋律一键切换。
+  - [x] 录入页落地麦克风输入设备选择器、1 小节预备拍开关、实时 RMS 电平柱与起止微调；全局补齐 `Space` 播停、`⌘/Ctrl+Z`（含 `Shift` 重做）、`←/→` 切音、`Esc` 关弹窗及 `aria-current="step"`。
+- [ ] **品牌 Logo 生成与图标集成（Nano Banana 3）**：当前 `gemini-nano-banana-3` 服务端返回容量不足（`HTTP 503 UNAVAILABLE`）；待服务端恢复后生成 1024×1024 精致应用图标落盘至 `assets/humfolio-logo.png`，并集成至 Dioxus 窗口图标、顶部栏及 `README.md`。
+- [ ] **异步非阻塞分析/渲染进度弹窗**：将 `AppController` 中的重计算任务迁至后台线程 + `JobDialog` 进度条与中途取消按钮，保证长录音分析期间 UI 零卡顿。
+- [ ] **波形与谱面直接指针交互**：在 `InputPage` 波形上支持鼠标拖动起止选区手柄与 `0.1 s` 精细微调；在 `PitchRoll / Staff` SVG 上直接点击音符块选中、点击休止插入音符、拖动音块先展示局部预览松手再提交一次 `ApplyEdits`。
+- [ ] **7 语言 × 4 页 × 7 档宽度自动化视觉回归**：补齐完整读屏标签与 320–1280 px WebView 自动化截图/溢出回归。
+- [ ] **改拍号/改调号冲突预览与自由速度补拍引导**：
   - [ ] 改拍号/改调号/第一强拍重排差异预览弹窗与重叠冲突二选一（“缩短前音” / “放弃这处重排”）。
-  - [ ] 编曲页逐小节展开备选和弦切换、分轨独立音量滑杆/逐轨静音按钮、收藏版本列表管理与 `v1 / v2` 旋律版本一键切换。
   - [ ] `FollowVocal` 对齐异常时，标出存疑乐句并弹出“点出下一句第一拍”补拍引导，调用 `UpdateBeatMap` 仅重算相邻固定锚点区间。
-  - [ ] 录音弹窗内嵌设备下拉选择器、实时刷新电平柱与 1 小节耳机预备拍开关。
-- [ ] **实时播放游标联动**：在 `humfolio-desktop` 订阅 `AudioPlayer::current_frame_48k()`，单层平滑驱动谱面与波形播放竖线，支持播放中无断音切换风格与音源。
+- [ ] **实时播放游标平滑联动**：在 `humfolio-desktop` 以高频轻量定时器订阅 `AudioPlayer::current_frame_48k()`，单层平滑驱动谱面与波形播放竖线，支持播放中无断音切换风格与音源。
 
 ---
 

@@ -7,6 +7,14 @@
 //! - Mutual-exclusion clock for Normal Playback vs Short A/B Comparison (`220 ms` gap)
 //! - CPAL native device enumeration, playback stream, and microphone recorder
 
+#![expect(
+    clippy::cast_precision_loss,
+    clippy::cast_possible_truncation,
+    clippy::cast_sign_loss,
+    clippy::fn_params_excessive_bools,
+    reason = "Audio frame and channel arithmetic is non-negative and bounded by validated 48 kHz block sizes; boolean device options are explicit command flags."
+)]
+
 pub mod player;
 pub mod recorder;
 
@@ -45,6 +53,7 @@ pub struct AudioCallbackMetrics {
 }
 
 /// Atomic counters shared between real-time audio callback and UI/service thread.
+#[derive(Debug)]
 pub struct RtTelemetry {
     callbacks: AtomicU64,
     underruns: AtomicU64,
@@ -109,12 +118,20 @@ impl RtTelemetry {
 /// Pre-allocated lock-free SPSC playback callback handler (`02 §5.2`).
 ///
 /// Inside `process_block`: zero allocations, zero locks, zero I/O. Missing frames fill silence & increment underrun counter.
+#[expect(
+    missing_debug_implementations,
+    reason = "owns ringbuf consumer handles that do not implement Debug"
+)]
 pub struct RtPlaybackNode {
     consumer: ringbuf::HeapCons<f32>,
     telemetry: Arc<RtTelemetry>,
     muted: Arc<AtomicBool>,
 }
 
+#[expect(
+    missing_debug_implementations,
+    reason = "owns ringbuf producer handles that do not implement Debug"
+)]
 pub struct RtPlaybackProducer {
     producer: ringbuf::HeapProd<f32>,
     telemetry: Arc<RtTelemetry>,
@@ -151,8 +168,8 @@ impl RtPlaybackProducer {
         self.producer.vacant_len()
     }
 
-    pub fn set_muted(&self, m: bool) {
-        self.muted.store(m, Ordering::Relaxed);
+    pub fn set_muted(&self, muted: bool) {
+        self.muted.store(muted, Ordering::Relaxed);
     }
 
     pub fn telemetry(&self) -> &Arc<RtTelemetry> {
@@ -184,11 +201,19 @@ impl RtPlaybackNode {
 }
 
 /// Pre-allocated lock-free SPSC capture ring buffer (`02 §5.2`).
+#[expect(
+    missing_debug_implementations,
+    reason = "owns ringbuf producer handles that do not implement Debug"
+)]
 pub struct RtCaptureNode {
     producer: ringbuf::HeapProd<f32>,
     telemetry: Arc<RtTelemetry>,
 }
 
+#[expect(
+    missing_debug_implementations,
+    reason = "owns ringbuf consumer handles that do not implement Debug"
+)]
 pub struct RtCaptureConsumer {
     consumer: ringbuf::HeapCons<f32>,
     telemetry: Arc<RtTelemetry>,
@@ -342,7 +367,8 @@ impl TransportClock {
     ) {
         let capped_dur = note_dur.min(4 * 480);
         let win_start = note_onset.saturating_sub(480);
-        let win_end = (note_onset + capped_dur + 480).min(clip_end_tick.max(note_onset + capped_dur));
+        let win_end =
+            (note_onset + capped_dur + 480).min(clip_end_tick.max(note_onset + capped_dur));
         self.state = TransportState::AbComparing {
             target_event_id,
             window_start_tick: win_start,
@@ -360,7 +386,10 @@ impl TransportClock {
 
     pub fn seek(&mut self, tick: u64) {
         self.cursor_tick = tick;
-        if let TransportState::NormalPlaying { tick: ref mut t, .. } = self.state {
+        if let TransportState::NormalPlaying {
+            tick: ref mut t, ..
+        } = self.state
+        {
             *t = tick;
         }
     }
@@ -373,9 +402,7 @@ impl TransportClock {
 /// Enumerate host audio input & output devices via CPAL without triggering macOS mic prompt prematurely (`01 R01`).
 pub fn list_output_devices() -> Result<Vec<AudioDeviceInfo>> {
     let host = cpal::default_host();
-    let default_name = host
-        .default_output_device()
-        .and_then(|d| d.name().ok());
+    let default_name = host.default_output_device().and_then(|d| d.name().ok());
     let devices = host.output_devices().map_err(|e| {
         HumfolioError::new(
             ErrorCode::DeviceLost,

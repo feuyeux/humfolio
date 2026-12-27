@@ -74,11 +74,7 @@ impl Locale {
 
     /// Parse a BCP-47 or short language tag (`"zh-CN"`, `"en-US"`, `"ja"`, `"id-ID"`, etc.).
     pub fn from_tag(tag: &str) -> Option<Self> {
-        let primary = tag
-            .trim()
-            .split(['-', '_'])
-            .next()?
-            .to_ascii_lowercase();
+        let primary = tag.trim().split(['-', '_']).next()?.to_ascii_lowercase();
         match primary.as_str() {
             "zh" => Some(Self::Zh),
             "en" => Some(Self::En),

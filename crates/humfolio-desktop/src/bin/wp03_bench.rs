@@ -2,6 +2,11 @@
 
 //! WP-03 visible-window SVG & state-update benchmark harness for 30 s and 120 s projects (`02 §2.1`).
 
+#![expect(
+    clippy::cast_possible_truncation,
+    reason = "Benchmark note counts and timer samples are bounded by the 30 s / 120 s fixture sizes."
+)]
+
 use std::time::Instant;
 
 use humfolio_core::{KeySignature, Meter, ScoreNote};
@@ -61,7 +66,12 @@ fn bench_scenario(label: &str, secs: u64) {
     }
     times_us.sort_by(f64::total_cmp);
     let p95 = times_us[28]; // 29th of 30
-    println!("{label} ({secs}s, {} notes): median={:.3} ms, p95={:.3} ms (budget <= 50.0 ms)", notes.len(), times_us[15], p95);
+    println!(
+        "{label} ({secs}s, {} notes): median={:.3} ms, p95={:.3} ms (budget <= 50.0 ms)",
+        notes.len(),
+        times_us[15],
+        p95
+    );
 }
 
 fn main() {

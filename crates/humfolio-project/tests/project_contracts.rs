@@ -92,28 +92,62 @@ fn t_a01_idempotency_conflict_and_stale_rev() {
 
     let prj = svc.create_project("req_create", Some("Song A")).unwrap();
     let (_, rev2) = svc
-        .commit_clip("req_clip", &prj.project_id, prj.rev, sample_clip(&prj.project_id), &[0u8; 64])
+        .commit_clip(
+            "req_clip",
+            &prj.project_id,
+            prj.rev,
+            sample_clip(&prj.project_id),
+            &[0u8; 64],
+        )
         .unwrap();
     assert_eq!(rev2, 2);
 
     // Same (projectId, requestId) + same payload -> returns exact same JobRecord
     let j1 = svc
-        .submit_analyze("req_ana", &prj.project_id, rev2, "c1", Some(96), Some(Meter::FourFour))
+        .submit_analyze(
+            "req_ana",
+            &prj.project_id,
+            rev2,
+            "c1",
+            Some(96),
+            Some(Meter::FourFour),
+        )
         .unwrap();
     let j2 = svc
-        .submit_analyze("req_ana", &prj.project_id, rev2, "c1", Some(96), Some(Meter::FourFour))
+        .submit_analyze(
+            "req_ana",
+            &prj.project_id,
+            rev2,
+            "c1",
+            Some(96),
+            Some(Meter::FourFour),
+        )
         .unwrap();
     assert_eq!(j1.job_id, j2.job_id);
 
     // Same (projectId, requestId) + different payload -> REQUEST_CONFLICT
     let conflict = svc
-        .submit_analyze("req_ana", &prj.project_id, rev2, "c1", Some(120), Some(Meter::FourFour))
+        .submit_analyze(
+            "req_ana",
+            &prj.project_id,
+            rev2,
+            "c1",
+            Some(120),
+            Some(Meter::FourFour),
+        )
         .unwrap_err();
     assert_eq!(conflict.code, ErrorCode::RequestConflict);
 
     // Stale baseRev -> STALE_REV
     let stale = svc
-        .submit_analyze("req_ana2", &prj.project_id, rev2 - 1, "c1", Some(96), Some(Meter::FourFour))
+        .submit_analyze(
+            "req_ana2",
+            &prj.project_id,
+            rev2 - 1,
+            "c1",
+            Some(96),
+            Some(Meter::FourFour),
+        )
         .unwrap_err();
     assert_eq!(stale.code, ErrorCode::StaleRev);
 }
@@ -127,12 +161,25 @@ fn t_a02_late_analysis_never_overwrites_edits() {
 
     let prj = svc.create_project("r0", Some("Late Test")).unwrap();
     let (_, rev2) = svc
-        .commit_clip("r1", &prj.project_id, prj.rev, sample_clip(&prj.project_id), &[1u8; 32])
+        .commit_clip(
+            "r1",
+            &prj.project_id,
+            prj.rev,
+            sample_clip(&prj.project_id),
+            &[1u8; 32],
+        )
         .unwrap();
 
     // First analysis completes -> rev3 (draft d1, pitch 67)
     let j_init = svc
-        .submit_analyze("r2", &prj.project_id, rev2, "c1", Some(96), Some(Meter::FourFour))
+        .submit_analyze(
+            "r2",
+            &prj.project_id,
+            rev2,
+            "c1",
+            Some(96),
+            Some(Meter::FourFour),
+        )
         .unwrap();
     svc.mark_job_running(&j_init.job_id, 0.5).unwrap();
     let ev_init = svc
@@ -143,7 +190,14 @@ fn t_a02_late_analysis_never_overwrites_edits() {
 
     // Start second analysis at rev3, THEN user edits draft to rev4 (pitch 67 -> 69)
     let j_late = svc
-        .submit_analyze("r3", &prj.project_id, 3, "c1", Some(98), Some(Meter::FourFour))
+        .submit_analyze(
+            "r3",
+            &prj.project_id,
+            3,
+            "c1",
+            Some(98),
+            Some(Meter::FourFour),
+        )
         .unwrap();
     svc.mark_job_running(&j_late.job_id, 0.2).unwrap();
 
@@ -187,10 +241,23 @@ fn t_a03_atomic_rollback_and_startup_tmp_sweep() {
         let (mut svc, _) = ProjectService::open(dd.clone()).unwrap();
         let prj = svc.create_project("r0", Some("V1")).unwrap();
         let (_, rev2) = svc
-            .commit_clip("r1", &prj.project_id, prj.rev, sample_clip(&prj.project_id), &[7u8; 32])
+            .commit_clip(
+                "r1",
+                &prj.project_id,
+                prj.rev,
+                sample_clip(&prj.project_id),
+                &[7u8; 32],
+            )
             .unwrap();
         let j = svc
-            .submit_analyze("r2", &prj.project_id, rev2, "c1", Some(96), Some(Meter::FourFour))
+            .submit_analyze(
+                "r2",
+                &prj.project_id,
+                rev2,
+                "c1",
+                Some(96),
+                Some(Meter::FourFour),
+            )
             .unwrap();
         svc.complete_analyze_job(&j.job_id, sample_draft(&prj.project_id, "d1", 67))
             .unwrap();
@@ -222,7 +289,9 @@ fn t_a03_atomic_rollback_and_startup_tmp_sweep() {
 
         // Inject disk-full during subsequent save -> STORAGE_FULL, leaves rev5 intact and orphan .tmp
         svc.set_write_fault(WriteFault::SimulateDiskFull);
-        let save_err = svc.save_project(&prj.project_id, "Corrupted Title").unwrap_err();
+        let save_err = svc
+            .save_project(&prj.project_id, "Corrupted Title")
+            .unwrap_err();
         assert_eq!(save_err.code, ErrorCode::StorageFull);
 
         // Inject crash-before-rename during export -> EXPORT_FAILED, previous export untouched
@@ -258,7 +327,10 @@ fn t_a03_atomic_rollback_and_startup_tmp_sweep() {
             )
             .unwrap_err();
         assert_eq!(exp_err.code, ErrorCode::ExportFailed);
-        assert_eq!(fs::read(&external_export).unwrap(), b"VALID_PREVIOUS_EXPORT");
+        assert_eq!(
+            fs::read(&external_export).unwrap(),
+            b"VALID_PREVIOUS_EXPORT"
+        );
 
         prj.project_id
     };
@@ -288,10 +360,23 @@ fn t_a04_delete_during_render_prevents_resurrection_and_preserves_externals() {
     let (mut svc, _) = ProjectService::open(dd.clone()).unwrap();
     let prj = svc.create_project("r0", Some("ToDelete")).unwrap();
     let (_, rev2) = svc
-        .commit_clip("r1", &prj.project_id, prj.rev, sample_clip(&prj.project_id), &[2u8; 32])
+        .commit_clip(
+            "r1",
+            &prj.project_id,
+            prj.rev,
+            sample_clip(&prj.project_id),
+            &[2u8; 32],
+        )
         .unwrap();
     let j_ana = svc
-        .submit_analyze("r2", &prj.project_id, rev2, "c1", Some(96), Some(Meter::FourFour))
+        .submit_analyze(
+            "r2",
+            &prj.project_id,
+            rev2,
+            "c1",
+            Some(96),
+            Some(Meter::FourFour),
+        )
         .unwrap();
     svc.complete_analyze_job(&j_ana.job_id, sample_draft(&prj.project_id, "d1", 67))
         .unwrap();
@@ -377,8 +462,14 @@ fn t_a05_temp_session_cleanup_and_crash_sweep() {
         let (mut svc1, _) = ProjectService::open(dd.clone()).unwrap();
         let s1_dir = dd.tmp_session_dir(svc1.session_id());
         let p1 = svc1.create_project("r0", None).unwrap();
-        svc1.commit_clip("r1", &p1.project_id, p1.rev, sample_clip(&p1.project_id), &[3u8; 32])
-            .unwrap();
+        svc1.commit_clip(
+            "r1",
+            &p1.project_id,
+            p1.rev,
+            sample_clip(&p1.project_id),
+            &[3u8; 32],
+        )
+        .unwrap();
         assert!(s1_dir.exists());
         svc1.close_temp_session().unwrap();
         assert!(!s1_dir.exists());
@@ -389,8 +480,14 @@ fn t_a05_temp_session_cleanup_and_crash_sweep() {
         let (mut svc2, _) = ProjectService::open(dd.clone()).unwrap();
         let dir = dd.tmp_session_dir(svc2.session_id());
         let p2 = svc2.create_project("r0", None).unwrap();
-        svc2.commit_clip("r1", &p2.project_id, p2.rev, sample_clip(&p2.project_id), &[4u8; 32])
-            .unwrap();
+        svc2.commit_clip(
+            "r1",
+            &p2.project_id,
+            p2.rev,
+            sample_clip(&p2.project_id),
+            &[4u8; 32],
+        )
+        .unwrap();
         assert!(dir.exists());
         dir
     };
@@ -409,7 +506,9 @@ fn t_a06_illegal_state_transitions_rejected() {
 
     let prj = svc.create_project("r0", Some("Empty")).unwrap();
     // LockMelody in TempEmpty -> INVALID_TRANSITION
-    let err1 = svc.lock_melody("r1", &prj.project_id, prj.rev, "d1").unwrap_err();
+    let err1 = svc
+        .lock_melody("r1", &prj.project_id, prj.rev, "d1")
+        .unwrap_err();
     assert_eq!(err1.code, ErrorCode::InvalidTransition);
     // Arrange in TempEmpty -> INVALID_TRANSITION
     let err2 = svc
@@ -436,8 +535,14 @@ fn t_a06_illegal_state_transitions_rejected() {
             prj.rev,
             "m1",
             vec![
-                BeatAnchor { tick: 0, frame: 100 },
-                BeatAnchor { tick: 480, frame: 24100 },
+                BeatAnchor {
+                    tick: 0,
+                    frame: 100,
+                },
+                BeatAnchor {
+                    tick: 480,
+                    frame: 24100,
+                },
             ],
             Some(10.0),
         )
@@ -445,5 +550,8 @@ fn t_a06_illegal_state_transitions_rejected() {
     assert_eq!(err3.code, ErrorCode::InvalidTransition);
 
     // rev stayed 1 throughout all rejected calls
-    assert_eq!(svc.get_live_snapshot(&prj.project_id).unwrap().project.rev, 1);
+    assert_eq!(
+        svc.get_live_snapshot(&prj.project_id).unwrap().project.rev,
+        1
+    );
 }

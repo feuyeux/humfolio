@@ -85,12 +85,17 @@ fn t_c01_cross_bar_tie_and_repeated_pitch_roundtrip() {
     }
 
     // Full measure layout + tie merge round-trip
-    let layout = build_measure_layout(melody.notes(), melody.meter(), melody.pickup_ticks()).unwrap();
+    let layout =
+        build_measure_layout(melody.notes(), melody.meter(), melody.pickup_ticks()).unwrap();
     assert_eq!(layout.len(), 2);
-    assert!(layout[0]
-        .1
-        .iter()
-        .any(|it| matches!(it, MeasureItem::Rest { onset_in_bar: 480, duration_tick: 480, .. })));
+    assert!(layout[0].1.iter().any(|it| matches!(
+        it,
+        MeasureItem::Rest {
+            onset_in_bar: 480,
+            duration_tick: 480,
+            ..
+        }
+    )));
 
     let all_frags: Vec<_> = layout
         .iter()
@@ -104,7 +109,12 @@ fn t_c01_cross_bar_tie_and_repeated_pitch_roundtrip() {
     // Repeated C/E (n2, n3) remain 2 distinct onsets; tied n4 merges back to 1 sounding event of 720 ticks
     assert_eq!(
         roundtripped,
-        vec![(60, 0, 480), (64, 960, 240), (64, 1200, 240), (67, 1680, 720)]
+        vec![
+            (60, 0, 480),
+            (64, 960, 240),
+            (64, 1200, 240),
+            (67, 1680, 720)
+        ]
     );
     melody.verify_external_roundtrip(&roundtripped).unwrap();
 }
@@ -113,11 +123,9 @@ fn t_c01_cross_bar_tie_and_repeated_pitch_roundtrip() {
 #[test]
 fn t_c02_melody_protection_guard() {
     // Includes 6th-note cross-end assertion from 03 §6: q=10, d=2, p=67 -> onset=2400, dur=480, pitch=67
-    let base = vec![
-        note("n1", 64, 0, 480),
-        note("n6", 67, 2400, 480),
-    ];
-    let melody = Melody::lock_from_draft(&sample_draft(base.clone()), "m1".into(), 1, 1000).unwrap();
+    let base = vec![note("n1", 64, 0, 480), note("n6", 67, 2400, 480)];
+    let melody =
+        Melody::lock_from_draft(&sample_draft(base.clone()), "m1".into(), 1, 1000).unwrap();
     melody.verify_unchanged(&base).unwrap();
 
     // Mutate pitch by +1
@@ -145,7 +153,7 @@ fn t_c02_melody_protection_guard() {
     );
 
     // Mutate eventId
-    let mut bad_id = base.clone();
+    let mut bad_id = base;
     bad_id[0].event_id = "tampered".into();
     assert_eq!(
         melody.verify_unchanged(&bad_id).unwrap_err().code,
@@ -231,7 +239,12 @@ fn t_c03_editing_overlap_key_spelling_and_undo_rev() {
     assert_eq!(r3.draft_rev, 4);
     assert_eq!(editor.draft().pickup_ticks, 240);
     assert_eq!(
-        editor.draft().notes.iter().map(|n| n.pitch).collect::<Vec<_>>(),
+        editor
+            .draft()
+            .notes
+            .iter()
+            .map(|n| n.pitch)
+            .collect::<Vec<_>>(),
         pitch_before
     );
 
@@ -269,7 +282,15 @@ fn t_c04_beat_map_monotonicity_interpolation_and_degradation() {
         BeatAnchor::from_sec(0, 0.40).unwrap(),
         BeatAnchor::from_sec(1920, 2.60).unwrap(),
     ];
-    let reliable = BeatMap::new("bm1".into(), "p1".into(), "m1".into(), anchors.clone(), Some(42.0), 1).unwrap();
+    let reliable = BeatMap::new(
+        "bm1".into(),
+        "p1".into(),
+        "m1".into(),
+        anchors.clone(),
+        Some(42.0),
+        1,
+    )
+    .unwrap();
     assert_eq!(reliable.quality, BeatMapQuality::Reliable);
     assert!(reliable.is_reliable_for("m1"));
     assert!(!reliable.is_reliable_for("m_other"));
@@ -282,7 +303,15 @@ fn t_c04_beat_map_monotonicity_interpolation_and_degradation() {
     assert_eq!(reliable.frame_at(1921), None);
 
     // Residual > 100 ms -> Unreliable, disables FollowVocal/WavMix (`I-04`)
-    let unreliable = BeatMap::new("bm2".into(), "p1".into(), "m1".into(), anchors, Some(100.1), 1).unwrap();
+    let unreliable = BeatMap::new(
+        "bm2".into(),
+        "p1".into(),
+        "m1".into(),
+        anchors,
+        Some(100.1),
+        1,
+    )
+    .unwrap();
     assert_eq!(unreliable.quality, BeatMapQuality::Unreliable);
     assert!(!unreliable.is_reliable_for("m1"));
 
@@ -345,7 +374,7 @@ fn t_c05_time_origin_and_clip_bounds() {
     assert!((reopened.project_frame_to_source_sec(proj_frame) - 12.6).abs() < 1e-9);
 
     // Out-of-range clip rejected with CLIP_RANGE
-    let mut too_short = clip.clone();
+    let mut too_short = clip;
     too_short.frame_count = 4 * SAMPLE_RATE;
     assert_eq!(too_short.validate().unwrap_err().code, ErrorCode::ClipRange);
 }
@@ -358,16 +387,27 @@ fn i18n_and_preferences_invariants() {
         assert_eq!(cat.brand, BRAND_NAME);
         for (k, v) in cat.all_fields() {
             assert!(!v.trim().is_empty(), "empty message {k} for {loc:?}");
-            assert!(!v.contains("{0}"), "unreplaced placeholder in {k} for {loc:?}");
+            assert!(
+                !v.contains("{0}"),
+                "unreplaced placeholder in {k} for {loc:?}"
+            );
         }
     }
     // Priority: explicit > OS list > En
-    assert_eq!(resolve_locale(Some(Locale::Ja), &["es-MX", "zh-CN"]), Locale::Ja);
-    assert_eq!(resolve_locale(None, &["fr-FR", "ko-KR", "en-US"]), Locale::Ko);
+    assert_eq!(
+        resolve_locale(Some(Locale::Ja), &["es-MX", "zh-CN"]),
+        Locale::Ja
+    );
+    assert_eq!(
+        resolve_locale(None, &["fr-FR", "ko-KR", "en-US"]),
+        Locale::Ko
+    );
     assert_eq!(resolve_locale(None, &["de-DE", "pt-BR"]), Locale::En);
 
     // Unknown view in persisted preferences falls back safely to PitchRoll (`02 §7.5`)
-    let prefs = UiPreferences::from_json_lossy(r#"{"languageOverride":"th","view":"alien","showNoteNames":false}"#);
+    let prefs = UiPreferences::from_json_lossy(
+        r#"{"languageOverride":"th","view":"alien","showNoteNames":false}"#,
+    );
     assert_eq!(prefs.language_override, Some(Locale::Th));
     assert_eq!(prefs.view, ScoreView::PitchRoll);
     assert!(!prefs.show_note_names);

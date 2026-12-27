@@ -1,0 +1,644 @@
+#![forbid(unsafe_code)]
+
+//! Creation workflow commands on `AppController`: import/analyze, score edits, arrangement
+//! generation, single-bar chord swap, mixer control, version switching, and atomic exports.
+
+use std::path::Path;
+use std::sync::atomic::AtomicBool;
+use std::sync::Arc;
+
+use humfolio_core::arrange::{
+    generate_arrangement, swap_bar_chord_with_alternative, ArrangeParams,
+};
+use humfolio_core::quantize::{quantize_raw_notes, QuantizeOptions};
+use humfolio_core::{
+    Arrangement, DoubtReason, Draft, EditOp, ErrorCode, HumfolioError, KeySignature, Melody, Meter,
+    OriginKind, RawNote, Result, ScoreNote, Style, TrackRole, SAMPLE_RATE,
+};
+use humfolio_infer::{ModelConfig, WorkerRequest};
+use humfolio_media::{
+    build_waveform_summary, decode_file_to_48k, prepare_clip_selection, DecodedAudio, PreparedClip,
+};
+use humfolio_project::ArrangeRequest;
+use uuid::Uuid;
+
+use crate::state::{AppController, StepPage};
+
+impl AppController {
+    /// Load an external audio file for trimming preview (keeps previous workspace on error, `01 R02`).
+    pub fn load_file_for_trim(&mut self, path: &Path) -> Result<f64> {
+        let decoded = decode_file_to_48k(path, true)?;
+        let dur = decoded.frame_count as f64 / SAMPLE_RATE as f64;
+        self.active_waveform = Some(build_waveform_summary(
+            &decoded.interleaved,
+            usize::from(decoded.channels),
+            120,
+        ));
+        self.trim_start_sec = 0.0;
+        self.trim_end_sec = dur.min(120.0);
+        self.active_decoded = Some(decoded);
+        self.active_source_path = Some(path.to_path_buf());
+        Ok(dur)
+    }
+
+    fn run_transcription(
+        &mut self,
+        prep: &PreparedClip,
+        source_path: Option<&Path>,
+        project_id: &str,
+        clip_id: &str,
+        start_frame: u64,
+        end_frame: u64,
+    ) -> Result<Vec<RawNote>> {
+        if let (Some(path), Some(client)) = (source_path, self.subprocess_worker.as_mut()) {
+            let req = WorkerRequest {
+                audio_path: path.to_path_buf(),
+                project_id: project_id.to_string(),
+                clip_id: clip_id.to_string(),
+                start_frame,
+                end_frame,
+            };
+            if let Ok(out) = client.transcribe_file(&req) {
+                return Ok(out.raw_notes);
+            }
+        }
+        let cancel = Arc::new(AtomicBool::new(false));
+        let inferred = self
+            .worker
+            .run_isolated(prep.clone(), ModelConfig::default(), cancel)?;
+        Ok(inferred.raw_notes)
+    }
+
+    /// Analyze currently loaded & trimmed clip (`active_decoded[trim_start..trim_end]`).
+    pub fn analyze_loaded_selection(&mut self, title: Option<&str>) -> Result<String> {
+        let decoded = self.active_decoded.clone().ok_or_else(|| {
+            HumfolioError::new(
+                ErrorCode::ClipRange,
+                "load or record audio before analyzing",
+            )
+        })?;
+        let start_frame = (self.trim_start_sec.max(0.0) * SAMPLE_RATE as f64).round() as u64;
+        let end_frame = (self.trim_end_sec.max(0.0) * SAMPLE_RATE as f64)
+            .round()
+            .min(decoded.frame_count as f64) as u64;
+        let prj = self.service.create_project(&new_req(), title)?;
+        let pid = prj.project_id.clone();
+        let clip_id = format!("clip_{}", Uuid::new_v4().simple());
+        let prep = prepare_clip_selection(
+            &decoded,
+            &pid,
+            &clip_id,
+            start_frame,
+            end_frame,
+            OriginKind::Imported,
+            1,
+        )?;
+        let clip_bytes = f32_slice_to_bytes(&prep.clip_pcm_48k);
+        let (_, rev2) = self.service.commit_clip(
+            &new_req(),
+            &pid,
+            prj.rev,
+            prep.source_clip.clone(),
+            &clip_bytes,
+        )?;
+        let job = self.service.submit_analyze(
+            &new_req(),
+            &pid,
+            rev2,
+            &clip_id,
+            Some(self.selected_bpm),
+            Some(self.selected_meter),
+        )?;
+        self.service.mark_job_running(&job.job_id, 0.4)?;
+        let src_path = self.active_source_path.clone();
+        let raw_notes = self.run_transcription(
+            &prep,
+            src_path.as_deref(),
+            &pid,
+            &clip_id,
+            start_frame,
+            end_frame,
+        )?;
+        let draft_id = format!("dft_{}", Uuid::new_v4().simple());
+        let opts = QuantizeOptions {
+            override_bpm: Some(self.selected_bpm),
+            override_meter: Some(self.selected_meter),
+            ..Default::default()
+        };
+        let q = quantize_raw_notes(&pid, &draft_id, &clip_id, &raw_notes, &opts)?;
+        self.service.complete_analyze_job(&job.job_id, q.draft)?;
+        self.active_project_id = Some(pid.clone());
+        self.active_prepared_clip = Some(prep);
+        self.step = StepPage::Edit;
+        Ok(pid)
+    }
+
+    /// Load the reproducible 8-bar built-in demo (`03 §1` / `§6`: 6th note `onset=2400, dur=480, pitch=68` flagged).
+    pub fn load_builtin_demo(&mut self) -> Result<String> {
+        let title = self.catalog().demo_title;
+        let prj = self.service.create_project(&new_req(), Some(title))?;
+        let pid = prj.project_id.clone();
+
+        let total_frames = 20 * SAMPLE_RATE;
+        let mut pcm = vec![0.0f32; total_frames as usize];
+        let notes_spec = demo_notes();
+        for n in &notes_spec {
+            let hz = 440.0
+                * 2.0f64
+                    .powf((f64::from(if n.event_id == "n6" { 67 } else { n.pitch }) - 69.0) / 12.0);
+            let s_f = (n.onset_tick * SAMPLE_RATE * 60 / (480 * 96)) as usize;
+            let e_f = ((n.onset_tick + n.duration_tick) * SAMPLE_RATE * 60 / (480 * 96))
+                .min(total_frames) as usize;
+            for (k, slot) in pcm[s_f..e_f].iter_mut().enumerate() {
+                let t = k as f64 / SAMPLE_RATE as f64;
+                *slot = (0.32 * (std::f64::consts::TAU * hz * t).sin()) as f32;
+            }
+        }
+        let decoded = DecodedAudio {
+            sample_rate: SAMPLE_RATE,
+            channels: 1,
+            interleaved: pcm,
+            frame_count: total_frames,
+        };
+        self.active_waveform = Some(build_waveform_summary(&decoded.interleaved, 1, 120));
+        self.trim_start_sec = 0.0;
+        self.trim_end_sec = 20.0;
+        let prep = prepare_clip_selection(
+            &decoded,
+            &pid,
+            "clip_demo",
+            0,
+            total_frames,
+            OriginKind::Imported,
+            1,
+        )?;
+        self.active_decoded = Some(decoded);
+        self.active_source_path = None;
+        let clip_bytes = f32_slice_to_bytes(&prep.clip_pcm_48k);
+        let (_, rev2) = self.service.commit_clip(
+            &new_req(),
+            &pid,
+            prj.rev,
+            prep.source_clip.clone(),
+            &clip_bytes,
+        )?;
+
+        let job = self.service.submit_analyze(
+            &new_req(),
+            &pid,
+            rev2,
+            "clip_demo",
+            Some(96),
+            Some(Meter::FourFour),
+        )?;
+        self.service.mark_job_running(&job.job_id, 0.5)?;
+        let draft = Draft {
+            draft_id: "draft_demo".into(),
+            project_id: pid.clone(),
+            draft_rev: 1,
+            base_melody_id: None,
+            clip_id: "clip_demo".into(),
+            meter: Meter::FourFour,
+            bpm: 96,
+            key_sig: KeySignature::C_MAJOR,
+            pickup_ticks: 0,
+            has_beat_grid: true,
+            notes: notes_spec,
+            manual_edit_ids: Vec::new(),
+        };
+        self.service.complete_analyze_job(&job.job_id, draft)?;
+
+        self.active_project_id = Some(pid.clone());
+        self.active_prepared_clip = Some(prep);
+        self.session.selected_event_id = Some("n6".into());
+        self.step = StepPage::Edit;
+        Ok(pid)
+    }
+
+    /// Import an external audio file (WAV/MP3/M4A), slice `[start_sec, end_sec)`, transcribe & quantize (`A01`).
+    pub fn import_and_analyze_file(
+        &mut self,
+        path: &Path,
+        start_sec: f64,
+        end_sec: f64,
+        opts: &QuantizeOptions,
+    ) -> Result<String> {
+        let decoded = decode_file_to_48k(path, true)?;
+        let start_frame = (start_sec.max(0.0) * SAMPLE_RATE as f64).round() as u64;
+        let end_frame = (end_sec.max(0.0) * SAMPLE_RATE as f64)
+            .round()
+            .min(decoded.frame_count as f64) as u64;
+
+        let title = path
+            .file_stem()
+            .and_then(|s| s.to_str())
+            .unwrap_or("Imported");
+        let prj = self.service.create_project(&new_req(), Some(title))?;
+        let pid = prj.project_id.clone();
+        let clip_id = format!("clip_{}", Uuid::new_v4().simple());
+        let prep = prepare_clip_selection(
+            &decoded,
+            &pid,
+            &clip_id,
+            start_frame,
+            end_frame,
+            OriginKind::Imported,
+            1,
+        )?;
+        self.active_waveform = Some(build_waveform_summary(
+            &decoded.interleaved,
+            usize::from(decoded.channels),
+            120,
+        ));
+        self.active_decoded = Some(decoded);
+        self.active_source_path = Some(path.to_path_buf());
+        let clip_bytes = f32_slice_to_bytes(&prep.clip_pcm_48k);
+        let (_, rev2) = self.service.commit_clip(
+            &new_req(),
+            &pid,
+            prj.rev,
+            prep.source_clip.clone(),
+            &clip_bytes,
+        )?;
+
+        let job = self.service.submit_analyze(
+            &new_req(),
+            &pid,
+            rev2,
+            &clip_id,
+            opts.override_bpm,
+            opts.override_meter,
+        )?;
+        self.service.mark_job_running(&job.job_id, 0.3)?;
+
+        let raw_notes =
+            self.run_transcription(&prep, Some(path), &pid, &clip_id, start_frame, end_frame)?;
+        let draft_id = format!("dft_{}", Uuid::new_v4().simple());
+        let q = quantize_raw_notes(&pid, &draft_id, &clip_id, &raw_notes, opts)?;
+        self.service.complete_analyze_job(&job.job_id, q.draft)?;
+
+        self.active_project_id = Some(pid.clone());
+        self.active_prepared_clip = Some(prep);
+        self.step = StepPage::Edit;
+        Ok(pid)
+    }
+
+    pub fn apply_edit(&mut self, op: EditOp) -> Result<u64> {
+        let snap = self.current_snapshot()?;
+        let draft_id = snap
+            .project
+            .active_draft_id
+            .ok_or_else(|| HumfolioError::new(ErrorCode::InvalidTransition, "no active draft"))?;
+        let (_, new_rev) = self.service.apply_edits(
+            &new_req(),
+            &snap.project.project_id,
+            snap.project.rev,
+            &draft_id,
+            op,
+        )?;
+        Ok(new_rev)
+    }
+
+    /// Move selection to the previous (`delta < 0`) or next (`delta > 0`) note in the active draft.
+    pub fn select_adjacent_note(&mut self, delta: isize) -> Option<String> {
+        let snap = self.current_snapshot().ok()?;
+        let did = snap.project.active_draft_id.as_deref()?;
+        let draft = snap.drafts.iter().find(|d| d.draft_id == did)?;
+        if draft.notes.is_empty() {
+            return None;
+        }
+        let cur_idx = self
+            .session
+            .selected_event_id
+            .as_deref()
+            .and_then(|id| draft.notes.iter().position(|n| n.event_id == id))
+            .unwrap_or(0);
+        let last = draft.notes.len().saturating_sub(1);
+        let next_idx = if delta < 0 {
+            cur_idx.saturating_sub(delta.unsigned_abs())
+        } else {
+            cur_idx.saturating_add(delta as usize).min(last)
+        };
+        let next_id = draft.notes[next_idx].event_id.clone();
+        self.session.selected_event_id = Some(next_id.clone());
+        self.multi_selected_ids.clear();
+        self.multi_selected_ids.insert(next_id.clone());
+        Some(next_id)
+    }
+
+    pub fn lock_and_arrange(&mut self, style: Style, seed: u64) -> Result<(Melody, Arrangement)> {
+        let snap = self.current_snapshot()?;
+        let pid = snap.project.project_id.clone();
+        let draft_id = snap.project.active_draft_id.ok_or_else(|| {
+            HumfolioError::new(ErrorCode::InvalidTransition, "no active draft to lock")
+        })?;
+        let (mel, rev_locked) =
+            self.service
+                .lock_melody(&new_req(), &pid, snap.project.rev, &draft_id)?;
+        let arr =
+            self.run_arrange_for_locked(&pid, rev_locked, &mel, style, seed, vec![], vec![], None)?;
+        self.active_style = style;
+        self.pinned_bars.clear();
+        self.step = StepPage::Arrange;
+        Ok((mel, arr))
+    }
+
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "the command parameters mirror the normative arrange request fields"
+    )]
+    pub fn run_arrange_for_locked(
+        &mut self,
+        project_id: &str,
+        base_rev: u64,
+        melody: &Melody,
+        style: Style,
+        seed: u64,
+        fixed_bars: Vec<u32>,
+        target_bars: Vec<u32>,
+        parent: Option<&Arrangement>,
+    ) -> Result<Arrangement> {
+        let req = ArrangeRequest {
+            request_id: new_req(),
+            base_rev,
+            melody_id: melody.melody_id().to_string(),
+            style,
+            seed,
+            fixed_bars: fixed_bars.clone(),
+            target_bars: target_bars.clone(),
+            parent_arrangement_id: parent.map(|p| p.arrangement_id.clone()),
+        };
+        let job = self.service.submit_arrange(project_id, req)?;
+        self.service.mark_job_running(&job.job_id, 0.5)?;
+        let arr_id = format!("arr_{}", Uuid::new_v4().simple());
+        let arr = generate_arrangement(
+            melody,
+            &ArrangeParams {
+                arrangement_id: arr_id,
+                style,
+                seed,
+                fixed_bars,
+                target_bars,
+                parent,
+                created_at: 1,
+            },
+        )?;
+        self.service
+            .complete_arrange_job(&job.job_id, arr.clone(), melody.notes())?;
+        Ok(arr)
+    }
+
+    /// Re-arrange only `target_bar` while preserving `pinned_bars` and all exterior bars (`01 R08 / T-S01`).
+    pub fn rearrange_single_bar(&mut self, target_bar: u32, seed: u64) -> Result<Arrangement> {
+        let snap = self.current_snapshot()?;
+        let pid = snap.project.project_id.clone();
+        let mel_id =
+            snap.project.active_melody_id.clone().ok_or_else(|| {
+                HumfolioError::new(ErrorCode::InvalidTransition, "no locked melody")
+            })?;
+        let mel = snap
+            .melodies
+            .iter()
+            .find(|m| m.melody_id() == mel_id)
+            .cloned()
+            .ok_or_else(|| HumfolioError::new(ErrorCode::InvalidTransition, "melody missing"))?;
+        let parent = snap
+            .project
+            .active_arrangement_id
+            .as_deref()
+            .and_then(|aid| snap.arrangements.iter().find(|a| a.arrangement_id == aid))
+            .cloned();
+        self.run_arrange_for_locked(
+            &pid,
+            snap.project.rev,
+            &mel,
+            self.active_style,
+            seed,
+            self.pinned_bars.clone(),
+            vec![target_bar],
+            parent.as_ref(),
+        )
+    }
+
+    /// Swap `bar_no`'s chord with its precomputed `alternative` while freezing all exterior bars (`01 R08 / I-01`).
+    pub fn swap_bar_chord(&mut self, bar_no: u32) -> Result<Arrangement> {
+        if self.pinned_bars.contains(&bar_no) {
+            return Err(HumfolioError::new(
+                ErrorCode::InvalidTransition,
+                format!("bar {bar_no} is pinned; unpin before switching chord"),
+            ));
+        }
+        let snap = self.current_snapshot()?;
+        let pid = snap.project.project_id.clone();
+        let mel_id =
+            snap.project.active_melody_id.clone().ok_or_else(|| {
+                HumfolioError::new(ErrorCode::InvalidTransition, "no locked melody")
+            })?;
+        let mel = snap
+            .melodies
+            .iter()
+            .find(|m| m.melody_id() == mel_id)
+            .ok_or_else(|| HumfolioError::new(ErrorCode::InvalidTransition, "melody missing"))?;
+        let parent = snap
+            .project
+            .active_arrangement_id
+            .as_deref()
+            .and_then(|aid| snap.arrangements.iter().find(|a| a.arrangement_id == aid))
+            .ok_or_else(|| {
+                HumfolioError::new(ErrorCode::InvalidTransition, "no active arrangement")
+            })?;
+        let new_id = format!("arr_{}", Uuid::new_v4().simple());
+        let swapped = swap_bar_chord_with_alternative(mel, parent, bar_no, new_id, 1)?;
+        let (committed, _) = self
+            .service
+            .commit_arrangement_variant(&pid, swapped, mel.notes())?;
+        Ok(committed)
+    }
+
+    /// Toggle whether `bar_no` is pinned (`fixedBars`) during subsequent local re-arrangement.
+    pub fn toggle_pin_bar(&mut self, bar_no: u32) {
+        if let Some(pos) = self.pinned_bars.iter().position(|&b| b == bar_no) {
+            self.pinned_bars.remove(pos);
+        } else {
+            self.pinned_bars.push(bar_no);
+            self.pinned_bars.sort_unstable();
+        }
+    }
+
+    /// Toggle mute on a backing track inside the active arrangement (`I-01 / I-05`).
+    pub fn toggle_backing_track_mute(&mut self, role: TrackRole) -> Result<Arrangement> {
+        let snap = self.current_snapshot()?;
+        let arr_id = snap
+            .project
+            .active_arrangement_id
+            .as_deref()
+            .ok_or_else(|| {
+                HumfolioError::new(ErrorCode::InvalidTransition, "no active arrangement")
+            })?;
+        let (arr, _) =
+            self.service
+                .toggle_arrangement_track_mute(&snap.project.project_id, arr_id, role)?;
+        Ok(arr)
+    }
+
+    /// Adjust gain (dB) on a backing track inside the active arrangement (`-24.0..=+6.0`).
+    pub fn adjust_backing_track_gain(
+        &mut self,
+        role: TrackRole,
+        delta_db: f32,
+    ) -> Result<Arrangement> {
+        let snap = self.current_snapshot()?;
+        let arr_id = snap
+            .project
+            .active_arrangement_id
+            .as_deref()
+            .ok_or_else(|| {
+                HumfolioError::new(ErrorCode::InvalidTransition, "no active arrangement")
+            })?;
+        let cur_gain = snap
+            .arrangements
+            .iter()
+            .find(|a| a.arrangement_id == arr_id)
+            .and_then(|a| a.tracks.iter().find(|t| t.role == role))
+            .map_or(0.0, |t| t.gain_db);
+        let (arr, _) = self.service.set_arrangement_track_gain(
+            &snap.project.project_id,
+            arr_id,
+            role,
+            cur_gain + delta_db,
+        )?;
+        Ok(arr)
+    }
+
+    /// Toggle favorite flag on the active arrangement (`01 R08`).
+    pub fn toggle_active_arrangement_favorite(&mut self) -> Result<Arrangement> {
+        let snap = self.current_snapshot()?;
+        let arr_id = snap
+            .project
+            .active_arrangement_id
+            .as_deref()
+            .ok_or_else(|| {
+                HumfolioError::new(ErrorCode::InvalidTransition, "no active arrangement")
+            })?;
+        let (arr, _) = self
+            .service
+            .toggle_arrangement_favorite(&snap.project.project_id, arr_id)?;
+        Ok(arr)
+    }
+
+    /// Switch active arrangement by ID (e.g. from favorites list).
+    pub fn select_arrangement(&mut self, arrangement_id: &str) -> Result<u64> {
+        let snap = self.current_snapshot()?;
+        let style = snap
+            .arrangements
+            .iter()
+            .find(|a| a.arrangement_id == arrangement_id)
+            .map(|a| a.style);
+        let rev = self
+            .service
+            .select_active_arrangement(&snap.project.project_id, arrangement_id)?;
+        if let Some(s) = style {
+            self.active_style = s;
+        }
+        Ok(rev)
+    }
+
+    /// Switch between locked melody versions (`v1 / v2`, `01 R07 / I-01`).
+    pub fn select_melody_version(&mut self, melody_id: &str) -> Result<u64> {
+        let snap = self.current_snapshot()?;
+        let rev = self
+            .service
+            .select_active_melody(&snap.project.project_id, melody_id)?;
+        self.pinned_bars.clear();
+        Ok(rev)
+    }
+
+    /// Fork an editable `Draft` from the active locked `Melody` and return to `Edit` step (`I-01`).
+    pub fn fork_draft_from_active(&mut self) -> Result<Draft> {
+        let snap = self.current_snapshot()?;
+        let mel_id = snap.project.active_melody_id.ok_or_else(|| {
+            HumfolioError::new(ErrorCode::InvalidTransition, "no locked melody to fork")
+        })?;
+        let (draft, _) = self.service.fork_draft(
+            &new_req(),
+            &snap.project.project_id,
+            snap.project.rev,
+            &mel_id,
+        )?;
+        self.step = StepPage::Edit;
+        Ok(draft)
+    }
+}
+
+pub(crate) fn demo_notes() -> Vec<ScoreNote> {
+    let data: &[(u8, u64, u64)] = &[
+        (64, 0, 480),
+        (67, 480, 480),
+        (69, 960, 480),
+        (67, 1440, 480),
+        (64, 1920, 480),
+        (68, 2400, 480),
+        (64, 2880, 480),
+        (62, 3360, 480),
+        (60, 3840, 960),
+        (64, 4800, 480),
+        (67, 5280, 480),
+        (72, 5760, 960),
+        (71, 6720, 480),
+        (69, 7200, 480),
+        (67, 7680, 960),
+        (64, 8640, 960),
+        (65, 9600, 480),
+        (64, 10080, 480),
+        (62, 10560, 960),
+        (60, 11520, 1920),
+    ];
+    data.iter()
+        .enumerate()
+        .map(|(i, &(p, onset, dur))| ScoreNote {
+            event_id: format!("n{}", i + 1),
+            pitch: p,
+            onset_tick: onset,
+            duration_tick: dur,
+            source_event_ids: vec![format!("raw_{}", i + 1)],
+            source_frame_range: Some((
+                onset * SAMPLE_RATE * 60 / (480 * 96),
+                (onset + dur) * SAMPLE_RATE * 60 / (480 * 96),
+            )),
+            spelling_override: None,
+            confirmed_doubt: false,
+            doubt_reasons: if i == 5 {
+                vec![DoubtReason::PitchUnstable]
+            } else {
+                vec![]
+            },
+        })
+        .collect()
+}
+
+pub(crate) fn mono_or_stereo_to_stereo(input: &[f32], ch: u16) -> Vec<f32> {
+    let c = usize::from(ch.max(1));
+    if c == 2 {
+        return input.to_vec();
+    }
+    let frames = input.len() / c;
+    let mut out = Vec::with_capacity(frames * 2);
+    for f in 0..frames {
+        let s = input[f * c];
+        out.push(s);
+        out.push(s);
+    }
+    out
+}
+
+fn f32_slice_to_bytes(samples: &[f32]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(samples.len() * 4);
+    for &s in samples {
+        out.extend_from_slice(&s.to_le_bytes());
+    }
+    out
+}
+
+pub(crate) fn new_req() -> String {
+    format!("rq_{}", Uuid::new_v4().simple())
+}

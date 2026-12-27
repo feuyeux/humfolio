@@ -2,7 +2,16 @@
 
 //! Humfolio desktop application library (`WP-08 / WP-09 / WP-10`).
 
+#![expect(
+    clippy::cast_precision_loss,
+    clippy::cast_possible_truncation,
+    clippy::cast_sign_loss,
+    reason = "Desktop rendering and waveform arithmetic uses bounded non-negative frame counts and validated tempo ranges."
+)]
+
+pub mod export;
 pub mod state;
+pub mod workflow;
 
 pub use state::{AppController, DiagnosticSummary, StepPage};
 

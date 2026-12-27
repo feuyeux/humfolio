@@ -34,11 +34,11 @@ flowchart LR
 | `crates/humfolio-core` | 纯 Rust 领域模型、`EditOp` 与 ≥100 步撤销栈、跨小节延音拆分、旋律守卫、声学疑点与节拍量化、整句和声 DP 与局部重编、7 语言目录（零平台/UI/IO 依赖） |
 | `crates/humfolio-project` | OS `<data_dir>` 磁盘布局、同卷 `.tmp + fsync + rename` 原子写入、`redb` 事务索引与删除墓碑、项目/任务双状态机、`(projectId, requestId)` 幂等与 `baseRev` 乐观锁 |
 | `crates/humfolio-media` | WAV / MP3 / M4A（AAC-LC）容器探测与 Symphonia 解码（可选隔离 FFmpeg 兜底）、零群延迟 48 kHz 重采样、反相防抵消、50 MiB / 600 s 限流与 `NO_VOICE` 质检 |
-| `crates/humfolio-infer` | `Transcriber` 协议、内置 YIN 转谱器、`onnx-tract`（`tract-onnx`）适配、独立 OS 子进程工作器 `humfolio_infer_worker`、`mir_eval` K2a/K2b 评分器与 `HR-05` 许可红线门禁 |
+| `crates/humfolio-infer` | `Transcriber` 协议、内置 YIN 转谱器、`onnx-tract`（`tract-onnx`）适配、独立 OS 子进程工作器 `humfolio_infer_worker` 与宿主客户端 `SubprocessWorkerClient`、`mir_eval` K2a/K2b 评分器与 `HR-05` 许可红线门禁 |
 | `crates/humfolio-audio` | CPAL 原生录放流（`AudioPlayer` / `AudioRecorder`）、无锁 SPSC 环形缓冲与 25% 回调预算监测、耳机预备拍总线、常规播放与 220 ms 短对比互斥时钟 |
 | `crates/humfolio-synth` | `RustySynth` SF2 与内置零外部许可离线多轨合成器、响度限制、纯伴奏总线硬守卫（`I-05`） |
 | `crates/humfolio-score` | 同源五线谱/音高图矢量 SVG、`svg2pdf` PDF（支持离线字体目录）、MusicXML 4.0（`divisions=480`, `tie/tied` + 独立回读）、MIDI Type 1（`480 PPQ` + `midly` 回读）、48 kHz / 24-bit / stereo WAV |
-| `crates/humfolio-desktop` | Dioxus Desktop `0.7.10` 四步离线桌面应用（WebView 本地白名单导航拦截、`rfd` 原生文件框、作品库、隐私诊断预览）及 `wp03_bench` 基准 |
+| `crates/humfolio-desktop` | Dioxus Desktop `0.7.10` 四步离线桌面应用（WebView 本地白名单导航拦截、`rfd` 原生文件框、录音设备/预备拍/电平柱、备选和弦切换、分轨混音、收藏与 `v1/v2` 版本切换、快捷键、作品库与隐私诊断预览）及 `wp03_bench` 基准 |
 | `crates/humfolio-egui-probe` | `WP-03` 框架同场对照的 `egui + eframe` 校谱页对照应用（复用同一 `humfolio-core` 数据集） |
 | `docs/` | 完整规范文档：[01-产品需求.md](docs/01-产品需求.md)、[02-技术实现.md](docs/02-技术实现.md)、[03-交互原型.md](docs/03-交互原型.md) 与单文件交互原型 [prototype/index.html](docs/prototype/index.html) |
 | `scripts/audit_release.sh` | 发布前一键回归、特性核验、`clippy` 严检、`humfolio-core` 纯度审计、release 动态库检查与性能基准脚本 |
@@ -58,18 +58,25 @@ cargo run --release -p humfolio-desktop --bin humfolio-desktop
 ### 3.2 运行全套自动化测试与审计
 
 ```sh
-# 1. 全工作区单元/契约/端到端测试（28 项自动化测试）
+# 1. 全工作区单元/契约/端到端测试（30 项自动化测试）
 cargo test --workspace
 
 # 2. 含 tract-onnx 可选特性的编译验证
 cargo check -p humfolio-infer --features onnx-tract
 
-# 3. 严格静态检查
-cargo clippy --workspace --all-targets -- -D warnings
+# 3. 严格静态检查与交付门禁（[workspace.lints] + cargo-deny + machete + ohmyrust）
+cargo install --locked ohmyrust cargo-deny cargo-machete  # 首次安装
+ohmyrust gate --strict --receipt
 
 # 4. 完整发布审计（测试 + 核心纯度 + release 构建 + 动态库检查 + WP-03 SVG 基准）
 bash scripts/audit_release.sh
 ```
+
+`ohmyrust gate --strict --receipt`（上游：[agnogad/ohmyrust](https://github.com/agnogad/ohmyrust)）依次执行
+`fmt`、`clippy`、测试、静态审计、`cargo deny` 与 `cargo machete`，并在 `.ohmyrust/receipt.json`
+写入可审计回执。全部 9 个 crate 通过 `[lints] workspace = true` 继承根 `[workspace.lints]`；
+项目豁免及策略见 `.ohmyrust/project.json` / `deny.toml`，项目级 agent 指南位于
+`.agents/skills/ohmyrust/`。CI 在 `.github/workflows/ci.yml` 运行同一严格门禁并上传回执。
 
 ### 3.3 启动 WP-03 框架对照探针与网页原型
 

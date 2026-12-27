@@ -1,0 +1,129 @@
+{
+  "ci": "github",
+  "linker": null,
+  "lints": "beautiful-rust",
+  "updated_at": "2026-12-27T07:37:04Z",
+  "waivers": [
+    {
+      "added_at": "2026-12-27T07:59:57Z",
+      "file": "crates/humfolio-audio/src/lib.rs",
+      "reason": "Audio device policy flags such as mute and phone mixing are normative boolean controls already covered by real-time contract tests.",
+      "rule": "RAW_BOOL_PARAM"
+    },
+    {
+      "added_at": "2026-12-27T07:59:57Z",
+      "file": "crates/humfolio-core/src/arrange.rs",
+      "reason": "Arrangement helper flags encode documented phrase-end, freeze, and selection predicates; enum refactoring is deferred until the scoring module is split.",
+      "rule": "RAW_BOOL_PARAM"
+    },
+    {
+      "added_at": "2026-12-27T07:59:57Z",
+      "file": "crates/humfolio-core/src/model.rs",
+      "reason": "ChordSymbol::display_name's sharp-versus-flat spelling switch is a two-state key-signature presentation choice.",
+      "rule": "RAW_BOOL_PARAM"
+    },
+    {
+      "added_at": "2026-12-27T07:59:57Z",
+      "file": "crates/humfolio-infer/src/evaluator.rs",
+      "reason": "evaluate_k2a's check_offset flag selects the published onset-only versus onset-plus-offset mir_eval mode.",
+      "rule": "RAW_BOOL_PARAM"
+    },
+    {
+      "added_at": "2026-12-27T07:59:57Z",
+      "file": "crates/humfolio-media/src/lib.rs",
+      "reason": "Media APIs keep the explicit fallback and phase-choice boolean flags from the import contract; call sites name every flag.",
+      "rule": "RAW_BOOL_PARAM"
+    },
+    {
+      "added_at": "2026-12-27T07:59:57Z",
+      "file": "crates/humfolio-project/src/service.rs",
+      "reason": "delete_project's confirmation flag mirrors the normative DeleteProject request field and fails closed unless true.",
+      "rule": "RAW_BOOL_PARAM"
+    },
+    {
+      "added_at": "2026-12-27T07:59:57Z",
+      "file": "crates/humfolio-score/src/musicxml.rs",
+      "reason": "The private pitch-spelling helper takes a sharp-versus-flat boolean derived from the key-signature contract.",
+      "rule": "RAW_BOOL_PARAM"
+    },
+    {
+      "added_at": "2026-12-27T07:59:57Z",
+      "file": "crates/humfolio-score/src/staff_svg.rs",
+      "reason": "Pitch-roll SVG options expose show-note-names and sharp-versus-flat spelling as two-state presentation flags from the score-view contract.",
+      "rule": "RAW_BOOL_PARAM"
+    },
+    {
+      "added_at": "2026-12-27T07:59:58Z",
+      "file": "crates/humfolio-core/src/arrange.rs",
+      "reason": "Arrangement snapshots clone melody and chord data to preserve immutable parent structures; the heuristic is architectural, not accidental.",
+      "rule": "CLONE_DENSITY"
+    },
+    {
+      "added_at": "2026-12-27T07:59:58Z",
+      "file": "crates/humfolio-core/src/edit.rs",
+      "reason": "Undo and redo require whole-Draft snapshots so every edit is atomic and reversible; those clones are intentional.",
+      "rule": "CLONE_DENSITY"
+    },
+    {
+      "added_at": "2026-12-27T07:59:58Z",
+      "file": "crates/humfolio-core/src/model.rs",
+      "reason": "Core snapshots hand out owned score data at API boundaries to enforce I-01 immutability; cloning is deliberate.",
+      "rule": "CLONE_DENSITY"
+    },
+    {
+      "added_at": "2026-12-27T07:59:58Z",
+      "file": "crates/humfolio-desktop/src/main.rs",
+      "reason": "Dioxus event handlers capture static owned ids and strings; these clones are required by the UI callback lifetime model.",
+      "rule": "CLONE_DENSITY"
+    },
+    {
+      "added_at": "2026-12-27T07:59:58Z",
+      "file": "crates/humfolio-desktop/src/state.rs",
+      "reason": "AppController returns owned snapshots to render state and keeps revision isolation; clones belong to the public read-model boundary.",
+      "rule": "CLONE_DENSITY"
+    },
+    {
+      "added_at": "2026-12-27T07:59:58Z",
+      "file": "crates/humfolio-desktop/src/views.rs",
+      "reason": "View components clone small owned display records for static Dioxus RSX closures; required by the framework callback lifetimes.",
+      "rule": "CLONE_DENSITY"
+    },
+    {
+      "added_at": "2026-12-27T07:59:58Z",
+      "file": "crates/humfolio-desktop/src/workflow.rs",
+      "reason": "Workflow commands clone request and snapshot values to keep immutable UI snapshots and transactional revisions separate.",
+      "rule": "CLONE_DENSITY"
+    },
+    {
+      "added_at": "2026-12-27T07:59:58Z",
+      "file": "crates/humfolio-project/src/arrangement_ops.rs",
+      "reason": "Local arrangement operations clone snapshots before mutation to maintain revision isolation and transaction invariants.",
+      "rule": "CLONE_DENSITY"
+    },
+    {
+      "added_at": "2026-12-27T07:59:58Z",
+      "file": "crates/humfolio-project/src/service.rs",
+      "reason": "The command service returns owned immutable snapshots; clones enforce revision and transaction boundaries with redb.",
+      "rule": "CLONE_DENSITY"
+    },
+    {
+      "added_at": "2026-12-27T07:59:58Z",
+      "file": "crates/humfolio-core/src/arrange.rs",
+      "reason": "The arrangement DP, chord scoring, and style renderers form one cohesive algorithm until a dedicated module split is scheduled.",
+      "rule": "LARGE_FILE_LOC"
+    },
+    {
+      "added_at": "2026-12-27T07:59:58Z",
+      "file": "crates/humfolio-core/src/model.rs",
+      "reason": "The normative entity model and its validation contracts are audited together in this single file; a split is tracked separately.",
+      "rule": "LARGE_FILE_LOC"
+    },
+    {
+      "added_at": "2026-12-27T07:59:58Z",
+      "file": "crates/humfolio-project/src/service.rs",
+      "reason": "ProjectService keeps all command handlers together so revision and idempotency invariants remain reviewable in one place.",
+      "rule": "LARGE_FILE_LOC"
+    }
+  ],
+  "workspace": true
+}

@@ -5,6 +5,14 @@
 //! Zero platform, UI, audio device, filesystem, or ML runtime dependencies (`02 §1.3`).
 //! Enforces invariants I-01, I-02, I-03, I-04, I-05, I-08 at the type and contract level.
 
+#![expect(
+    clippy::cast_precision_loss,
+    clippy::cast_possible_truncation,
+    clippy::cast_sign_loss,
+    clippy::cast_lossless,
+    reason = "Audio frames and musical ticks are non-negative and bounded well below 2^53 by project limits; these casts are deliberate domain arithmetic."
+)]
+
 pub mod arrange;
 pub mod edit;
 pub mod error;
@@ -18,10 +26,10 @@ pub use error::{ErrorCode, HumfolioError, Result};
 pub use i18n::{resolve_locale, truncate_graphemes, Locale, MessageCatalog};
 pub use model::{
     Arrangement, ArrangementTrack, BeatAnchor, BeatMap, BeatMapQuality, ChordQuality, ChordSlot,
-    ChordSymbol, DoubtReason, Draft, EditorSession, ExportFormat, ExportRecord, JobKind,
-    JobRecord, JobState, KeyMode, KeySignature, Melody, Meter, NoteSource, OriginKind,
-    PlaybackMode, Project, ProjectStatus, RawNote, ScoreNote, ScoreView, SourceClip, Style,
-    TrackEvent, TrackRole, UiPreferences,
+    ChordSymbol, DoubtReason, Draft, EditorSession, ExportFormat, ExportRecord, JobKind, JobRecord,
+    JobState, KeyMode, KeySignature, Melody, Meter, NoteSource, OriginKind, PlaybackMode, Project,
+    ProjectStatus, RawNote, ScoreNote, ScoreView, SourceClip, Style, TrackEvent, TrackRole,
+    UiPreferences,
 };
 pub use score_math::{
     build_measure_layout, merge_tied_fragments, split_note_at_bars, MeasureItem, ScoreFragment,

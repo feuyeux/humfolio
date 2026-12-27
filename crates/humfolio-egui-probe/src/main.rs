@@ -5,6 +5,12 @@
 //! Shares the exact `humfolio-core` `ScoreNote` dataset, 30 s / 120 s loads, and 60 Hz frame-time
 //! P95 budget (`<= 33.3 ms`) against `humfolio-desktop` (Dioxus Desktop).
 
+#![expect(
+    clippy::cast_precision_loss,
+    clippy::cast_possible_truncation,
+    reason = "Display geometry and timing projections use bounded non-negative view measurements."
+)]
+
 use std::time::Instant;
 
 use eframe::egui;
@@ -83,8 +89,10 @@ impl eframe::App for EguiReviewProbe {
                 .unwrap_or(7680.0);
             ui.add(egui::Slider::new(&mut self.scroll_ticks, 0.0..=max_tick).text("Scroll tick"));
 
-            let (rect, resp) =
-                ui.allocate_exact_size(egui::vec2(ui.available_width(), 280.0), egui::Sense::click());
+            let (rect, resp) = ui.allocate_exact_size(
+                egui::vec2(ui.available_width(), 280.0),
+                egui::Sense::click(),
+            );
             let painter = ui.painter_at(rect);
             painter.rect_filled(rect, 6.0, egui::Color32::from_rgb(248, 250, 252));
 
@@ -118,7 +126,11 @@ impl eframe::App for EguiReviewProbe {
                     egui::pos2(x0, y - 9.0),
                     egui::pos2((x1).max(x0 + 8.0), y + 9.0),
                 );
-                if resp.clicked() && resp.interact_pointer_pos().is_some_and(|p| nrect.contains(p)) {
+                if resp.clicked()
+                    && resp
+                        .interact_pointer_pos()
+                        .is_some_and(|p| nrect.contains(p))
+                {
                     self.selected = Some(n.event_id.clone());
                 }
                 let color = if self.selected.as_deref() == Some(n.event_id.as_str()) {

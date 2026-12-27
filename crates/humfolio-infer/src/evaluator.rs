@@ -56,7 +56,11 @@ impl PrfMetrics {
 /// - `onset_tol_sec = 0.050` (50 ms)
 /// - `pitch_tol_semitones = 0.50` (50 cents)
 /// - If `check_offset`: `|offset_ref - offset_est| <= max(0.050, 0.20 * ref_dur)`
-pub fn evaluate_k2a(reference: &[EvalNote], estimated: &[EvalNote], check_offset: bool) -> PrfMetrics {
+pub fn evaluate_k2a(
+    reference: &[EvalNote],
+    estimated: &[EvalNote],
+    check_offset: bool,
+) -> PrfMetrics {
     if reference.is_empty() || estimated.is_empty() {
         return PrfMetrics::from_counts(0, reference.len(), estimated.len());
     }
@@ -123,7 +127,11 @@ fn dfs_match(
             continue;
         }
         seen[v] = true;
-        if match_r[v].is_none() || dfs_match(match_r[v].unwrap(), adj, seen, match_r) {
+        let can_match = match match_r[v] {
+            Some(previous) => dfs_match(previous, adj, seen, match_r),
+            None => true,
+        };
+        if can_match {
             match_r[v] = Some(u);
             return true;
         }

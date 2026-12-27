@@ -10,4 +10,6 @@ humfolio-synth.workspace = true
 midly.workspace = true
 quick-xml.workspace = true
 svg2pdf.workspace = true
-serde.workspace = true
+
+[lints]
+workspace = true

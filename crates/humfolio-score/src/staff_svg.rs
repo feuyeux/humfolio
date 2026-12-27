@@ -147,7 +147,8 @@ pub fn render_staff_svg(
                         if step <= 28 {
                             let mut l_step = 28;
                             while l_step >= step {
-                                let ly = top_y + 4.0 * line_gap - ((l_step - 30) as f64) * (line_gap / 2.0);
+                                let ly = top_y + 4.0 * line_gap
+                                    - ((l_step - 30) as f64) * (line_gap / 2.0);
                                 let _ = writeln!(
                                     svg,
                                     r##"<line x1="{:.1}" y1="{ly:.1}" x2="{:.1}" y2="{ly:.1}" stroke="#111827" stroke-width="1"/>"##,
@@ -159,7 +160,8 @@ pub fn render_staff_svg(
                         } else if step >= 40 {
                             let mut l_step = 40;
                             while l_step <= step {
-                                let ly = top_y + 4.0 * line_gap - ((l_step - 30) as f64) * (line_gap / 2.0);
+                                let ly = top_y + 4.0 * line_gap
+                                    - ((l_step - 30) as f64) * (line_gap / 2.0);
                                 let _ = writeln!(
                                     svg,
                                     r##"<line x1="{:.1}" y1="{ly:.1}" x2="{:.1}" y2="{ly:.1}" stroke="#111827" stroke-width="1"/>"##,
@@ -267,7 +269,10 @@ pub fn render_staff_svg(
 }
 
 /// Render visible-window PitchRoll SVG (`02 §2.2`: only draws visible measures to keep frame times fast).
-#[allow(clippy::too_many_arguments)]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "the pitch-roll renderer mirrors the score view options contract"
+)]
 pub fn render_pitch_roll_svg(
     notes: &[ScoreNote],
     meter: Meter,
@@ -370,7 +375,12 @@ fn midi_to_diatonic_step(midi: u8, prefer_flats: bool) -> i32 {
     const FLAT_STEPS: [i32; 12] = [0, 1, 1, 2, 2, 3, 4, 4, 5, 5, 6, 6];
     let oct = (midi as i32) / 12;
     let pc = (midi % 12) as usize;
-    oct * 7 + if prefer_flats { FLAT_STEPS[pc] } else { SHARP_STEPS[pc] }
+    oct * 7
+        + if prefer_flats {
+            FLAT_STEPS[pc]
+        } else {
+            SHARP_STEPS[pc]
+        }
 }
 
 fn xml_escape(s: &str) -> String {

@@ -51,6 +51,7 @@ pub struct ProjectSnapshot {
 }
 
 /// Catalog `redb` handle tracking saved projects and deletion tombstones (`I-07`).
+#[derive(Debug)]
 pub struct CatalogDb {
     db: Database,
 }
@@ -72,10 +73,17 @@ impl CatalogDb {
         let tx = self.db.begin_write().map_err(map_redb_err)?;
         {
             let tombs = tx.open_table(CATALOG_TOMBSTONES).map_err(map_redb_err)?;
-            if tombs.get(project.project_id.as_str()).map_err(map_redb_err)?.is_some() {
+            if tombs
+                .get(project.project_id.as_str())
+                .map_err(map_redb_err)?
+                .is_some()
+            {
                 return Err(HumfolioError::new(
                     ErrorCode::InvalidTransition,
-                    format!("project '{}' is deleted/deleting and cannot be resurrected", project.project_id),
+                    format!(
+                        "project '{}' is deleted/deleting and cannot be resurrected",
+                        project.project_id
+                    ),
                 ));
             }
             let mut tbl = tx.open_table(CATALOG_PROJECTS).map_err(map_redb_err)?;
@@ -123,8 +131,13 @@ pub fn write_project_snapshot(db_path: &Path, snap: &ProjectSnapshot) -> Result<
     let tx = db.begin_write().map_err(map_redb_err)?;
     {
         let mut meta = tx.open_table(PROJECT_META).map_err(map_redb_err)?;
-        meta.insert("project", serde_json::to_string(&snap.project).map_err(map_serde_err)?.as_str())
-            .map_err(map_redb_err)?;
+        meta.insert(
+            "project",
+            serde_json::to_string(&snap.project)
+                .map_err(map_serde_err)?
+                .as_str(),
+        )
+        .map_err(map_redb_err)?;
 
         replace_table(&tx, CLIPS, &snap.clips, |x| &x.clip_id)?;
         replace_table(&tx, DRAFTS, &snap.drafts, |x| &x.draft_id)?;
@@ -150,11 +163,16 @@ pub fn read_project_snapshot(db_path: &Path) -> Result<ProjectSnapshot> {
         .ok_or_else(|| HumfolioError::new(ErrorCode::StorageFull, "missing project metadata"))?;
     let project: Project = serde_json::from_str(proj_raw.value()).map_err(map_serde_err)?;
 
+    let mut drafts: Vec<Draft> = read_table(&rx, DRAFTS)?;
+    drafts.sort_by(|a, b| a.draft_id.cmp(&b.draft_id));
+    let mut melodies: Vec<Melody> = read_table(&rx, MELODIES)?;
+    melodies.sort_by_key(Melody::version_no);
+
     Ok(ProjectSnapshot {
         project,
         clips: read_table(&rx, CLIPS)?,
-        drafts: read_table(&rx, DRAFTS)?,
-        melodies: read_table(&rx, MELODIES)?,
+        drafts,
+        melodies,
         beat_maps: read_table(&rx, BEATMAPS)?,
         arrangements: read_table(&rx, ARRANGEMENTS)?,
         exports: read_table(&rx, EXPORTS)?,
@@ -180,7 +198,8 @@ fn replace_table<T: Serialize>(
     }
     for item in items {
         let json = serde_json::to_string(item).map_err(map_serde_err)?;
-        tbl.insert(key_fn(item), json.as_str()).map_err(map_redb_err)?;
+        tbl.insert(key_fn(item), json.as_str())
+            .map_err(map_redb_err)?;
     }
     Ok(())
 }
@@ -203,5 +222,8 @@ fn map_redb_err(e: impl std::fmt::Display) -> HumfolioError {
 }
 
 fn map_serde_err(e: impl std::fmt::Display) -> HumfolioError {
-    HumfolioError::new(ErrorCode::StorageFull, format!("index serialization error: {e}"))
+    HumfolioError::new(
+        ErrorCode::StorageFull,
+        format!("index serialization error: {e}"),
+    )
 }

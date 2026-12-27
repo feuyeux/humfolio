@@ -53,24 +53,33 @@ pub struct JobEvent {
     pub result: Option<serde_json::Value>,
 }
 
-struct LiveProject {
-    session_id: String,
-    project: Project,
-    clips: HashMap<String, SourceClip>,
-    editors: HashMap<String, DraftEditor>,
-    melodies: HashMap<String, Melody>,
-    beat_maps: HashMap<String, BeatMap>,
-    arrangements: HashMap<String, Arrangement>,
-    exports: HashMap<String, ExportRecord>,
-    jobs: HashMap<String, JobRecord>,
+pub(crate) struct LiveProject {
+    pub(crate) session_id: String,
+    pub(crate) project: Project,
+    pub(crate) clips: HashMap<String, SourceClip>,
+    pub(crate) editors: HashMap<String, DraftEditor>,
+    pub(crate) melodies: HashMap<String, Melody>,
+    pub(crate) beat_maps: HashMap<String, BeatMap>,
+    pub(crate) arrangements: HashMap<String, Arrangement>,
+    pub(crate) exports: HashMap<String, ExportRecord>,
+    pub(crate) jobs: HashMap<String, JobRecord>,
     /// `(requestId -> IdempotencyEntry)` scoped to this project.
-    idempotency: HashMap<String, IdempotencyEntry>,
+    pub(crate) idempotency: HashMap<String, IdempotencyEntry>,
     /// Stale-analysis candidates kept separate so they never overwrite active draft (`T-A02`).
-    stale_candidates: Vec<Draft>,
-    next_melody_version: u32,
+    pub(crate) stale_candidates: Vec<Draft>,
+    pub(crate) next_melody_version: u32,
 }
 
 impl LiveProject {
+    fn job_mut(&mut self, job_id: &str) -> Result<&mut JobRecord> {
+        self.jobs.get_mut(job_id).ok_or_else(|| {
+            HumfolioError::new(
+                ErrorCode::InvalidTransition,
+                format!("unknown job '{job_id}'"),
+            )
+        })
+    }
+
     fn to_snapshot(&self) -> ProjectSnapshot {
         let mut drafts: Vec<Draft> = self.editors.values().map(|e| e.draft().clone()).collect();
         drafts.sort_by(|a, b| a.draft_id.cmp(&b.draft_id));
@@ -95,6 +104,10 @@ impl LiveProject {
 }
 
 /// Local command service owning project transactions, job lifecycle, and disk persistence.
+#[expect(
+    missing_debug_implementations,
+    reason = "owns transactional redb and live editing state without a side-effect-free Debug view"
+)]
 pub struct ProjectService {
     data_dir: DataDir,
     catalog: CatalogDb,
@@ -168,7 +181,10 @@ impl ProjectService {
             .tmp_session_dir(&self.session_id)
             .join(&project_id);
         fs::create_dir_all(session_proj_dir.join("clips")).map_err(|e| {
-            HumfolioError::new(ErrorCode::StorageFull, format!("create temp dir failed: {e}"))
+            HumfolioError::new(
+                ErrorCode::StorageFull,
+                format!("create temp dir failed: {e}"),
+            )
         })?;
         let project = Project {
             project_id: project_id.clone(),
@@ -231,7 +247,9 @@ impl ProjectService {
             "frames": clip.frame_count,
             "sha256": clip.sha256,
         }));
-        if let Some(cached) = self.check_idempotency(project_id, request_id, "CommitClip", &payload_hash)? {
+        if let Some(cached) =
+            self.check_idempotency(project_id, request_id, "CommitClip", &payload_hash)?
+        {
             let out: (SourceClip, u64) = serde_json::from_value(cached).map_err(|e| {
                 HumfolioError::new(ErrorCode::StorageFull, format!("cached decode failed: {e}"))
             })?;
@@ -305,9 +323,14 @@ impl ProjectService {
             "bpm": bpm,
             "meter": meter,
         }));
-        if let Some(cached) = self.check_idempotency(project_id, request_id, "Analyze", &payload_hash)? {
+        if let Some(cached) =
+            self.check_idempotency(project_id, request_id, "Analyze", &payload_hash)?
+        {
             let job: JobRecord = serde_json::from_value(cached).map_err(|e| {
-                HumfolioError::new(ErrorCode::StorageFull, format!("cached job decode failed: {e}"))
+                HumfolioError::new(
+                    ErrorCode::StorageFull,
+                    format!("cached job decode failed: {e}"),
+                )
             })?;
             return Ok(job);
         }
@@ -366,7 +389,10 @@ impl ProjectService {
         self.ensure_not_tombstoned(&project_id)?;
         let lp = self.get_live_mut(&project_id)?;
         let job = lp.jobs.get_mut(job_id).ok_or_else(|| {
-            HumfolioError::new(ErrorCode::InvalidTransition, format!("unknown job '{job_id}'"))
+            HumfolioError::new(
+                ErrorCode::InvalidTransition,
+                format!("unknown job '{job_id}'"),
+            )
         })?;
         if job.state != JobState::Queued && job.state != JobState::Running {
             return Err(HumfolioError::new(
@@ -394,7 +420,10 @@ impl ProjectService {
         }
         let lp = self.get_live_mut(&project_id)?;
         let job = lp.jobs.get_mut(job_id).ok_or_else(|| {
-            HumfolioError::new(ErrorCode::InvalidTransition, format!("unknown job '{job_id}'"))
+            HumfolioError::new(
+                ErrorCode::InvalidTransition,
+                format!("unknown job '{job_id}'"),
+            )
         })?;
         if job.state == JobState::Cancelled {
             return Ok(JobEvent {
@@ -416,7 +445,9 @@ impl ProjectService {
         }
         job.state = JobState::Validating;
 
-        if lp.project.status == ProjectStatus::Deleting || lp.project.status == ProjectStatus::Deleted {
+        if lp.project.status == ProjectStatus::Deleting
+            || lp.project.status == ProjectStatus::Deleted
+        {
             job.state = JobState::Failed;
             job.error_code = Some(ErrorCode::InvalidTransition);
             job.updated_at = now_secs();
@@ -455,7 +486,7 @@ impl ProjectService {
         let new_rev = lp.project.rev;
 
         let result_val = serde_json::json!({ "draftId": draft_id });
-        let job = lp.jobs.get_mut(job_id).unwrap();
+        let job = lp.job_mut(job_id)?;
         job.state = JobState::Succeeded;
         job.progress = 1.0;
         job.result_json = Some(result_val.clone());
@@ -485,9 +516,14 @@ impl ProjectService {
     ) -> Result<(EditResult, u64)> {
         self.ensure_not_tombstoned(project_id)?;
         let payload_hash = hash_json(&serde_json::json!({ "draftId": draft_id, "op": op }));
-        if let Some(cached) = self.check_idempotency(project_id, request_id, "ApplyEdits", &payload_hash)? {
+        if let Some(cached) =
+            self.check_idempotency(project_id, request_id, "ApplyEdits", &payload_hash)?
+        {
             let out: (EditResult, u64) = serde_json::from_value(cached).map_err(|e| {
-                HumfolioError::new(ErrorCode::StorageFull, format!("cached edit decode failed: {e}"))
+                HumfolioError::new(
+                    ErrorCode::StorageFull,
+                    format!("cached edit decode failed: {e}"),
+                )
             })?;
             return Ok(out);
         }
@@ -530,9 +566,14 @@ impl ProjectService {
     ) -> Result<(Melody, u64)> {
         self.ensure_not_tombstoned(project_id)?;
         let payload_hash = hash_json(&serde_json::json!({ "draftId": draft_id }));
-        if let Some(cached) = self.check_idempotency(project_id, request_id, "LockMelody", &payload_hash)? {
+        if let Some(cached) =
+            self.check_idempotency(project_id, request_id, "LockMelody", &payload_hash)?
+        {
             let out: (Melody, u64) = serde_json::from_value(cached).map_err(|e| {
-                HumfolioError::new(ErrorCode::StorageFull, format!("cached lock decode failed: {e}"))
+                HumfolioError::new(
+                    ErrorCode::StorageFull,
+                    format!("cached lock decode failed: {e}"),
+                )
             })?;
             return Ok(out);
         }
@@ -586,9 +627,14 @@ impl ProjectService {
     ) -> Result<(Draft, u64)> {
         self.ensure_not_tombstoned(project_id)?;
         let payload_hash = hash_json(&serde_json::json!({ "melodyId": melody_id }));
-        if let Some(cached) = self.check_idempotency(project_id, request_id, "ForkDraft", &payload_hash)? {
+        if let Some(cached) =
+            self.check_idempotency(project_id, request_id, "ForkDraft", &payload_hash)?
+        {
             let out: (Draft, u64) = serde_json::from_value(cached).map_err(|e| {
-                HumfolioError::new(ErrorCode::StorageFull, format!("cached fork decode failed: {e}"))
+                HumfolioError::new(
+                    ErrorCode::StorageFull,
+                    format!("cached fork decode failed: {e}"),
+                )
             })?;
             return Ok(out);
         }
@@ -647,9 +693,14 @@ impl ProjectService {
             "anchors": anchors,
             "residualP95Ms": residual_p95_ms,
         }));
-        if let Some(cached) = self.check_idempotency(project_id, request_id, "UpdateBeatMap", &payload_hash)? {
+        if let Some(cached) =
+            self.check_idempotency(project_id, request_id, "UpdateBeatMap", &payload_hash)?
+        {
             let out: (BeatMap, u64) = serde_json::from_value(cached).map_err(|e| {
-                HumfolioError::new(ErrorCode::StorageFull, format!("cached beatmap decode failed: {e}"))
+                HumfolioError::new(
+                    ErrorCode::StorageFull,
+                    format!("cached beatmap decode failed: {e}"),
+                )
             })?;
             return Ok(out);
         }
@@ -699,7 +750,10 @@ impl ProjectService {
             self.check_idempotency(project_id, &req.request_id, "Arrange", &payload_hash)?
         {
             let job: JobRecord = serde_json::from_value(cached).map_err(|e| {
-                HumfolioError::new(ErrorCode::StorageFull, format!("cached job decode failed: {e}"))
+                HumfolioError::new(
+                    ErrorCode::StorageFull,
+                    format!("cached job decode failed: {e}"),
+                )
             })?;
             return Ok(job);
         }
@@ -768,7 +822,10 @@ impl ProjectService {
         let lp = self.get_live_mut(&project_id)?;
         let (base_rev, request_id, state) = {
             let j = lp.jobs.get(job_id).ok_or_else(|| {
-                HumfolioError::new(ErrorCode::InvalidTransition, format!("unknown job '{job_id}'"))
+                HumfolioError::new(
+                    ErrorCode::InvalidTransition,
+                    format!("unknown job '{job_id}'"),
+                )
             })?;
             (j.base_rev, j.request_id.clone(), j.state)
         };
@@ -785,7 +842,7 @@ impl ProjectService {
             });
         }
         if lp.project.rev != base_rev {
-            let j = lp.jobs.get_mut(job_id).unwrap();
+            let j = lp.job_mut(job_id)?;
             j.state = JobState::Failed;
             j.error_code = Some(ErrorCode::StaleRev);
             j.updated_at = now_secs();
@@ -796,7 +853,7 @@ impl ProjectService {
         })?;
         // Hard invariant I-01 guard
         if let Err(err) = melody.verify_unchanged(verified_melody_notes) {
-            let j = lp.jobs.get_mut(job_id).unwrap();
+            let j = lp.job_mut(job_id)?;
             j.state = JobState::Failed;
             j.error_code = Some(ErrorCode::MelodyChanged);
             j.updated_at = now_secs();
@@ -817,7 +874,7 @@ impl ProjectService {
             "arrangementId": arr_id,
             "style": style,
         });
-        let j = lp.jobs.get_mut(job_id).unwrap();
+        let j = lp.job_mut(job_id)?;
         j.state = JobState::Succeeded;
         j.progress = 1.0;
         j.result_json = Some(res.clone());
@@ -836,7 +893,10 @@ impl ProjectService {
     }
 
     /// `Export`: submits export job with upfront I-04 (`WavMix`) and I-05 (`WavBacking`) checks.
-    #[allow(clippy::too_many_arguments)]
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "the export command mirrors the normative request fields"
+    )]
     pub fn submit_export(
         &mut self,
         request_id: &str,
@@ -858,9 +918,14 @@ impl ProjectService {
             "format": format,
             "targetPath": target_path,
         }));
-        if let Some(cached) = self.check_idempotency(project_id, request_id, "Export", &payload_hash)? {
+        if let Some(cached) =
+            self.check_idempotency(project_id, request_id, "Export", &payload_hash)?
+        {
             let job: JobRecord = serde_json::from_value(cached).map_err(|e| {
-                HumfolioError::new(ErrorCode::StorageFull, format!("cached export job failed: {e}"))
+                HumfolioError::new(
+                    ErrorCode::StorageFull,
+                    format!("cached export job failed: {e}"),
+                )
             })?;
             return Ok(job);
         }
@@ -953,7 +1018,10 @@ impl ProjectService {
         let (base_rev, request_id, state) = {
             let lp = self.get_live_mut(&project_id)?;
             let j = lp.jobs.get(job_id).ok_or_else(|| {
-                HumfolioError::new(ErrorCode::InvalidTransition, format!("unknown job '{job_id}'"))
+                HumfolioError::new(
+                    ErrorCode::InvalidTransition,
+                    format!("unknown job '{job_id}'"),
+                )
             })?;
             (j.base_rev, j.request_id.clone(), j.state)
         };
@@ -972,7 +1040,11 @@ impl ProjectService {
         }
 
         // Write atomically via `.tmp -> fsync -> rename` (on failure, existing file untouched)
-        if let Err(err) = atomic_write_bytes(Path::new(&record.output_path), output_bytes, self.write_fault) {
+        if let Err(err) = atomic_write_bytes(
+            Path::new(&record.output_path),
+            output_bytes,
+            self.write_fault,
+        ) {
             let lp = self.get_live_mut(&project_id)?;
             if let Some(j) = lp.jobs.get_mut(job_id) {
                 j.state = JobState::Failed;
@@ -1013,7 +1085,10 @@ impl ProjectService {
     pub fn query_job(&self, job_id: &str) -> Result<JobRecord> {
         let project_id = self.owner_of_job(job_id)?;
         let lp = self.live.get(&project_id).ok_or_else(|| {
-            HumfolioError::new(ErrorCode::InvalidTransition, format!("project '{project_id}' not loaded"))
+            HumfolioError::new(
+                ErrorCode::InvalidTransition,
+                format!("project '{project_id}' not loaded"),
+            )
         })?;
         lp.jobs
             .get(job_id)
@@ -1026,7 +1101,10 @@ impl ProjectService {
         let project_id = self.owner_of_job(job_id)?;
         let lp = self.get_live_mut(&project_id)?;
         let job = lp.jobs.get_mut(job_id).ok_or_else(|| {
-            HumfolioError::new(ErrorCode::InvalidTransition, format!("unknown job '{job_id}'"))
+            HumfolioError::new(
+                ErrorCode::InvalidTransition,
+                format!("unknown job '{job_id}'"),
+            )
         })?;
         if job.state == JobState::Succeeded {
             // Committed before cancel arrived: return already-completed job (`02 §8.4`).
@@ -1086,7 +1164,10 @@ impl ProjectService {
                     let src = entry.path();
                     if src.is_file() {
                         let data = fs::read(&src).map_err(|e| {
-                            HumfolioError::new(ErrorCode::StorageFull, format!("read clip failed: {e}"))
+                            HumfolioError::new(
+                                ErrorCode::StorageFull,
+                                format!("read clip failed: {e}"),
+                            )
                         })?;
                         let dst = self
                             .data_dir
@@ -1101,7 +1182,10 @@ impl ProjectService {
         // 2. Write manifest check file atomically (exercises fault injection cleanly while preserving old `index.redb`)
         let manifest_path = self.data_dir.project_dir(project_id).join("manifest.json");
         let manifest_bytes = serde_json::to_vec_pretty(&snap.project).map_err(|e| {
-            HumfolioError::new(ErrorCode::StorageFull, format!("manifest encode failed: {e}"))
+            HumfolioError::new(
+                ErrorCode::StorageFull,
+                format!("manifest encode failed: {e}"),
+            )
         })?;
         atomic_write_bytes(&manifest_path, &manifest_bytes, self.write_fault)?;
 
@@ -1112,12 +1196,18 @@ impl ProjectService {
         // 4. Commit in-memory state ONLY after disk + redb succeeded
         let new_rev = {
             let lp = self.get_live_mut(project_id)?;
-            lp.project = snap.project.clone();
-            lp.project.rev
+            let new_rev = snap.project.rev;
+            lp.project = snap.project;
+            new_rev
         };
         if !was_saved {
-            let tmp_proj = self.data_dir.tmp_session_dir(&lp_session_id).join(project_id);
-            let _ = fs::remove_dir_all(tmp_proj);
+            let tmp_proj = self
+                .data_dir
+                .tmp_session_dir(&lp_session_id)
+                .join(project_id);
+            if let Err(error) = fs::remove_dir_all(tmp_proj) {
+                eprintln!("failed to clean uncommitted temporary project directory: {error}");
+            }
         }
         Ok(new_rev)
     }
@@ -1234,7 +1324,9 @@ impl ProjectService {
         }
         if let Some(tmp_dir) = session_dir_to_clean {
             if tmp_dir.exists() {
-                let _ = fs::remove_dir_all(&tmp_dir);
+                if let Err(error) = fs::remove_dir_all(&tmp_dir) {
+                    eprintln!("failed to clean temporary project directory: {error}");
+                }
             }
         }
         self.live.remove(project_id);
@@ -1275,7 +1367,7 @@ impl ProjectService {
             .unwrap_or_default()
     }
 
-    fn persist_if_saved(&self, project_id: &str) -> Result<()> {
+    pub(crate) fn persist_if_saved(&self, project_id: &str) -> Result<()> {
         let Some(lp) = self.live.get(project_id) else {
             return Ok(());
         };
@@ -1288,7 +1380,7 @@ impl ProjectService {
         Ok(())
     }
 
-    fn ensure_not_tombstoned(&self, project_id: &str) -> Result<()> {
+    pub(crate) fn ensure_not_tombstoned(&self, project_id: &str) -> Result<()> {
         if self.catalog.is_tombstoned(project_id)? {
             return Err(HumfolioError::new(
                 ErrorCode::InvalidTransition,
@@ -1322,7 +1414,7 @@ impl ProjectService {
         Ok(None)
     }
 
-    fn get_live_mut(&mut self, project_id: &str) -> Result<&mut LiveProject> {
+    pub(crate) fn get_live_mut(&mut self, project_id: &str) -> Result<&mut LiveProject> {
         self.live.get_mut(project_id).ok_or_else(|| {
             HumfolioError::new(
                 ErrorCode::InvalidTransition,
@@ -1333,12 +1425,15 @@ impl ProjectService {
 
     fn owner_of_job(&self, job_id: &str) -> Result<String> {
         self.job_owner.get(job_id).cloned().ok_or_else(|| {
-            HumfolioError::new(ErrorCode::InvalidTransition, format!("unknown job '{job_id}'"))
+            HumfolioError::new(
+                ErrorCode::InvalidTransition,
+                format!("unknown job '{job_id}'"),
+            )
         })
     }
 }
 
-fn ensure_state_allows(
+pub(crate) fn ensure_state_allows(
     current: ProjectStatus,
     allowed: &[ProjectStatus],
     op: &str,
@@ -1375,7 +1470,7 @@ fn hash_json<T: Serialize>(v: &T) -> String {
     s
 }
 
-fn now_secs() -> u64 {
+pub(crate) fn now_secs() -> u64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_secs())

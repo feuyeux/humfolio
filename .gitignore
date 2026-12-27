@@ -3,3 +3,8 @@
 .DS_Store
 *.tmp
 *.log
+.env
+.ohmyrust/
+!.ohmyrust/
+.ohmyrust/*
+!.ohmyrust/project.json

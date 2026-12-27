@@ -246,9 +246,10 @@ fn apply_mutating_op(draft: &mut Draft, op: EditOp) -> Result<Option<(u64, u64)>
                 ));
             }
             let new_dur = new_dur_i as u64;
-            let new_end = cur.onset_tick.checked_add(new_dur).ok_or_else(|| {
-                HumfolioError::new(ErrorCode::InvalidTransition, "tick overflow")
-            })?;
+            let new_end = cur
+                .onset_tick
+                .checked_add(new_dur)
+                .ok_or_else(|| HumfolioError::new(ErrorCode::InvalidTransition, "tick overflow"))?;
             // Check overlap against subsequent note WITHOUT shifting later phrases (`R05`).
             if let Some(next) = draft.notes.get(idx + 1) {
                 if new_end > next.onset_tick {
@@ -366,7 +367,12 @@ fn apply_mutating_op(draft: &mut Draft, op: EditOp) -> Result<Option<(u64, u64)>
                 .with_events(event_ids));
             }
             let first_idx = indices[0];
-            let last_idx = *indices.last().unwrap();
+            let Some(&last_idx) = indices.last() else {
+                return Err(HumfolioError::new(
+                    ErrorCode::InvalidTransition,
+                    "BatchMergeNotes requires at least two note indices",
+                ));
+            };
             let first = draft.notes[first_idx].clone();
             let last_end = draft.notes[last_idx].onset_tick + draft.notes[last_idx].duration_tick;
             let mut merged_sources = Vec::new();
@@ -464,7 +470,10 @@ fn apply_mutating_op(draft: &mut Draft, op: EditOp) -> Result<Option<(u64, u64)>
                 })?;
             note.confirmed_doubt = true;
             note.doubt_reasons.clear();
-            Ok(Some((note.onset_tick, note.onset_tick + note.duration_tick)))
+            Ok(Some((
+                note.onset_tick,
+                note.onset_tick + note.duration_tick,
+            )))
         }
         EditOp::RebeatCommit {
             meter,
@@ -560,7 +569,10 @@ fn apply_mutating_op(draft: &mut Draft, op: EditOp) -> Result<Option<(u64, u64)>
                 .map(|(a, b)| (a.onset_tick, b.onset_tick + b.duration_tick));
             Ok(span)
         }
-        EditOp::Undo | EditOp::Redo => unreachable!(),
+        EditOp::Undo | EditOp::Redo => Err(HumfolioError::new(
+            ErrorCode::InvalidTransition,
+            "undo/redo must be routed through DraftEditor::apply",
+        )),
     }
 }
 

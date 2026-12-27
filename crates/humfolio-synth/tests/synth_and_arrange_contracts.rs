@@ -5,6 +5,13 @@
 //! - `T-S02`: Pure-backing bus guard rejects MelodyGuide / raw vocal & AUDIO_ALL_MUTED
 //! - `T-P01` (callback budget segment): lock-free SPSC callback P99 < 25% of 5.33 ms block with 0 underruns + A/B clock mutual exclusion
 
+#![expect(
+    clippy::cast_precision_loss,
+    clippy::cast_lossless,
+    clippy::unwrap_used,
+    reason = "Synthesis test fixtures use bounded non-negative sample counts and unwrap verified local fixtures."
+)]
+
 use std::thread;
 
 use humfolio_audio::{
@@ -20,7 +27,9 @@ use humfolio_synth::{render_arrangement_offline, MixBusMode};
 
 fn sample_8bar_melody() -> Melody {
     // 8 bars in 4/4 (1920 ticks/bar), simple memorable C-major phrase
-    let pitches = [60, 62, 64, 67, 69, 67, 64, 62, 60, 64, 67, 72, 71, 69, 67, 60];
+    let pitches = [
+        60, 62, 64, 67, 69, 67, 64, 62, 60, 64, 67, 72, 71, 69, 67, 60,
+    ];
     let notes: Vec<ScoreNote> = pitches
         .iter()
         .enumerate()
@@ -328,7 +337,13 @@ fn t_p01_realtime_spsc_callback_budget_and_transport_clock() {
     let p99_us = durations_ns[(durations_ns.len() * 99) / 100] as f64 / 1000.0;
     let metrics = prod.telemetry().snapshot(block_frames, SAMPLE_RATE);
     assert_eq!(metrics.playback_underruns, 0);
-    assert_eq!(cap_cons.telemetry().snapshot(block_frames, SAMPLE_RATE).capture_dropped_frames, 0);
+    assert_eq!(
+        cap_cons
+            .telemetry()
+            .snapshot(block_frames, SAMPLE_RATE)
+            .capture_dropped_frames,
+        0
+    );
     // Hard budget: 25% of 5.33 ms = 1333.3 us (`02 §5.2`)
     assert!(
         p99_us < metrics.block_budget_us,

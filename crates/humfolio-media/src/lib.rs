@@ -3,6 +3,15 @@
 //! Humfolio audio container probing, streaming decode, 48 kHz normalization,
 //! group-delay-compensated resampling, anti-phase channel selection, and quality check (`WP-04`).
 
+#![expect(
+    clippy::cast_precision_loss,
+    clippy::cast_possible_truncation,
+    clippy::cast_sign_loss,
+    clippy::cast_lossless,
+    clippy::fn_params_excessive_bools,
+    reason = "Container sample counts and resampler ratios are validated non-negative and bounded by the 50 MiB / 600 s import limits; boolean options are explicit import flags."
+)]
+
 use std::fs::{self, File};
 use std::io::Cursor;
 use std::path::Path;
@@ -133,10 +142,7 @@ pub fn decode_bytes_to_48k(bytes: Vec<u8>, extension_hint: Option<&str>) -> Resu
     decode_stream_symphonia(mss, extension_hint)
 }
 
-fn decode_stream_symphonia(
-    mss: MediaSourceStream,
-    ext_hint: Option<&str>,
-) -> Result<DecodedAudio> {
+fn decode_stream_symphonia(mss: MediaSourceStream, ext_hint: Option<&str>) -> Result<DecodedAudio> {
     let mut hint = Hint::new();
     if let Some(ext) = ext_hint {
         hint.with_extension(ext);
@@ -161,7 +167,10 @@ fn decode_stream_symphonia(
         .iter()
         .find(|t| t.codec_params.codec != symphonia::core::codecs::CODEC_TYPE_NULL)
         .ok_or_else(|| {
-            HumfolioError::new(ErrorCode::UnsupportedAudio, "no decodable audio track found")
+            HumfolioError::new(
+                ErrorCode::UnsupportedAudio,
+                "no decodable audio track found",
+            )
         })?;
     let track_id = track.id;
     let src_sr = track.codec_params.sample_rate.ok_or_else(|| {
@@ -276,7 +285,17 @@ fn decode_via_ffmpeg_isolated(path: &Path) -> Result<DecodedAudio> {
             "-i",
         ])
         .arg(path)
-        .args(["-f", "f32le", "-acodec", "pcm_f32le", "-ar", "48000", "-ac", "2", "pipe:1"])
+        .args([
+            "-f",
+            "f32le",
+            "-acodec",
+            "pcm_f32le",
+            "-ar",
+            "48000",
+            "-ac",
+            "2",
+            "pipe:1",
+        ])
         .output()
         .map_err(|e| {
             HumfolioError::new(
@@ -382,11 +401,7 @@ pub fn prepare_clip_selection(
         select_clear_mono(&clip_pcm_48k, ch);
     remove_dc(&mut mono_48k);
 
-    let quality = inspect_audio_quality(
-        &mono_48k,
-        selected_channel,
-        phase_cancellation_detected,
-    )?;
+    let quality = inspect_audio_quality(&mono_48k, selected_channel, phase_cancellation_detected)?;
 
     // Trim leading silence strictly on analysis copy while recording exact 48 kHz frame offset (`I-02`)
     let trimmed_leading_silence_frames = detect_leading_silence_frames(&mono_48k);
@@ -403,7 +418,11 @@ pub fn prepare_clip_selection(
 }
 
 /// Build layered waveform peak/valley buckets for efficient UI rendering (`02 §2.2`).
-pub fn build_waveform_summary(interleaved: &[f32], channels: usize, buckets: usize) -> WaveformSummary {
+pub fn build_waveform_summary(
+    interleaved: &[f32],
+    channels: usize,
+    buckets: usize,
+) -> WaveformSummary {
     let ch = channels.max(1);
     let total_frames = interleaved.len() / ch;
     if total_frames == 0 || buckets == 0 {
@@ -518,7 +537,11 @@ fn inspect_audio_quality(
         }
     }
     let rms = (sum_sq / mono_48k.len() as f64).sqrt() as f32;
-    let rms_db = if rms > 1e-9 { 20.0 * rms.log10() } else { -180.0 };
+    let rms_db = if rms > 1e-9 {
+        20.0 * rms.log10()
+    } else {
+        -180.0
+    };
     let clipping_ratio = clipped as f32 / mono_48k.len() as f32;
 
     // Truly digital silence (< -72 dBFS peak)
@@ -543,9 +566,12 @@ fn inspect_audio_quality(
             break;
         }
         total_windows += 1;
-        let w_rms =
-            (chunk.iter().map(|&s| f64::from(s) * f64::from(s)).sum::<f64>() / chunk.len() as f64)
-                .sqrt() as f32;
+        let w_rms = (chunk
+            .iter()
+            .map(|&s| f64::from(s) * f64::from(s))
+            .sum::<f64>()
+            / chunk.len() as f64)
+            .sqrt() as f32;
         if w_rms >= rel_thresh {
             active_windows += 1;
             cur_consecutive += 1;
@@ -592,13 +618,14 @@ fn inspect_audio_quality(
 }
 
 fn detect_leading_silence_frames(mono_48k: &[f32]) -> u64 {
-    let peak = mono_48k
-        .iter()
-        .fold(0.0f32, |acc, &s| acc.max(s.abs()));
+    let peak = mono_48k.iter().fold(0.0f32, |acc, &s| acc.max(s.abs()));
     let thresh = (peak * 0.04).max(2.0e-4);
     let win = 480usize; // 10 ms
     for (idx, chunk) in mono_48k.chunks(win).enumerate() {
-        let rms = (chunk.iter().map(|&s| f64::from(s) * f64::from(s)).sum::<f64>()
+        let rms = (chunk
+            .iter()
+            .map(|&s| f64::from(s) * f64::from(s))
+            .sum::<f64>()
             / chunk.len().max(1) as f64)
             .sqrt() as f32;
         if rms >= thresh {

@@ -1,0 +1,40 @@
+name: Rust CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  quality-gate:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          toolchain: "1.100.1"
+          components: clippy, rustfmt
+      - uses: Swatinem/rust-cache@v2
+      - name: Install ohmyrust
+        uses: agnogad/ohmyrust@v0.5.0
+        with:
+          strict: "true"
+          receipt: "true"
+      - name: Install cargo-deny and cargo-machete
+        uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-deny,cargo-machete
+      - name: Run strict ohmyrust gate
+        run: ohmyrust gate --cwd . --strict --timeout 300 --receipt
+      - name: Check optional ONNX feature
+        run: cargo check -p humfolio-infer --features onnx-tract --all-targets --locked
+      - name: Upload verification receipt
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: ohmyrust-receipt
+          path: .ohmyrust/receipt.json
+          if-no-files-found: ignore

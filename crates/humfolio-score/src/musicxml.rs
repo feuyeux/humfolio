@@ -193,7 +193,12 @@ pub fn parse_musicxml_melody_roundtrip(xml: &str) -> Result<Vec<(u8, u64, u64)>>
                 }
             }
             Ok(XmlEvent::Text(t)) => {
-                let text = t.unescape().unwrap_or_default().to_string();
+                let text = match t.decode() {
+                    Ok(decoded) => quick_xml::escape::unescape(&decoded)
+                        .map(|value| value.into_owned())
+                        .unwrap_or_default(),
+                    Err(_) => String::new(),
+                };
                 if cur_tag == "divisions" {
                     if let Ok(d) = text.parse::<u64>() {
                         divisions = d.max(1);
@@ -251,12 +256,32 @@ pub fn parse_musicxml_melody_roundtrip(xml: &str) -> Result<Vec<(u8, u64, u64)>>
 
 fn pc_to_step_alter(pc: u8, prefer_flats: bool) -> (&'static str, i8) {
     const SHARPS: [(&str, i8); 12] = [
-        ("C", 0), ("C", 1), ("D", 0), ("D", 1), ("E", 0), ("F", 0),
-        ("F", 1), ("G", 0), ("G", 1), ("A", 0), ("A", 1), ("B", 0),
+        ("C", 0),
+        ("C", 1),
+        ("D", 0),
+        ("D", 1),
+        ("E", 0),
+        ("F", 0),
+        ("F", 1),
+        ("G", 0),
+        ("G", 1),
+        ("A", 0),
+        ("A", 1),
+        ("B", 0),
     ];
     const FLATS: [(&str, i8); 12] = [
-        ("C", 0), ("D", -1), ("D", 0), ("E", -1), ("E", 0), ("F", 0),
-        ("G", -1), ("G", 0), ("A", -1), ("A", 0), ("B", -1), ("B", 0),
+        ("C", 0),
+        ("D", -1),
+        ("D", 0),
+        ("E", -1),
+        ("E", 0),
+        ("F", 0),
+        ("G", -1),
+        ("G", 0),
+        ("A", -1),
+        ("A", 0),
+        ("B", -1),
+        ("B", 0),
     ];
     if prefer_flats {
         FLATS[(pc % 12) as usize]

@@ -34,7 +34,10 @@ pub fn encode_wav_24bit_stereo(audio: &RenderedAudio) -> Result<Vec<u8>> {
         ));
     }
     let data_bytes = u32::try_from(sample_count * 3).map_err(|_| {
-        HumfolioError::new(ErrorCode::ExportFailed, "WAV output exceeds 4 GiB RIFF limit")
+        HumfolioError::new(
+            ErrorCode::ExportFailed,
+            "WAV output exceeds 4 GiB RIFF limit",
+        )
     })?;
     let mut out = Vec::with_capacity(44 + data_bytes as usize);
     out.extend_from_slice(b"RIFF");

@@ -2,6 +2,11 @@
 
 //! WP-07 tests for CPAL device listing, A/B compare buffer construction, and player/recorder APIs.
 
+#![expect(
+    clippy::cast_possible_truncation,
+    reason = "Audio test buffer sizes are bounded by the 48 kHz sample rate on the supported test targets."
+)]
+
 use humfolio_audio::{list_output_devices, AudioPlayer};
 use humfolio_core::SAMPLE_RATE;
 
@@ -12,7 +17,8 @@ fn ab_compare_buffer_exact_220ms_gap_and_device_enum() {
     let piano = vec![-0.25f32; (SAMPLE_RATE as usize) * 2];
     let combined = AudioPlayer::build_ab_compare_buffer_48k(&vocal, 1, &piano, 220);
 
-    let expected_frames = SAMPLE_RATE as usize + (SAMPLE_RATE as usize * 220 / 1000) + SAMPLE_RATE as usize;
+    let expected_frames =
+        SAMPLE_RATE as usize + (SAMPLE_RATE as usize * 220 / 1000) + SAMPLE_RATE as usize;
     assert_eq!(combined.len(), expected_frames * 2);
 
     // Check vocal start

@@ -84,7 +84,9 @@ pub fn annotate_acoustic_doubts(raw_notes: &mut [RawNote]) {
 
     // 2. Portamento / grace-note transition & 3. Octave jump detection
     for idx in 0..raw_notes.len() {
-        let dur = raw_notes[idx].end_frame.saturating_sub(raw_notes[idx].start_frame);
+        let dur = raw_notes[idx]
+            .end_frame
+            .saturating_sub(raw_notes[idx].start_frame);
         if idx + 1 < raw_notes.len() {
             let next_dur = raw_notes[idx + 1]
                 .end_frame
@@ -92,10 +94,18 @@ pub fn annotate_acoustic_doubts(raw_notes: &mut [RawNote]) {
             let gap = raw_notes[idx + 1]
                 .start_frame
                 .saturating_sub(raw_notes[idx].end_frame);
-            let step = raw_notes[idx].midi_pitch.abs_diff(raw_notes[idx + 1].midi_pitch);
-            if dur <= dur_90ms && next_dur >= dur_220ms && gap <= gap_40ms && (1..=2).contains(&step)
+            let step = raw_notes[idx]
+                .midi_pitch
+                .abs_diff(raw_notes[idx + 1].midi_pitch);
+            if dur <= dur_90ms
+                && next_dur >= dur_220ms
+                && gap <= gap_40ms
+                && (1..=2).contains(&step)
             {
-                push_unique(&mut raw_notes[idx].doubt_reasons, DoubtReason::SplitConflict);
+                push_unique(
+                    &mut raw_notes[idx].doubt_reasons,
+                    DoubtReason::SplitConflict,
+                );
             }
         }
         // Brief isolated octave spike returning immediately to original register
@@ -121,7 +131,9 @@ pub fn estimate_bpm_candidates(raw_notes: &[RawNote], tap_frames: &[u64]) -> (u1
             diffs.sort_by(f64::total_cmp);
             let med = diffs[diffs.len() / 2];
             if med > 0.05 {
-                let bpm = (60.0 / med).round().clamp(f64::from(MIN_BPM), f64::from(MAX_BPM)) as u16;
+                let bpm = (60.0 / med)
+                    .round()
+                    .clamp(f64::from(MIN_BPM), f64::from(MAX_BPM)) as u16;
                 return (bpm, half_double_candidates(bpm));
             }
         }
@@ -134,7 +146,8 @@ pub fn estimate_bpm_candidates(raw_notes: &[RawNote], tap_frames: &[u64]) -> (u1
             if raw_notes[j].start_frame <= raw_notes[i].start_frame {
                 continue;
             }
-            let dt = (raw_notes[j].start_frame - raw_notes[i].start_frame) as f64 / SAMPLE_RATE as f64;
+            let dt =
+                (raw_notes[j].start_frame - raw_notes[i].start_frame) as f64 / SAMPLE_RATE as f64;
             if !(0.15..=2.4).contains(&dt) {
                 continue;
             }
@@ -199,13 +212,12 @@ pub fn quantize_raw_notes(
     annotate_acoustic_doubts(&mut raw);
 
     let (est_bpm, candidate_bpms) = estimate_bpm_candidates(&raw, &opts.tap_frames);
-    let bpm = opts
-        .override_bpm
-        .unwrap_or(est_bpm)
-        .clamp(MIN_BPM, MAX_BPM);
+    let bpm = opts.override_bpm.unwrap_or(est_bpm).clamp(MIN_BPM, MAX_BPM);
 
     // Compare 4/4 vs 3/4 meter using phrase-accent alignment score
-    let meter = opts.override_meter.unwrap_or_else(|| estimate_meter(&raw, bpm));
+    let meter = opts
+        .override_meter
+        .unwrap_or_else(|| estimate_meter(&raw, bpm));
 
     let frames_per_beat = (SAMPLE_RATE as f64) * 60.0 / f64::from(bpm);
     let grid_ticks: u64 = if opts.allow_sixteenth_grid { 120 } else { 240 };
@@ -241,7 +253,11 @@ pub fn quantize_raw_notes(
             }
             let err = (cand_g as f64 - ideal_start_grid).abs();
             // Mild penalty for off-beat 16th syncopation unless clearly closer
-            let sync_pen = if !cand_tick.is_multiple_of(240) { 0.12 } else { 0.0 };
+            let sync_pen = if !cand_tick.is_multiple_of(240) {
+                0.12
+            } else {
+                0.0
+            };
             let cost = err + sync_pen;
             if cost < best_cost {
                 best_cost = cost;
@@ -287,7 +303,8 @@ pub fn quantize_raw_notes(
     }
 
     // Build BeatMap anchors and compute holdout-onset residual P95 (`02 §7.3`)
-    let (beat_anchors, residual_p95_ms) = build_and_validate_anchors(&raw, &notes, origin_frame, frames_per_beat);
+    let (beat_anchors, residual_p95_ms) =
+        build_and_validate_anchors(&raw, &notes, origin_frame, frames_per_beat);
 
     let draft = Draft {
         draft_id: draft_id.to_string(),
@@ -355,7 +372,12 @@ fn estimate_meter(raw: &[RawNote], bpm: u16) -> Meter {
     }
 }
 
-fn estimate_pickup_ticks(raw: &[RawNote], origin_frame: u64, frames_per_beat: f64, meter: Meter) -> u64 {
+fn estimate_pickup_ticks(
+    raw: &[RawNote],
+    origin_frame: u64,
+    frames_per_beat: f64,
+    meter: Meter,
+) -> u64 {
     if raw.len() < 3 {
         return 0;
     }
@@ -402,7 +424,11 @@ fn build_and_validate_anchors(
 
     // Ensure at least 2 strictly increasing anchors using end of last note
     if anchors.len() < 2 {
-        let last_tick = notes.last().map(|n| n.onset_tick + n.duration_tick).unwrap_or(480).max(480);
+        let last_tick = notes
+            .last()
+            .map(|n| n.onset_tick + n.duration_tick)
+            .unwrap_or(480)
+            .max(480);
         let last_frame = raw
             .last()
             .map(|r| r.end_frame)

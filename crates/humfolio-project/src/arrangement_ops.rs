@@ -1,0 +1,229 @@
+#![forbid(unsafe_code)]
+
+//! Transactional arrangement mixing, favoriting, chord-variant commits, and locked melody version
+//! switching on `ProjectService` (`01 R07 / R08 / I-01 / I-05`).
+
+use humfolio_core::{
+    Arrangement, ErrorCode, HumfolioError, ProjectStatus, Result, ScoreNote, TrackRole,
+};
+
+use crate::service::{ensure_state_allows, now_secs, ProjectService};
+
+impl ProjectService {
+    /// Toggle mute on a backing track inside `arrangement_id` without altering locked melody (`I-01 / I-05`).
+    pub fn toggle_arrangement_track_mute(
+        &mut self,
+        project_id: &str,
+        arrangement_id: &str,
+        role: TrackRole,
+    ) -> Result<(Arrangement, u64)> {
+        if !role.is_backing() {
+            return Err(HumfolioError::new(
+                ErrorCode::InvalidTransition,
+                "MelodyGuide is never part of backing track mixer",
+            ));
+        }
+        self.ensure_not_tombstoned(project_id)?;
+        let (updated, new_rev) = {
+            let lp = self.get_live_mut(project_id)?;
+            ensure_state_allows(
+                lp.project.status,
+                &[ProjectStatus::Locked],
+                "ToggleTrackMute",
+            )?;
+            let arr = lp.arrangements.get_mut(arrangement_id).ok_or_else(|| {
+                HumfolioError::new(
+                    ErrorCode::InvalidTransition,
+                    format!("arrangement '{arrangement_id}' not found"),
+                )
+            })?;
+            let track = arr
+                .tracks
+                .iter_mut()
+                .find(|t| t.role == role)
+                .ok_or_else(|| {
+                    HumfolioError::new(
+                        ErrorCode::InvalidTransition,
+                        format!("track {role:?} not present in arrangement"),
+                    )
+                })?;
+            track.muted = !track.muted;
+            lp.project.rev += 1;
+            lp.project.updated_at = now_secs();
+            (arr.clone(), lp.project.rev)
+        };
+        self.persist_if_saved(project_id)?;
+        Ok((updated, new_rev))
+    }
+
+    /// Set gain in dB (clamped `-24.0..=+6.0`) on a backing track (`I-01 / I-05`).
+    pub fn set_arrangement_track_gain(
+        &mut self,
+        project_id: &str,
+        arrangement_id: &str,
+        role: TrackRole,
+        gain_db: f32,
+    ) -> Result<(Arrangement, u64)> {
+        if !role.is_backing() {
+            return Err(HumfolioError::new(
+                ErrorCode::InvalidTransition,
+                "MelodyGuide is never part of backing track mixer",
+            ));
+        }
+        if !gain_db.is_finite() {
+            return Err(HumfolioError::new(
+                ErrorCode::InvalidTransition,
+                "track gain must be finite",
+            ));
+        }
+        self.ensure_not_tombstoned(project_id)?;
+        let (updated, new_rev) = {
+            let lp = self.get_live_mut(project_id)?;
+            ensure_state_allows(lp.project.status, &[ProjectStatus::Locked], "SetTrackGain")?;
+            let arr = lp.arrangements.get_mut(arrangement_id).ok_or_else(|| {
+                HumfolioError::new(
+                    ErrorCode::InvalidTransition,
+                    format!("arrangement '{arrangement_id}' not found"),
+                )
+            })?;
+            let track = arr
+                .tracks
+                .iter_mut()
+                .find(|t| t.role == role)
+                .ok_or_else(|| {
+                    HumfolioError::new(
+                        ErrorCode::InvalidTransition,
+                        format!("track {role:?} not present in arrangement"),
+                    )
+                })?;
+            track.gain_db = gain_db.clamp(-24.0, 6.0);
+            lp.project.rev += 1;
+            lp.project.updated_at = now_secs();
+            (arr.clone(), lp.project.rev)
+        };
+        self.persist_if_saved(project_id)?;
+        Ok((updated, new_rev))
+    }
+
+    /// Toggle favorite marker on an arrangement for quick A/B recall (`01 R08`).
+    pub fn toggle_arrangement_favorite(
+        &mut self,
+        project_id: &str,
+        arrangement_id: &str,
+    ) -> Result<(Arrangement, u64)> {
+        self.ensure_not_tombstoned(project_id)?;
+        let (updated, new_rev) = {
+            let lp = self.get_live_mut(project_id)?;
+            ensure_state_allows(
+                lp.project.status,
+                &[ProjectStatus::Locked],
+                "ToggleFavorite",
+            )?;
+            let arr = lp.arrangements.get_mut(arrangement_id).ok_or_else(|| {
+                HumfolioError::new(
+                    ErrorCode::InvalidTransition,
+                    format!("arrangement '{arrangement_id}' not found"),
+                )
+            })?;
+            arr.favorited = !arr.favorited;
+            lp.project.rev += 1;
+            lp.project.updated_at = now_secs();
+            (arr.clone(), lp.project.rev)
+        };
+        self.persist_if_saved(project_id)?;
+        Ok((updated, new_rev))
+    }
+
+    /// Switch the active arrangement (and align active melody version) without mutating any melody (`I-01`).
+    pub fn select_active_arrangement(
+        &mut self,
+        project_id: &str,
+        arrangement_id: &str,
+    ) -> Result<u64> {
+        self.ensure_not_tombstoned(project_id)?;
+        let new_rev = {
+            let lp = self.get_live_mut(project_id)?;
+            let melody_id = lp
+                .arrangements
+                .get(arrangement_id)
+                .ok_or_else(|| {
+                    HumfolioError::new(
+                        ErrorCode::InvalidTransition,
+                        format!("arrangement '{arrangement_id}' not found"),
+                    )
+                })?
+                .melody_id
+                .clone();
+            lp.project.status = ProjectStatus::Locked;
+            lp.project.active_melody_id = Some(melody_id);
+            lp.project.active_arrangement_id = Some(arrangement_id.to_string());
+            lp.project.rev += 1;
+            lp.project.updated_at = now_secs();
+            lp.project.rev
+        };
+        self.persist_if_saved(project_id)?;
+        Ok(new_rev)
+    }
+
+    /// Switch between locked melody versions (`v1 / v2`, `01 R07 / I-01`) and select the latest arrangement for it.
+    pub fn select_active_melody(&mut self, project_id: &str, melody_id: &str) -> Result<u64> {
+        self.ensure_not_tombstoned(project_id)?;
+        let new_rev = {
+            let lp = self.get_live_mut(project_id)?;
+            if !lp.melodies.contains_key(melody_id) {
+                return Err(HumfolioError::new(
+                    ErrorCode::InvalidTransition,
+                    format!("melody '{melody_id}' not found"),
+                ));
+            }
+            let matching_arr = lp
+                .arrangements
+                .values()
+                .filter(|a| a.melody_id == melody_id)
+                .max_by(|a, b| {
+                    a.created_at
+                        .cmp(&b.created_at)
+                        .then_with(|| a.arrangement_id.cmp(&b.arrangement_id))
+                })
+                .map(|a| a.arrangement_id.clone());
+            lp.project.status = ProjectStatus::Locked;
+            lp.project.active_melody_id = Some(melody_id.to_string());
+            lp.project.active_arrangement_id = matching_arr;
+            lp.project.rev += 1;
+            lp.project.updated_at = now_secs();
+            lp.project.rev
+        };
+        self.persist_if_saved(project_id)?;
+        Ok(new_rev)
+    }
+
+    /// Commit an arrangement variant (such as single-bar alternative chord swap) after enforcing `I-01`.
+    pub fn commit_arrangement_variant(
+        &mut self,
+        project_id: &str,
+        arrangement: Arrangement,
+        verified_melody_notes: &[ScoreNote],
+    ) -> Result<(Arrangement, u64)> {
+        self.ensure_not_tombstoned(project_id)?;
+        let (committed, new_rev) = {
+            let lp = self.get_live_mut(project_id)?;
+            ensure_state_allows(
+                lp.project.status,
+                &[ProjectStatus::Locked],
+                "CommitArrangementVariant",
+            )?;
+            let melody = lp.melodies.get(&arrangement.melody_id).ok_or_else(|| {
+                HumfolioError::new(ErrorCode::InvalidTransition, "arrangement melody missing")
+            })?;
+            melody.verify_unchanged(verified_melody_notes)?;
+            let arr_id = arrangement.arrangement_id.clone();
+            lp.arrangements.insert(arr_id.clone(), arrangement.clone());
+            lp.project.active_arrangement_id = Some(arr_id);
+            lp.project.rev += 1;
+            lp.project.updated_at = now_secs();
+            (arrangement, lp.project.rev)
+        };
+        self.persist_if_saved(project_id)?;
+        Ok((committed, new_rev))
+    }
+}

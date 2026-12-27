@@ -1,0 +1,50 @@
+# Starter cargo-deny configuration for AI-assisted Rust projects
+# Run: cargo deny check
+
+[advisories]
+version = 2
+yanked = "warn"
+# These are transitive dependencies of the desktop toolkits (Dioxus/Wry and the
+# WP-03 egui probe). RustSec reports no patched compatible release; direct
+# quick-xml is upgraded to 0.41.0. Re-evaluate when the UI toolkits upgrade.
+ignore = [
+  { id = "RUSTSEC-2026-0192", reason = "ttf-parser is pulled in by svg2pdf/usvg font handling; RustSec reports no safe upgrade, revisit with the next usvg release." },
+  { id = "RUSTSEC-2026-0194", reason = "quick-xml 0.30.0 is only transitively used by desktop toolkit HTML/accessibility code; direct quick-xml is 0.41.0 and no compatible patched transitive release exists." },
+  { id = "RUSTSEC-2026-0195", reason = "quick-xml 0.30.0 is only transitively used by desktop toolkit HTML/accessibility code; direct quick-xml is 0.41.0 and no compatible patched transitive release exists." },
+  { id = "RUSTSEC-2026-0206", reason = "rustybuzz is pulled in by svg2pdf/usvg; RustSec reports no safe upgrade, revisit with the next usvg release." },
+  { id = "RUSTSEC-2024-0370", reason = "proc-macro-error is the Linux GTK binding macro dependency; no safe upgrade is available within the desktop shell's gtk stack." },
+  { id = "RUSTSEC-2024-0436", reason = "paste is a transitive codec build dependency via image/rav1e; RustSec reports no safe upgrade." },
+  { id = "RUSTSEC-2025-0057", reason = "fxhash is a legacy transitive dependency of Wry's HTML selector stack; RustSec reports no safe upgrade." },
+  { id = "RUSTSEC-2026-0370", reason = "zvariant 4 is the Linux accessibility stack dependency of the Dioxus/WP-03 egui toolkits; no compatible patched release." },
+  { id = "RUSTSEC-2026-0371", reason = "zbus_names 3 is the Linux accessibility stack dependency of the Dioxus/WP-03 egui toolkits; no compatible patched release." },
+  { id = "RUSTSEC-2026-0372", reason = "zvariant_derive 4 supports the same Linux accessibility stack; no compatible patched release." },
+]
+
+[licenses]
+version = 2
+allow = [
+  "MIT",
+  "Apache-2.0",
+  "Apache-2.0 WITH LLVM-exception",
+  "BSD-2-Clause",
+  "BSD-3-Clause",
+  "ISC",
+  "Unicode-3.0",
+  "Zlib",
+  "BSL-1.0",
+  "MPL-2.0",
+  "OFL-1.1",
+  "Ubuntu-font-1.0",
+  "NCSA",
+  "Unlicense",
+]
+confidence-threshold = 0.8
+
+[bans]
+multiple-versions = "warn"
+wildcards = "allow"
+
+[sources]
+unknown-registry = "deny"
+unknown-git = "warn"
+allow-registry = ["https://github.com/rust-lang/crates.io-index"]

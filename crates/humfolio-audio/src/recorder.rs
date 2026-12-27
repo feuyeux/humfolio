@@ -29,6 +29,10 @@ pub struct RecordedTake {
 }
 
 /// Active microphone recorder handle. Dropping releases the OS audio device immediately (`01 R01`).
+#[expect(
+    missing_debug_implementations,
+    reason = "owns a platform CPAL stream that intentionally does not implement Debug"
+)]
 pub struct AudioRecorder {
     _stream: Option<Stream>,
     drainer: Option<JoinHandle<()>>,
@@ -72,7 +76,9 @@ impl AudioRecorder {
         let device = match device_name {
             Some(target) => host
                 .input_devices()
-                .map_err(|e| HumfolioError::new(ErrorCode::MicDenied, format!("input_devices failed: {e}")))?
+                .map_err(|e| {
+                    HumfolioError::new(ErrorCode::MicDenied, format!("input_devices failed: {e}"))
+                })?
                 .find(|d| d.name().ok().as_deref() == Some(target))
                 .ok_or_else(|| {
                     HumfolioError::new(
@@ -122,7 +128,10 @@ impl AudioRecorder {
                 local.clear();
                 let n = consumer.drain_into(&mut local);
                 if n > 0 {
-                    let rms = (local.iter().map(|&s| f64::from(s) * f64::from(s)).sum::<f64>()
+                    let rms = (local
+                        .iter()
+                        .map(|&s| f64::from(s) * f64::from(s))
+                        .sum::<f64>()
                         / n as f64)
                         .sqrt() as f32;
                     d_rms.store(rms.to_bits(), Ordering::Relaxed);
@@ -202,7 +211,10 @@ impl AudioRecorder {
         }
         .map_err(|e| {
             stop_flag.store(true, Ordering::Relaxed);
-            HumfolioError::new(ErrorCode::MicDenied, format!("build_input_stream failed: {e}"))
+            HumfolioError::new(
+                ErrorCode::MicDenied,
+                format!("build_input_stream failed: {e}"),
+            )
         })?;
 
         stream.play().map_err(|e| {
@@ -284,7 +296,12 @@ impl Drop for AudioRecorder {
     }
 }
 
-fn resample_linear_interleaved(input: &[f32], channels: usize, src_sr: u64, dst_sr: u64) -> Vec<f32> {
+fn resample_linear_interleaved(
+    input: &[f32],
+    channels: usize,
+    src_sr: u64,
+    dst_sr: u64,
+) -> Vec<f32> {
     let in_frames = input.len() / channels;
     if in_frames == 0 {
         return Vec::new();

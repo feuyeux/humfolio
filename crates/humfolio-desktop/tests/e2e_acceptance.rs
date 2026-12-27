@@ -2,13 +2,21 @@
 
 //! End-to-end automated acceptance scenarios (`A01`–`A07`, `T-U01`–`T-U03`, and 100-run stability check `T-P02`).
 
+#![expect(
+    clippy::cast_precision_loss,
+    clippy::cast_possible_truncation,
+    clippy::cast_sign_loss,
+    clippy::unwrap_used,
+    reason = "End-to-end audio fixtures perform bounded non-negative sample arithmetic and unwrap verified local fixtures."
+)]
+
 use std::fs;
 
 use humfolio_audio::{AuditionSource, TransportState};
 use humfolio_core::quantize::QuantizeOptions;
 use humfolio_core::{
-    EditOp, ErrorCode, ExportFormat, Locale, MessageCatalog, Meter, PlaybackMode, ScoreView,
-    Style, BRAND_NAME, SAMPLE_RATE,
+    EditOp, ErrorCode, ExportFormat, Locale, MessageCatalog, Meter, PlaybackMode, ScoreView, Style,
+    TrackRole, BRAND_NAME, SAMPLE_RATE,
 };
 use humfolio_desktop::{is_allowed_local_webview_url, AppController};
 use humfolio_project::DataDir;
@@ -28,7 +36,8 @@ fn write_test_wav(path: &std::path::Path, notes: &[(f64, f64, u8)], total_secs: 
         let len = ef.saturating_sub(sf);
         for k in 0..len {
             let env = (k as f64 / 480.0).min(1.0) * ((len - k) as f64 / 480.0).min(1.0);
-            pcm[sf + k] = (0.35 * env * (std::f64::consts::TAU * hz * k as f64 / f64::from(sr)).sin()) as f32;
+            pcm[sf + k] =
+                (0.35 * env * (std::f64::consts::TAU * hz * k as f64 / f64::from(sr)).sin()) as f32;
         }
     }
     let data_bytes = (pcm.len() * 2) as u32;
@@ -100,9 +109,15 @@ fn e2e_a01_to_a05_full_creation_pipeline() {
         semitones: 1,
     })
     .unwrap();
-    assert_eq!(app.current_snapshot().unwrap().drafts[0].notes[0].pitch, orig_pitch + 1);
+    assert_eq!(
+        app.current_snapshot().unwrap().drafts[0].notes[0].pitch,
+        orig_pitch + 1
+    );
     app.apply_edit(EditOp::Undo).unwrap();
-    assert_eq!(app.current_snapshot().unwrap().drafts[0].notes[0].pitch, orig_pitch);
+    assert_eq!(
+        app.current_snapshot().unwrap().drafts[0].notes[0].pitch,
+        orig_pitch
+    );
     app.session.selected_event_id = Some(first_id.clone());
     let roll_svg = app.render_current_score_svg((0, 7680));
     app.switch_view(ScoreView::Staff);
@@ -113,7 +128,9 @@ fn e2e_a01_to_a05_full_creation_pipeline() {
     // A03: Lock v1 -> arrange LightPop -> save project -> export all formats
     let (mel_v1, _arr) = app.lock_and_arrange(Style::LightPop, 41).unwrap();
     assert_eq!(mel_v1.version_no(), 1);
-    app.service_mut().save_project(&pid, "My Vocal Take").unwrap();
+    app.service_mut()
+        .save_project(&pid, "My Vocal Take")
+        .unwrap();
 
     // A04: SteadyTempo refuses WavMix (I-04), reliable BeatMap + FollowVocal allows WavMix
     let mix_path = tmp.path().join("mix.wav");
@@ -139,19 +156,32 @@ fn e2e_a01_to_a05_full_creation_pipeline() {
     let backing_path = tmp.path().join("backing.wav");
 
     app.playback_mode = PlaybackMode::SteadyTempo;
-    app.export_artifact(ExportFormat::Pdf, &pdf_path, None).unwrap();
-    app.export_artifact(ExportFormat::MusicXml, &xml_path, None).unwrap();
-    app.export_artifact(ExportFormat::Midi, &midi_path, None).unwrap();
-    app.export_artifact(ExportFormat::WavBacking, &backing_path, None).unwrap();
+    app.export_artifact(ExportFormat::Pdf, &pdf_path, None)
+        .unwrap();
+    app.export_artifact(ExportFormat::MusicXml, &xml_path, None)
+        .unwrap();
+    app.export_artifact(ExportFormat::Midi, &midi_path, None)
+        .unwrap();
+    app.export_artifact(ExportFormat::WavBacking, &backing_path, None)
+        .unwrap();
 
     assert!(fs::read(&pdf_path).unwrap().starts_with(b"%PDF-"));
     let xml_rt = parse_musicxml_melody_roundtrip(&fs::read_to_string(&xml_path).unwrap()).unwrap();
     mel_v1.verify_external_roundtrip(&xml_rt).unwrap();
     let midi_rt = parse_midi_melody_roundtrip(&fs::read(&midi_path).unwrap()).unwrap();
     assert_eq!(midi_rt.ppq, 480);
-    mel_v1.verify_external_roundtrip(&midi_rt.melody_notes).unwrap();
+    mel_v1
+        .verify_external_roundtrip(&midi_rt.melody_notes)
+        .unwrap();
     let back_hdr = inspect_wav_header(&fs::read(&backing_path).unwrap()).unwrap();
-    assert_eq!((back_hdr.sample_rate, back_hdr.bits_per_sample, back_hdr.channels), (48_000, 24, 2));
+    assert_eq!(
+        (
+            back_hdr.sample_rate,
+            back_hdr.bits_per_sample,
+            back_hdr.channels
+        ),
+        (48_000, 24, 2)
+    );
 }
 
 /// A07 + T-U01 + T-U02 + T-U03: Playing multilingual project -> hide note names -> fix 6th note ->
@@ -160,7 +190,7 @@ fn e2e_a01_to_a05_full_creation_pipeline() {
 fn e2e_a07_tu01_tu02_tu03_multilingual_isolation_and_print_staff() {
     let tmp = TempDir::new().unwrap();
     let dd = DataDir::at(tmp.path().join("appdata")).unwrap();
-    let mut app = AppController::open(dd.clone(), vec!["ja-JP".into()]).unwrap();
+    let mut app = AppController::open(dd, vec!["ja-JP".into()]).unwrap();
     let pid = app.load_builtin_demo().unwrap();
 
     // T-U01: Verify all 7 locales have complete non-empty strings and unified brand `Humfolio`
@@ -216,7 +246,8 @@ fn e2e_a07_tu01_tu02_tu03_multilingual_isolation_and_print_staff() {
     // T-U03: Even while active view is PitchRoll with note names hidden, PDF export is ALWAYS 5-line Staff!
     assert_eq!(app.prefs().view, ScoreView::PitchRoll);
     let pdf_path = tmp.path().join("always_staff.pdf");
-    app.export_artifact(ExportFormat::Pdf, &pdf_path, None).unwrap();
+    app.export_artifact(ExportFormat::Pdf, &pdf_path, None)
+        .unwrap();
     assert!(fs::read(&pdf_path).unwrap().starts_with(b"%PDF-"));
 }
 
@@ -258,7 +289,9 @@ fn extended_desktop_workflows_webview_guard_and_privacy_diagnostics() {
     // 1. WebView navigation allowlist (`02 §9 / I-09`)
     assert!(is_allowed_local_webview_url("dioxus://index.html"));
     assert!(is_allowed_local_webview_url("about:blank"));
-    assert!(is_allowed_local_webview_url("data:image/svg+xml;base64,abc"));
+    assert!(is_allowed_local_webview_url(
+        "data:image/svg+xml;base64,abc"
+    ));
     assert!(!is_allowed_local_webview_url("https://example.com"));
     assert!(!is_allowed_local_webview_url("http://127.0.0.1:8080"));
     assert!(!is_allowed_local_webview_url("file:///etc/passwd"));
@@ -305,3 +338,141 @@ fn extended_desktop_workflows_webview_guard_and_privacy_diagnostics() {
     assert!(diag_json.contains("Humfolio"));
 }
 
+/// P1 desktop UX contracts: persistent backing track mixer (mute/gain + AUDIO_ALL_MUTED guard),
+/// single-bar alternative chord swap with exterior freeze, arrangement favorites, melody v1/v2 switch,
+/// note arrow stepping, and disk reopen round-trip.
+#[test]
+fn desktop_mixer_chord_swap_favorites_and_version_switching() {
+    let tmp = TempDir::new().unwrap();
+    let dd = DataDir::at(tmp.path().join("appdata")).unwrap();
+    let mut app = AppController::open(dd, vec!["en".into()]).unwrap();
+    let pid = app.load_builtin_demo().unwrap();
+
+    // Arrow stepping moves across notes cleanly
+    assert_eq!(app.session.selected_event_id.as_deref(), Some("n6"));
+    assert_eq!(app.select_adjacent_note(1).as_deref(), Some("n7"));
+    assert_eq!(app.select_adjacent_note(-1).as_deref(), Some("n6"));
+
+    // Lock v1 and arrange LightPop (Keyboard, Bass, Drums)
+    let (v1, arr1) = app.lock_and_arrange(Style::LightPop, 41).unwrap();
+    assert_eq!(v1.version_no(), 1);
+    assert_eq!(arr1.tracks.len(), 3);
+
+    // Real mixer gain adjustment (clamped -24..=+6 dB) and mute persistence
+    let bass_before = arr1
+        .tracks
+        .iter()
+        .find(|t| t.role == TrackRole::Bass)
+        .unwrap()
+        .gain_db;
+    let arr_gain = app.adjust_backing_track_gain(TrackRole::Bass, 2.0).unwrap();
+    let bass_after = arr_gain
+        .tracks
+        .iter()
+        .find(|t| t.role == TrackRole::Bass)
+        .unwrap()
+        .gain_db;
+    assert!((bass_after - (bass_before + 2.0)).abs() < 1e-4);
+
+    // Mute all 3 backing tracks -> WavBacking MUST reject with AUDIO_ALL_MUTED, MIDI MUST succeed (`I-05`)
+    app.toggle_backing_track_mute(TrackRole::Keyboard).unwrap();
+    app.toggle_backing_track_mute(TrackRole::Bass).unwrap();
+    app.toggle_backing_track_mute(TrackRole::Drums).unwrap();
+
+    let wav_path = tmp.path().join("muted_backing.wav");
+    assert_eq!(
+        app.export_artifact(ExportFormat::WavBacking, &wav_path, None)
+            .unwrap_err()
+            .code,
+        ErrorCode::AudioAllMuted
+    );
+    let midi_path = tmp.path().join("still_works.mid");
+    app.export_artifact(ExportFormat::Midi, &midi_path, None)
+        .unwrap();
+    let midi_rt = parse_midi_melody_roundtrip(&fs::read(&midi_path).unwrap()).unwrap();
+    v1.verify_external_roundtrip(&midi_rt.melody_notes).unwrap();
+
+    // Unmute Keyboard -> WavBacking works again
+    app.toggle_backing_track_mute(TrackRole::Keyboard).unwrap();
+    app.export_artifact(ExportFormat::WavBacking, &wav_path, None)
+        .unwrap();
+
+    // Alternative chord swap on Bar 2 changes Bar 2 only, freezes Bar 1 & Bar 3, preserves melody v1
+    let before_swap = app.current_snapshot().unwrap();
+    let active_before = before_swap
+        .arrangements
+        .iter()
+        .find(|a| Some(&a.arrangement_id) == before_swap.project.active_arrangement_id.as_ref())
+        .unwrap()
+        .clone();
+    let bar2_before = active_before.chords[1].chord;
+    let bar2_alt = active_before.chords[1].alternative.unwrap();
+    let bar1_events_before: Vec<_> = active_before.tracks[0]
+        .events
+        .iter()
+        .filter(|e| e.bar_index == 1)
+        .cloned()
+        .collect();
+
+    let swapped = app.swap_bar_chord(2).unwrap();
+    assert_eq!(swapped.chords[1].chord, bar2_alt);
+    assert_eq!(swapped.chords[1].alternative, Some(bar2_before));
+    assert_eq!(swapped.chords[0].chord, active_before.chords[0].chord);
+    let bar1_events_after: Vec<_> = swapped.tracks[0]
+        .events
+        .iter()
+        .filter(|e| e.bar_index == 1)
+        .cloned()
+        .collect();
+    assert_eq!(bar1_events_before, bar1_events_after);
+
+    // Pinned bar rejects chord swap
+    app.toggle_pin_bar(2);
+    assert_eq!(
+        app.swap_bar_chord(2).unwrap_err().code,
+        ErrorCode::InvalidTransition
+    );
+
+    // Favorite arrangement, fork v1 -> edit -> lock v2 -> switch back to v1 and save/reopen
+    let fav = app.toggle_active_arrangement_favorite().unwrap();
+    assert!(fav.favorited);
+
+    app.fork_draft_from_active().unwrap();
+    app.apply_edit(EditOp::ShiftPitch {
+        event_id: "n6".into(),
+        semitones: -1,
+    })
+    .unwrap();
+    let (v2, _) = app.lock_and_arrange(Style::PianoBallad, 77).unwrap();
+    assert_eq!(v2.version_no(), 2);
+    assert_eq!(v2.notes()[5].pitch, 67);
+
+    // Switch back to v1 -> melody v1 still has original pitch 68 (`I-01`)
+    app.select_melody_version(v1.melody_id()).unwrap();
+    app.select_arrangement(&fav.arrangement_id).unwrap();
+    app.service_mut()
+        .save_project(&pid, "Mixer & Versions")
+        .unwrap();
+    drop(app);
+
+    let dd2 = DataDir::at(tmp.path().join("appdata")).unwrap();
+    let mut reopened = AppController::open(dd2, vec!["en".into()]).unwrap();
+    let snap = reopened.open_saved_project(&pid).unwrap();
+    assert_eq!(snap.melodies.len(), 2);
+    assert_eq!(snap.melodies[0].notes()[5].pitch, 68);
+    assert_eq!(snap.melodies[1].notes()[5].pitch, 67);
+    let fav_reopened = snap
+        .arrangements
+        .iter()
+        .find(|a| a.arrangement_id == fav.arrangement_id)
+        .unwrap();
+    assert!(fav_reopened.favorited);
+    assert!(
+        fav_reopened
+            .tracks
+            .iter()
+            .find(|t| t.role == TrackRole::Drums)
+            .unwrap()
+            .muted
+    );
+}
