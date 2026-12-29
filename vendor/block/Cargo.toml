@@ -1,0 +1,25 @@
+# Vendored unmodified crate block 0.1.6 (MIT, https://github.com/SSheldon/rust-block)
+# with a minimal local patch in src/lib.rs: `Class` is a zero-sized struct
+# rather than an empty enum, so the `_NSConcreteStackBlock` static no longer
+# triggers the `uninhabited_static` future-incompatibility lint, and bare
+# `extern` items spell out `extern "C"`.
+[package]
+name = "block"
+version = "0.1.6"
+authors = ["Steven Sheldon"]
+
+description = "Rust interface for Apple's C language extension of blocks."
+keywords = ["blocks", "osx", "ios", "objective-c"]
+readme = "README.md"
+repository = "http://github.com/SSheldon/rust-block"
+documentation = "http://ssheldon.github.io/rust-objc/block/"
+license = "MIT"
+
+exclude = [
+  ".gitignore",
+  ".travis.yml",
+  "travis_install.sh",
+  "travis_test.sh",
+  "tests-ios/**",
+]
+

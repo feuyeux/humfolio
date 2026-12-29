@@ -62,6 +62,7 @@ fn sample_arrangement(project_id: &str, melody_id: &str) -> Arrangement {
         style: Style::LightPop,
         seed: 41,
         density: Default::default(),
+        harmony_flavor: Default::default(),
         lead_timbre: Default::default(),
         template_version: "1.0".into(),
         chords: vec![],
@@ -70,6 +71,7 @@ fn sample_arrangement(project_id: &str, melody_id: &str) -> Arrangement {
             track_id: "t_piano".into(),
             name: "Piano".into(),
             role: TrackRole::Piano,
+            timbre: None,
             gain_db: 0.0,
             muted: false,
             events: vec![TrackEvent {

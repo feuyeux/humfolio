@@ -33,7 +33,7 @@ pub(crate) struct AnalyzeJobRequest {
     pub clip_id: String,
     pub draft_id: String,
     pub prep: PreparedClip,
-    pub bpm: u16,
+    pub bpm: Option<u16>,
     pub meter: Meter,
     pub sensitivity: TranscriptionSensitivity,
 }
@@ -107,7 +107,8 @@ pub(crate) fn spawn_analyze_job(req: AnalyzeJobRequest) -> ActiveAsyncJob {
                 *g = 0.85;
             }
             let opts = QuantizeOptions {
-                override_bpm: Some(req.bpm),
+                override_bpm: req.bpm,
+                allow_sixteenth_grid: true,
                 override_meter: Some(req.meter),
                 ..Default::default()
             };

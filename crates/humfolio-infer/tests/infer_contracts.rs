@@ -342,3 +342,265 @@ fn os_subprocess_worker_transcribes_wav_and_handles_faults() {
     assert_eq!(spawn_err.code, ErrorCode::ModelUnavailable);
     assert_eq!(broken.restart_count(), 1);
 }
+
+/// Phase-continuous test input so a pitch change doesn't create a fake re-attack.
+fn transcribe_hum(contour: impl Fn(f64) -> (f64, f64, f64)) -> Vec<RawNote> {
+    let mut phase = 0.0;
+    let mut decoded = synth_melody_48k(&[], 5.);
+    for (i, x) in decoded.interleaved.iter_mut().enumerate() {
+        let t = i as f64 / SAMPLE_RATE as f64;
+        let (pitch, amplitude, harmonic) = contour(t);
+        phase +=
+            std::f64::consts::TAU * 440.0 * 2f64.powf((pitch - 69.) / 12.) / SAMPLE_RATE as f64;
+        *x = (amplitude * (phase.sin() + harmonic * (2. * phase).sin())) as f32;
+    }
+    let clip = prepare_clip_selection(
+        &decoded,
+        "p",
+        "c",
+        0,
+        decoded.frame_count,
+        OriginKind::Recorded,
+        0,
+    )
+    .unwrap();
+    LocalYinTranscriber
+        .transcribe(&clip, &ModelConfig::default(), &AtomicBool::new(false))
+        .unwrap()
+        .raw_notes
+}
+
+#[test]
+fn sustained_vibrato_and_a_scoop_do_not_create_extra_syllables() {
+    let notes = transcribe_hum(|t| {
+        let pitch =
+            57.12 + 0.77 * (t * std::f64::consts::TAU * 5.).sin() - 1.8 * (1. - t / 0.10).max(0.);
+        (pitch, 0.14, 0.3)
+    });
+    assert_eq!(notes.len(), 1, "{notes:?}");
+    assert_eq!(notes[0].midi_pitch, 57);
+    assert!(notes[0]
+        .doubt_reasons
+        .contains(&DoubtReason::SuspectedVibratoSplit));
+}
+
+#[test]
+fn keep_legato_semitones_fast_changes_and_same_pitch_attacks() {
+    let notes = transcribe_hum(|t| {
+        let pitch = if t < 1. {
+            54.
+        } else if t < 1.20 {
+            55.
+        } else if t < 1.42 {
+            58.
+        } else {
+            55.
+        };
+        let attack = ((t - 2.4).abs() / 0.10).clamp(0.08, 1.);
+        let pause = if (3.4..3.5).contains(&t) { 0. } else { 1. };
+        (pitch, 0.12 * attack * pause, 0.25)
+    });
+    assert_eq!(
+        notes.iter().map(|n| n.midi_pitch).collect::<Vec<_>>(),
+        [54, 55, 58, 55, 55, 55],
+        "{notes:?}"
+    );
+    for (note, t) in notes.iter().zip([0., 1., 1.20, 1.42, 2.4, 3.5]) {
+        assert!(
+            (note.start_frame as f64 / SAMPLE_RATE as f64 - t).abs() < 0.05,
+            "{note:?}"
+        );
+    }
+}
+
+#[test]
+fn quiet_voice_with_loud_second_harmonic_does_not_jump_an_octave() {
+    let notes = transcribe_hum(|_| (45., 0.00065, 3.5));
+    assert_eq!(notes.len(), 1);
+    assert_eq!(notes[0].midi_pitch, 45);
+}
+
+#[test]
+fn tempo_estimation_keeps_fast_attacks_in_time_and_respects_a_tapped_pulse() {
+    let raw = [0, 1000, 2000, 3000, 4000, 4200, 4400, 4600, 4800]
+        .into_iter()
+        .map(|ms: u64| RawNote {
+            event_id: format!("n{ms}"),
+            start_frame: ms * 48,
+            end_frame: (ms + 175) * 48,
+            midi_pitch: 57,
+            continuous_pitch: 57.,
+            pitch_curve_ref: None,
+            source: NoteSource::Model,
+            doubt_reasons: vec![],
+        })
+        .collect::<Vec<_>>();
+    let mut opts = QuantizeOptions {
+        allow_sixteenth_grid: true,
+        ..Default::default()
+    };
+    let auto = quantize_raw_notes("p", "d", "c", &raw, &opts).unwrap();
+    assert_eq!(auto.draft.bpm, 120);
+    for (note, raw) in auto.draft.notes.iter().zip(&raw) {
+        let actual = humfolio_core::steady_tick_to_sec(note.onset_tick, auto.draft.bpm);
+        assert!((actual - raw.start_frame as f64 / 48_000.).abs() < 0.075);
+    }
+    opts.tap_frames = vec![0, 48000, 96000, 144000];
+    let tapped = quantize_raw_notes("p", "d", "c", &raw, &opts).unwrap();
+    assert_eq!(tapped.draft.bpm, 60);
+}
+
+#[test]
+fn legato_glide_between_two_notes_splits_without_averaging() {
+    // 60 ms continuous vocal portamento from D3 (50) to C3 (48) must yield [50, 48], not a single averaged 49.
+    let notes = transcribe_hum(|t| {
+        if !(0.2..1.0).contains(&t) {
+            return (50.0, 0.0, 0.0);
+        }
+        let pitch = if t < 0.48 {
+            50.0
+        } else if t < 0.54 {
+            50.0 - 2.0 * (t - 0.48) / 0.06
+        } else {
+            48.0
+        };
+        (pitch, 0.14, 0.4)
+    });
+    assert_eq!(
+        notes.iter().map(|n| n.midi_pitch).collect::<Vec<_>>(),
+        [50, 48],
+        "{notes:?}"
+    );
+}
+
+#[test]
+fn repeated_same_pitch_hummed_syllables_with_moderate_dip_split() {
+    // 42% RMS dip between three hummed G3 syllables (realistic humming articulation without silence).
+    let notes = transcribe_hum(|t| {
+        if !(0.2..1.6).contains(&t) {
+            return (55.0, 0.0, 0.0);
+        }
+        let dip1 = 1.0 - 0.45 * (-((t - 0.65) / 0.035).powi(2)).exp();
+        let dip2 = 1.0 - 0.45 * (-((t - 1.10) / 0.035).powi(2)).exp();
+        (55.0, 0.15 * dip1 * dip2, 0.35)
+    });
+    assert_eq!(
+        notes.iter().map(|n| n.midi_pitch).collect::<Vec<_>>(),
+        [55, 55, 55],
+        "{notes:?}"
+    );
+}
+
+#[test]
+fn uniformly_detuned_humming_calibrates_global_tuning() {
+    // Entire 6-note melody hummed ~+47 cents sharp with ±6c natural jitter; global A4 calibration
+    // aligns every note cleanly instead of randomly straddling semitone boundaries.
+    let targets = [60.53, 62.42, 64.54, 65.45, 67.52, 64.46];
+    let notes = transcribe_hum(|t| {
+        let idx = ((t - 0.2) / 0.55).floor() as isize;
+        let local = (t - 0.2) - idx as f64 * 0.55;
+        if idx < 0 || idx as usize >= targets.len() || local > 0.45 {
+            return (60.0, 0.0, 0.0);
+        }
+        (targets[idx as usize], 0.14, 0.3)
+    });
+    assert_eq!(
+        notes.iter().map(|n| n.midi_pitch).collect::<Vec<_>>(),
+        [60, 62, 64, 65, 67, 64],
+        "{notes:?}"
+    );
+}
+
+#[test]
+fn deliberate_chromatic_accidental_is_preserved_not_autotuned() {
+    // Invariant I-03: an unmistakably sung G#4 (68.0) inside C major must NOT be forced to G4 (67).
+    let targets = [60.0, 62.0, 64.0, 65.0, 67.0, 68.0, 67.0, 64.0];
+    let notes = transcribe_hum(|t| {
+        let idx = ((t - 0.2) / 0.50).floor() as isize;
+        let local = (t - 0.2) - idx as f64 * 0.50;
+        if idx < 0 || idx as usize >= targets.len() || local > 0.40 {
+            return (60.0, 0.0, 0.0);
+        }
+        (targets[idx as usize], 0.14, 0.3)
+    });
+    assert_eq!(
+        notes.iter().map(|n| n.midi_pitch).collect::<Vec<_>>(),
+        [60, 62, 64, 65, 67, 68, 67, 64],
+        "{notes:?}"
+    );
+}
+
+#[test]
+fn mains_hum_and_background_noise_do_not_cause_octave_jumps() {
+    // Low male humming register (Bb2..G3) plus strong 50 Hz AC mains hum & light hiss.
+    let targets = [46.0, 48.0, 50.0, 53.0, 55.0];
+    let mut phase = 0.0;
+    let mut decoded = synth_melody_48k(&[], 5.0);
+    let mut rng: u64 = 0x5eed_cafe_1234_5678;
+    for (i, x) in decoded.interleaved.iter_mut().enumerate() {
+        let t = i as f64 / SAMPLE_RATE as f64;
+        let idx = ((t - 0.2) / 0.65).floor() as isize;
+        let local = (t - 0.2) - idx as f64 * 0.65;
+        let (pitch, amp) = if idx >= 0 && (idx as usize) < targets.len() && local <= 0.52 {
+            (targets[idx as usize], 0.14)
+        } else {
+            (46.0, 0.0)
+        };
+        phase +=
+            std::f64::consts::TAU * 440.0 * 2f64.powf((pitch - 69.) / 12.) / SAMPLE_RATE as f64;
+        let hum50 = 0.12 * (std::f64::consts::TAU * 50.0 * t).sin();
+        rng = rng
+            .wrapping_mul(6_364_136_223_846_793_005)
+            .wrapping_add(1_442_695_040_888_963_407);
+        let noise = ((rng >> 33) as f64 / u32::MAX as f64 - 0.5) * 0.008;
+        let voice = amp * (phase.sin() + 1.4 * (2.0 * phase).sin() + 0.5 * (3.0 * phase).sin());
+        *x = (voice + hum50 + noise) as f32;
+    }
+    let clip = prepare_clip_selection(
+        &decoded,
+        "p",
+        "c",
+        0,
+        decoded.frame_count,
+        OriginKind::Recorded,
+        0,
+    )
+    .unwrap();
+    let notes = LocalYinTranscriber
+        .transcribe(&clip, &ModelConfig::default(), &AtomicBool::new(false))
+        .unwrap()
+        .raw_notes;
+    assert_eq!(
+        notes.iter().map(|n| n.midi_pitch).collect::<Vec<_>>(),
+        [46, 48, 50, 53, 55],
+        "{notes:?}"
+    );
+    assert!(
+        notes
+            .iter()
+            .all(|n| !n.doubt_reasons.contains(&DoubtReason::OctaveJump)),
+        "unexpected octave jump doubt: {notes:?}"
+    );
+}
+
+#[test]
+fn breath_release_pitch_sag_does_not_create_phantom_trailing_note() {
+    // Sustained Bb2 (46) for 1.1 s ending in a quiet 100 ms breath fall-off (-1.2 st, 35% RMS)
+    // must remain a single Bb2 note rather than emitting a spurious A2 tail.
+    let notes = transcribe_hum(|t| {
+        if !(0.3..1.5).contains(&t) {
+            return (46.0, 0.0, 0.0);
+        }
+        if t < 1.38 {
+            (46.0, 0.14, 0.35)
+        } else {
+            let frac = (t - 1.38) / 0.12;
+            (46.0 - 1.3 * frac, 0.14 * (0.38 - 0.18 * frac), 0.35)
+        }
+    });
+    assert_eq!(
+        notes.iter().map(|n| n.midi_pitch).collect::<Vec<_>>(),
+        [46],
+        "{notes:?}"
+    );
+}

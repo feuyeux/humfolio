@@ -14,10 +14,13 @@
 )]
 
 pub mod arrange;
+pub(crate) mod arrange_patterns;
+pub(crate) mod arrange_rhythm;
 pub mod edit;
 pub mod error;
 pub mod i18n;
 pub mod model;
+pub mod orchestration;
 pub mod quantize;
 pub mod score_math;
 
@@ -30,6 +33,9 @@ pub use model::{
     ExportRecord, JobKind, JobRecord, JobState, KeyMode, KeySignature, LeadTimbre, Melody, Meter,
     NoteSource, OriginKind, PlaybackMode, Project, ProjectStatus, RawNote, ScoreNote, ScoreView,
     SourceClip, Style, TrackEvent, TrackRole, UiPreferences,
+};
+pub use orchestration::{
+    default_instrumentation_for_style, BackingTrackSpec, HarmonyFlavor, TrackTimbre,
 };
 pub use score_math::{
     build_measure_layout, merge_tied_fragments, split_note_at_bars, MeasureItem, ScoreFragment,

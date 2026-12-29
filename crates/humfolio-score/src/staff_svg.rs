@@ -315,6 +315,37 @@ pub fn render_pitch_roll_svg_with_playhead(
     height: usize,
     playhead_tick: Option<u64>,
 ) -> String {
+    render_pitch_roll_selection(
+        notes,
+        meter,
+        pickup_ticks,
+        key_sig,
+        show_note_names,
+        |id| selected_event_id == Some(id),
+        visible_tick_range,
+        width,
+        height,
+        playhead_tick,
+    )
+}
+
+/// Draw a single note or a contiguous editor selection using the same geometry.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "matches the existing pitch roll view and playhead parameters"
+)]
+pub fn render_pitch_roll_selection(
+    notes: &[ScoreNote],
+    meter: Meter,
+    pickup_ticks: u64,
+    key_sig: KeySignature,
+    show_note_names: bool,
+    selected: impl Fn(&str) -> bool,
+    visible_tick_range: (u64, u64),
+    width: usize,
+    height: usize,
+    playhead_tick: Option<u64>,
+) -> String {
     let (v_start, v_end) = visible_tick_range;
     let span = v_end.saturating_sub(v_start).max(meter.bar_ticks()) as f64;
     let min_p = notes
@@ -370,7 +401,7 @@ pub fn render_pitch_roll_svg_with_playhead(
         let x1 = (((n_end.min(v_end)).saturating_sub(v_start)) as f64 / span) * (width as f64);
         let bw = (x1 - x0).max(8.0); // expanded minimum hit width (`03 §2.1`)
         let y = 12.0 + f64::from(max_p.saturating_sub(n.pitch)) * row_h;
-        let is_selected = selected_event_id == Some(n.event_id.as_str());
+        let is_selected = selected(&n.event_id);
         let has_doubt = !n.doubt_reasons.is_empty() && !n.confirmed_doubt;
         let fill = if is_selected {
             "#6d28d9" // purple selected (`03 §2.1`)

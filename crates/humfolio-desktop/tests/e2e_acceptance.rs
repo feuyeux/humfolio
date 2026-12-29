@@ -852,3 +852,228 @@ fn guided_song_flow_keeps_preview_and_export_in_sync() {
         .iter()
         .any(|m| m.version_no() == 2 && m.notes()[5].pitch == 67));
 }
+
+#[test]
+fn pitch_roll_range_merge_keeps_source_selection_and_undo_history() {
+    let tmp = TempDir::new().unwrap();
+    let mut app =
+        AppController::open(DataDir::at(tmp.path().join("appdata")).unwrap(), vec![]).unwrap();
+    app.load_builtin_demo().unwrap();
+    app.switch_view(ScoreView::PitchRoll);
+    let before = app.current_snapshot().unwrap().drafts[0].notes.clone();
+    let range = (0, 15_360);
+    // Backward Shift-click across n10 and n9 must follow time, not ID sort order.
+    app.select_score_note(4900. / 15360., range).unwrap();
+    app.handle_score_pointer_click(3400. / 15360., 0.5, range)
+        .unwrap();
+    assert_eq!(app.multi_selected_ids.len(), 3);
+    assert_eq!(
+        app.render_current_score_svg(range)
+            .matches("#6d28d9")
+            .count(),
+        3
+    );
+    assert_eq!(app.current_snapshot().unwrap().drafts[0].notes, before);
+    app.apply_edit(EditOp::BatchMergeNotes {
+        event_ids: app.multi_selected_ids.iter().cloned().collect(),
+    })
+    .unwrap();
+    let after = app.current_snapshot().unwrap().drafts[0].notes.clone();
+    assert_eq!(app.session.selected_event_id.as_deref(), Some("n8"));
+    assert_eq!(app.multi_selected_ids.len(), 1);
+    assert_eq!(after.len(), before.len() - 2);
+    assert_eq!(after[7].pitch, before[7].pitch);
+    assert_eq!(after[7].end_tick(), before[9].end_tick());
+    assert_eq!(
+        after[7].source_frame_range,
+        Some((
+            before[7].source_frame_range.unwrap().0,
+            before[9].source_frame_range.unwrap().1
+        ))
+    );
+    assert_eq!(after[7].source_event_ids.len(), 3);
+    assert_eq!(after[8..], before[10..]);
+    app.apply_edit(EditOp::Undo).unwrap();
+    assert_eq!(app.current_snapshot().unwrap().drafts[0].notes, before);
+    app.apply_edit(EditOp::Redo).unwrap();
+    assert_eq!(app.current_snapshot().unwrap().drafts[0].notes, after);
+    app.apply_edit(EditOp::BatchMergeNotes {
+        event_ids: vec!["n8".into(), "n11".into()],
+    })
+    .unwrap();
+    assert_eq!(app.session.selected_event_id.as_deref(), Some("n8"));
+}
+
+#[test]
+fn free_orchestration_timbres_direct_chords_and_distinct_variations() {
+    use humfolio_core::{ChordQuality, ChordSymbol, HarmonyFlavor, TrackTimbre};
+
+    let tmp = TempDir::new().unwrap();
+    let dd = DataDir::at(tmp.path().join("appdata")).unwrap();
+    let mut app = AppController::open(dd, vec!["zh-Hans".into()]).unwrap();
+    let pid = app.load_builtin_demo().unwrap();
+
+    // 1. Pre-generation custom instrumentation: start from PianoBallad, freely add Guitar + Pad + Pluck + Drums
+    app.select_style_preset(Style::PianoBallad, 10).unwrap();
+    app.toggle_backing_instrument(TrackRole::Guitar).unwrap();
+    app.toggle_backing_instrument(TrackRole::Pad).unwrap();
+    app.toggle_backing_instrument(TrackRole::Pluck).unwrap();
+    app.toggle_backing_instrument(TrackRole::Drums).unwrap();
+    app.set_backing_track_timbre(TrackRole::Guitar, TrackTimbre::NylonGuitar)
+        .unwrap();
+    app.set_backing_track_timbre(TrackRole::Drums, TrackTimbre::SoftBrushKit)
+        .unwrap();
+    app.set_harmony_flavor(HarmonyFlavor::JazzRich, 10).unwrap();
+
+    let arr0 = app.generate_song(Style::PianoBallad, 101).unwrap();
+    let roles0: Vec<TrackRole> = arr0.tracks.iter().map(|t| t.role).collect();
+    assert_eq!(
+        roles0,
+        vec![
+            TrackRole::Piano,
+            TrackRole::Guitar,
+            TrackRole::Pad,
+            TrackRole::Pluck,
+            TrackRole::Drums
+        ]
+    );
+    assert_eq!(
+        arr0.tracks
+            .iter()
+            .find(|t| t.role == TrackRole::Guitar)
+            .unwrap()
+            .effective_timbre(),
+        TrackTimbre::NylonGuitar
+    );
+    assert_eq!(arr0.harmony_flavor, HarmonyFlavor::JazzRich);
+
+    // 2. "New variation" (regenerate_arrangement) MUST produce audibly & structurally distinct arrangements
+    // across EVERY style (fixing the bug where LightPop / WarmStrings / etc. stayed identical)
+    let snapshot_sig = |a: &humfolio_core::Arrangement| {
+        let chords: Vec<_> = a.chords.iter().map(|c| c.chord).collect();
+        let notes: Vec<Vec<_>> = a
+            .tracks
+            .iter()
+            .map(|t| {
+                t.events
+                    .iter()
+                    .map(|e| (e.bar_index, e.pitch, e.onset_tick, e.duration_tick))
+                    .collect()
+            })
+            .collect();
+        (chords, notes)
+    };
+    let sig0 = snapshot_sig(&arr0);
+    let arr1 = app.regenerate_arrangement(102).unwrap();
+    assert_ne!(
+        sig0,
+        snapshot_sig(&arr1),
+        "variation must actually change chords or patterns, not just velocity"
+    );
+    // Custom instrumentation stays preserved across variations!
+    assert_eq!(arr1.tracks.len(), 5);
+    assert_eq!(app.variation_counter, 2);
+
+    // Verify "New variation" produces genuine differences on LightPop and WarmStrings too
+    for st in Style::ALL {
+        let base = app.switch_arrange_style(st, 500).unwrap();
+        let next = app.regenerate_arrangement(501).unwrap();
+        assert_ne!(
+            snapshot_sig(&base),
+            snapshot_sig(&next),
+            "regenerate_arrangement had no audible/structural effect for {st:?}"
+        );
+    }
+
+    // 3. Live post-generation instrument toggle preserves exact chords
+    let snap_before = app.current_snapshot().unwrap();
+    let active_arr_id = snap_before
+        .project
+        .active_arrangement_id
+        .as_deref()
+        .unwrap();
+    let chords_before: Vec<_> = snap_before
+        .arrangements
+        .iter()
+        .find(|a| a.arrangement_id == active_arr_id)
+        .unwrap()
+        .chords
+        .iter()
+        .map(|c| c.chord)
+        .collect();
+    let added = app
+        .toggle_backing_instrument(TrackRole::Drums)
+        .unwrap()
+        .unwrap();
+    assert!(added.tracks.iter().any(|t| t.role == TrackRole::Drums));
+    let chords_after: Vec<_> = added.chords.iter().map(|c| c.chord).collect();
+    assert_eq!(chords_before, chords_after);
+
+    // Live timbre switch + solo/unsolo
+    let switched = app
+        .set_backing_track_timbre(TrackRole::Strings, TrackTimbre::PizzicatoStrings)
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        switched
+            .tracks
+            .iter()
+            .find(|t| t.role == TrackRole::Strings)
+            .unwrap()
+            .effective_timbre(),
+        TrackTimbre::PizzicatoStrings
+    );
+    let soloed = app.toggle_backing_track_solo(TrackRole::Strings).unwrap();
+    assert!(soloed
+        .tracks
+        .iter()
+        .all(|t| (t.role == TrackRole::Strings) != t.muted));
+    let unsoloed = app.toggle_backing_track_solo(TrackRole::Strings).unwrap();
+    assert!(unsoloed.tracks.iter().all(|t| !t.muted));
+
+    // 4. Direct bar chord picking changes ONLY target bar and freezes exterior bars verbatim
+    let custom_chord = ChordSymbol::new(9, ChordQuality::Minor7); // Am7
+    let bar1_before: Vec<_> = unsoloed.tracks[0]
+        .events
+        .iter()
+        .filter(|e| e.bar_index == 1)
+        .cloned()
+        .collect();
+    let edited = app.set_bar_chord(3, custom_chord).unwrap();
+    assert_eq!(edited.chords[2].chord, custom_chord);
+    let bar1_after: Vec<_> = edited.tracks[0]
+        .events
+        .iter()
+        .filter(|e| e.bar_index == 1)
+        .cloned()
+        .collect();
+    assert_eq!(bar1_before, bar1_after);
+
+    // 5. Pinning all bars returns explicit error instead of silent no-op
+    for b in 1..=(edited.chords.len() as u32) {
+        app.toggle_pin_bar(b);
+    }
+    assert_eq!(
+        app.regenerate_arrangement(777).unwrap_err().code,
+        ErrorCode::InvalidTransition
+    );
+
+    // 6. Render WAV + MIDI and verify persistence across reopen
+    let wav_path = tmp.path().join("custom_band.wav");
+    app.export_artifact(ExportFormat::WavSong, &wav_path, None)
+        .unwrap();
+    assert!(inspect_wav_header(&fs::read(&wav_path).unwrap()).is_ok());
+    app.service_mut()
+        .save_project(&pid, "Custom Band Song")
+        .unwrap();
+    drop(app);
+
+    let dd2 = DataDir::at(tmp.path().join("appdata")).unwrap();
+    let mut reopened = AppController::open(dd2, vec!["zh-Hans".into()]).unwrap();
+    reopened.open_saved_project(&pid).unwrap();
+    let restored_specs = reopened.effective_instrumentation();
+    assert!(restored_specs
+        .iter()
+        .any(|s| s.role == TrackRole::Strings && s.timbre == TrackTimbre::PizzicatoStrings));
+    assert!(restored_specs.iter().any(|s| s.role == TrackRole::Drums));
+}

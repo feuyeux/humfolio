@@ -77,3 +77,10 @@ large_futures = "warn"
 fn_params_excessive_bools = "deny"
 dbg_macro = "deny"
 todo = "warn"
+
+# `block 0.1.6` (transitive via cocoa <- dioxus-desktop) declares an
+# uninhabited static that future rustc rejects, and has no newer release.
+# Use the locally patched copy in `vendor/block` to silence the
+# `uninhabited_static` future-incompatibility warning.
+[patch.crates-io]
+block = { path = "vendor/block" }

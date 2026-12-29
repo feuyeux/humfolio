@@ -64,6 +64,8 @@ pub fn export_musicxml(
                     ChordQuality::Major => "major",
                     ChordQuality::Minor => "minor",
                     ChordQuality::Diminished => "diminished",
+                    ChordQuality::Sus2 => "suspended-second",
+                    ChordQuality::Sus4 => "suspended-fourth",
                     ChordQuality::Major7 => "major-seventh",
                     ChordQuality::Minor7 => "minor-seventh",
                     ChordQuality::Dominant7 => "dominant",

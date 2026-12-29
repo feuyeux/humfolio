@@ -6,6 +6,7 @@
 //! 7-language unified brand (`Humfolio`), CPAL audio playback/recording, keyboard shortcuts,
 //! and native file dialogs.
 
+mod arrange_labels;
 mod arrange_view;
 mod arrange_viz;
 mod brand;
@@ -265,6 +266,7 @@ fn App() -> Element {
             rec_live_peaks: rec_peaks,
             waveform_source_label: c.waveform_source_label.clone(),
             preroll_enabled: c.preroll_enabled,
+            tempo_tapped: c.tap_timestamps_ms.len() >= 4,
             selected_input_device: c.selected_input_device.clone(),
             input_devices: c.input_devices.clone(),
             bpm: if c.step == StepPage::Record {
@@ -295,6 +297,14 @@ fn App() -> Element {
             selected_bar: c.selected_bar,
             active_style: c.active_style,
             arrange_density: c.arrange_density,
+            harmony_flavor: c.harmony_flavor,
+            selected_instrumentation: c.effective_instrumentation(),
+            variation_counter: c.variation_counter,
+            chord_palette: if c.step == StepPage::Arrange {
+                c.chord_palette_for_active()
+            } else {
+                Vec::new()
+            },
             lead_timbre: c.lead_timbre,
             transcription_sensitivity: c.transcription_sensitivity,
             sf2_label: c.active_sf2_label.clone(),

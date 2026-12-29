@@ -76,9 +76,13 @@ pub fn export_midi(
         .iter()
         .map(|n| (n.onset_tick, n.duration_tick, n.pitch, 92))
         .collect();
+    let lead_prog = arrangement.map_or(TrackRole::MelodyGuide.gm_program(), |a| {
+        a.lead_timbre.gm_program()
+    });
     tracks.push(build_note_track(
         &melody_name,
         TrackRole::MelodyGuide,
+        lead_prog,
         &mel_events,
     ));
 
@@ -95,7 +99,12 @@ pub fn export_midi(
                 .iter()
                 .map(|e| (e.onset_tick, e.duration_tick, e.pitch, e.velocity))
                 .collect();
-            tracks.push(build_note_track(name_bytes, tr.role, &evs));
+            tracks.push(build_note_track(
+                name_bytes,
+                tr.role,
+                tr.effective_gm_program(),
+                &evs,
+            ));
         }
     }
 
@@ -114,6 +123,7 @@ pub fn export_midi(
 fn build_note_track<'a>(
     name: &'a [u8],
     role: TrackRole,
+    gm_program: u8,
     notes: &[(u64, u64, u8, u8)],
 ) -> Track<'a> {
     let ch = u4::new(role.midi_channel());
@@ -127,7 +137,7 @@ fn build_note_track<'a>(
             kind: TrackEventKind::Midi {
                 channel: ch,
                 message: MidiMessage::ProgramChange {
-                    program: u7::new(role.gm_program()),
+                    program: u7::new(gm_program.min(127)),
                 },
             },
         });

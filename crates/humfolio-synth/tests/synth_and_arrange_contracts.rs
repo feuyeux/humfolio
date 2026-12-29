@@ -215,6 +215,7 @@ fn t_s02_pure_backing_bus_isolation_and_all_muted_guard() {
         track_id: "bad_guide".into(),
         name: "Injected Guide".into(),
         role: TrackRole::MelodyGuide,
+        timbre: None,
         gain_db: 0.0,
         muted: false,
         events: vec![TrackEvent {
@@ -384,4 +385,67 @@ fn t_p01_realtime_spsc_callback_budget_and_transport_clock() {
         clock.state(),
         TransportState::AbComparing { phase: 2, .. }
     ));
+}
+
+/// Verify all 8 backing roles, all 23 TrackTimbres, and all 8 LeadTimbres render cleanly without silence or NaN.
+#[test]
+fn all_backing_roles_timbres_and_lead_voices_render_cleanly() {
+    use humfolio_core::arrange::{generate_arrangement_with_options, ArrangeOptions};
+    use humfolio_core::{BackingTrackSpec, HarmonyFlavor, LeadTimbre, TrackTimbre};
+    use humfolio_synth::{render_arrangement_offline_with_lead, render_melody_only_offline};
+
+    let mel = sample_8bar_melody();
+    for lt in LeadTimbre::ALL {
+        let out = render_melody_only_offline(&mel, PlaybackMode::SteadyTempo, None, lt, None, None)
+            .unwrap();
+        assert!(out.peak_abs > 0.01 && out.peak_abs <= 0.99);
+        assert!(out.stereo_interleaved.iter().all(|s| s.is_finite()));
+    }
+
+    for role in TrackRole::ALL_BACKING {
+        for &timbre in TrackTimbre::options_for_role(role) {
+            let arr = generate_arrangement_with_options(
+                &mel,
+                &ArrangeParams {
+                    arrangement_id: format!("a_{}", timbre.code()),
+                    style: Style::LightPop,
+                    seed: 17,
+                    fixed_bars: vec![],
+                    target_bars: vec![],
+                    parent: None,
+                    created_at: 1,
+                },
+                &ArrangeOptions {
+                    density: humfolio_core::ArrangeDensity::Balanced,
+                    harmony_flavor: HarmonyFlavor::PopColor,
+                    instrumentation: Some(vec![BackingTrackSpec::new(role, timbre)]),
+                },
+            )
+            .unwrap();
+            assert_eq!(arr.tracks.len(), 1);
+            assert!(
+                !arr.tracks[0].events.is_empty(),
+                "{timbre:?} produced empty track"
+            );
+            let rendered = render_arrangement_offline_with_lead(
+                &mel,
+                &arr,
+                PlaybackMode::SteadyTempo,
+                MixBusMode::PureBacking,
+                None,
+                None,
+                1,
+                None,
+                None,
+                LeadTimbre::Piano,
+            )
+            .unwrap();
+            assert!(
+                rendered.peak_abs > 0.005 && rendered.peak_abs <= 0.99,
+                "{timbre:?} had unexpected peak {}",
+                rendered.peak_abs
+            );
+            assert!(rendered.stereo_interleaved.iter().all(|s| s.is_finite()));
+        }
+    }
 }

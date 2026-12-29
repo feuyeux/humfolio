@@ -9,6 +9,7 @@
     reason = "Desktop rendering and waveform arithmetic uses bounded non-negative frame counts and validated tempo ranges."
 )]
 
+pub mod arrange_ops;
 pub mod async_job;
 pub mod export;
 pub mod interactions;

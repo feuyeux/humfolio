@@ -14,7 +14,7 @@ use humfolio_core::{Locale, Meter};
 use humfolio_desktop::{AppController, RecordingFeedback, StepPage};
 use humfolio_infer::TranscriptionSensitivity;
 
-use crate::views::{icon, playback, report, UiSnapshot};
+use crate::views::{icon, microphone_help, playback, report, UiSnapshot};
 use humfolio_audio::AuditionSource;
 
 pub fn render_record_step(
@@ -36,9 +36,10 @@ pub fn render_record_step(
         &ui.waveform_peaks
     };
     let total = ui.total_dur_sec.max(0.01);
-    let missing = ui.rec_wall_sec > 1.5 && (ui.rec_sec < 0.05 || ui.rec_peak_rms < 0.002);
+    let missing = ui.rec_wall_sec > 1.5 && (ui.rec_sec == 0.0 || ui.rec_peak_rms == 0.0);
     let quiet = matches!(ui.rec_feedback, RecordingFeedback::CapturedSilent { .. });
-    let level = (ui.rec_rms * 400.).clamp(0., 100.);
+    // Show quiet input on a logarithmic scale from -80 dBFS to full scale.
+    let level = (100. + 25. * ui.rec_rms.max(0.0001).log10()).clamp(0., 100.);
     let remaining = (5. - ui.rec_sec).max(0.);
     let can_resume = ui.has_vocal_clip;
     let arranged = ui.active_melody_id.is_some();
@@ -63,7 +64,9 @@ pub fn render_record_step(
                         if is_zh {"麦克风已断开，请检查设备。"} else {"Microphone disconnected."}
                         if let Some(ref error) = ui.rec_stream_error { " {error}" }
                     } else if missing {
-                        if is_zh {"没听到声音，请检查麦克风或输入权限。"} else {"Check your microphone and input permissions."}
+                        {microphone_help(locale)}
+                    } else if ui.rec_wall_sec > 1.5 && ui.rec_peak_rms < 0.003 {
+                        if is_zh {"声音很轻，请靠近麦克风。"} else {"Input is very quiet. Move closer to the microphone."}
                     } else if remaining > 0. {
                         if is_zh {"再哼 {remaining:.1} 秒就可以生成旋律"} else {"Hum for {remaining:.1} more seconds"}
                     } else if is_zh {"唱完后，点击结束录音"} else {"Stop when you’re done"}
@@ -211,7 +214,14 @@ pub fn render_record_step(
                     }
                     div { class: "controls",
                         button { onclick: move |_| { ctrl.write().tap_tempo(now_millis()); },
-                            if is_zh {"点按测速 · {ui.bpm} BPM"} else {"Tap · {ui.bpm} BPM"}
+                            if ui.tempo_tapped || ui.preroll_enabled {
+                                if is_zh {"点按测速 · {ui.bpm} BPM"} else {"Tap · {ui.bpm} BPM"}
+                            } else if is_zh {"自动测速 · 点按 4 次指定"} else {"Auto tempo · Tap 4 times to set"}
+                        }
+                        if ui.tempo_tapped && !ui.preroll_enabled {
+                            button { class: "plain", onclick: move |_| ctrl.write().tap_timestamps_ms.clear(),
+                                if is_zh {"恢复自动"} else {"Use auto tempo"}
+                            }
                         }
                         button { onclick: move |_| ctrl.write().selected_meter=if cur_meter==Meter::FourFour {Meter::ThreeFour} else {Meter::FourFour},
                             "{cur_meter.beats_per_bar()}/4"

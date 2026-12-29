@@ -11,22 +11,21 @@ use std::sync::Arc;
 
 use humfolio_audio::{
     list_input_devices, list_output_devices, render_preroll_click_48k, AudioDeviceInfo,
-    AudioPlayer, AudioRecorder, AuditionSource, TransportClock,
+    AudioPlayer, AudioRecorder, AuditionSource, RecordedTake, TransportClock,
 };
 use humfolio_core::{
-    resolve_locale, ArrangeDensity, Arrangement, Draft, EditorSession, ErrorCode, HumfolioError,
-    LeadTimbre, Locale, Melody, MessageCatalog, Meter, PlaybackMode, Project, Result, ScoreNote,
-    ScoreView, Style, UiPreferences, SAMPLE_RATE,
+    resolve_locale, ArrangeDensity, Arrangement, BackingTrackSpec, Draft, EditorSession, ErrorCode,
+    HarmonyFlavor, HumfolioError, LeadTimbre, Locale, Melody, MessageCatalog, Meter, PlaybackMode,
+    Project, Result, ScoreView, Style, UiPreferences, SAMPLE_RATE,
 };
 use humfolio_infer::{
     LocalYinTranscriber, SubprocessWorkerClient, TranscriptionSensitivity, WorkerSupervisor,
 };
 use humfolio_media::{build_waveform_summary, DecodedAudio, PreparedClip, WaveformSummary};
 use humfolio_project::{DataDir, ProjectService, ProjectSnapshot};
-use humfolio_score::{render_pitch_roll_svg_with_playhead, render_staff_svg};
+use humfolio_score::{render_pitch_roll_selection, render_staff_svg};
 use humfolio_synth::{
-    render_arrangement_offline, render_arrangement_offline_with_lead, render_melody_only_offline,
-    MixBusMode, Sf2Bank,
+    render_arrangement_offline_with_lead, render_melody_only_offline, MixBusMode, Sf2Bank,
 };
 use serde::{Deserialize, Serialize};
 
@@ -109,6 +108,9 @@ pub struct AppController {
     pub playback_mode: PlaybackMode,
     pub active_style: Style,
     pub arrange_density: ArrangeDensity,
+    pub harmony_flavor: HarmonyFlavor,
+    pub custom_instrumentation: Option<Vec<BackingTrackSpec>>,
+    pub variation_counter: u32,
     pub lead_timbre: LeadTimbre,
     pub transcription_sensitivity: TranscriptionSensitivity,
     pub(crate) active_sf2: Option<Arc<Sf2Bank>>,
@@ -157,6 +159,9 @@ impl AppController {
             playback_mode: PlaybackMode::SteadyTempo,
             active_style: Style::PianoBallad,
             arrange_density: ArrangeDensity::Balanced,
+            harmony_flavor: HarmonyFlavor::PopColor,
+            custom_instrumentation: None,
+            variation_counter: 1,
             lead_timbre: LeadTimbre::Piano,
             transcription_sensitivity: TranscriptionSensitivity::Balanced,
             active_sf2,
@@ -400,16 +405,25 @@ impl AppController {
         let rec = self.recorder.take().ok_or_else(|| {
             HumfolioError::new(ErrorCode::InvalidTransition, "not currently recording")
         })?;
-        let take = rec.stop_and_take();
+        self.accept_recording(rec.stop_and_take())
+    }
+
+    fn accept_recording(&mut self, take: RecordedTake) -> Result<f64> {
         let dur_sec = take.frame_count as f64 / SAMPLE_RATE as f64;
-        if take.frame_count == 0 {
+        // Core Audio can deliver zero-filled buffers when microphone access is blocked.
+        // Reject digital silence before detaching the previous take, but keep quiet audio.
+        if take.frame_count == 0 || take.peak_rms == 0.0 {
             self.recording_feedback = RecordingFeedback::CaptureEmpty {
                 device_name: take.device_name,
                 stream_error: take.stream_error,
             };
             let err = HumfolioError::new(
-                ErrorCode::MicDenied,
-                "no audio frames captured (0.0s); check microphone permission or input device",
+                if take.stream_interrupted {
+                    ErrorCode::DeviceLost
+                } else {
+                    ErrorCode::MicDenied
+                },
+                "No microphone signal. Check the input device and microphone permissions.",
             );
             self.record_error(&err);
             return Err(err);
@@ -759,6 +773,7 @@ impl AppController {
                         style: self.active_style,
                         seed: 1,
                         density: Default::default(),
+                        harmony_flavor: Default::default(),
                         lead_timbre: Default::default(),
                         template_version: "1.0.0".into(),
                         chords: vec![],
@@ -789,7 +804,7 @@ impl AppController {
         Ok(())
     }
 
-    /// Play short A/B comparison (original vocal -> 220 ms gap -> piano) for `event_id` (`02 §7.5`).
+    /// Compare the selected note or contiguous range with its original vocal segment.
     pub fn play_ab_compare_for_selected(&mut self) -> Result<()> {
         self.stop_audio();
         let snap = self.current_snapshot()?;
@@ -804,90 +819,80 @@ impl AppController {
             .iter()
             .find(|d| d.draft_id == did)
             .ok_or_else(|| HumfolioError::new(ErrorCode::InvalidTransition, "draft missing"))?;
-        let target_id = self
-            .session
-            .selected_event_id
-            .clone()
-            .or_else(|| draft.notes.first().map(|n| n.event_id.clone()))
-            .ok_or_else(|| HumfolioError::new(ErrorCode::InvalidTransition, "no note selected"))?;
-        let note = draft
-            .notes
-            .iter()
-            .find(|n| n.event_id == target_id)
-            .ok_or_else(|| {
-                HumfolioError::new(ErrorCode::InvalidTransition, "selected note missing")
-            })?;
-
-        let end_tick = draft
+        let mut excerpt = self.comparison_draft(draft);
+        let Some(first) = excerpt.notes.first() else {
+            return Err(HumfolioError::new(
+                ErrorCode::InvalidTransition,
+                "no note selected",
+            ));
+        };
+        let target_id = first.event_id.clone();
+        let start = first.onset_tick;
+        let end = excerpt
             .notes
             .last()
-            .map_or(1920, |n| n.onset_tick + n.duration_tick);
-        self.clock
-            .start_ab_compare(target_id, note.onset_tick, note.duration_tick, end_tick);
-        self.session.ab_comparing = true;
-        self.session.playing = false;
+            .and_then(|n| n.end_tick())
+            .unwrap_or(start);
+        let mut sources = excerpt
+            .notes
+            .iter()
+            .filter_map(|note| note.source_frame_range);
+        let (lo, hi) = sources
+            .next()
+            .map(|first| sources.fold(first, |(a, b), (c, d)| (a.min(c), b.max(d))))
+            .ok_or_else(|| {
+                HumfolioError::new(ErrorCode::ClipRange, "No original audio for inserted notes")
+            })?;
+        let prep = self
+            .active_prepared_clip
+            .as_ref()
+            .ok_or_else(|| HumfolioError::new(ErrorCode::ClipRange, "no vocal clip loaded"))?;
+        let channels = usize::from(prep.source_clip.channels.max(1));
+        let frames = prep.clip_pcm_48k.len() / channels;
+        let pad = (SAMPLE_RATE * 60 / u64::from(draft.bpm.max(50))) as usize;
+        let lo = (lo as usize).saturating_sub(pad).min(frames);
+        let hi = (hi as usize).saturating_add(pad).min(frames);
+        let vocal_seg = &prep.clip_pcm_48k[lo * channels..hi * channels];
 
-        let vocal_seg = if let Some(prep) = self.active_prepared_clip.as_ref() {
-            let (s_f, e_f) = note.source_frame_range.unwrap_or((0, SAMPLE_RATE));
-            let pad = (SAMPLE_RATE * 60 / u64::from(draft.bpm.max(50))) as usize;
-            let ch = usize::from(prep.source_clip.channels.max(1));
-            let total_f = prep.clip_pcm_48k.len() / ch;
-            let lo = (s_f as usize).saturating_sub(pad).min(total_f);
-            let hi = (e_f as usize + pad).min(total_f);
-            prep.clip_pcm_48k[lo * ch..hi * ch].to_vec()
-        } else {
-            vec![0.0f32; SAMPLE_RATE as usize / 2]
-        };
-
-        let single_draft = Draft {
-            notes: vec![ScoreNote {
-                onset_tick: 0,
-                duration_tick: note.duration_tick.min(4 * 480),
-                ..note.clone()
-            }],
-            ..draft.clone()
-        };
-        let mel = Melody::lock_from_draft(&single_draft, "ab_piano".into(), 0, 0)?;
-        let empty_arr = Arrangement {
-            arrangement_id: "ab_arr".into(),
-            project_id: snap.project.project_id.clone(),
-            melody_id: mel.melody_id().to_string(),
-            parent_arrangement_id: None,
-            style: Style::PianoBallad,
-            seed: 1,
-            density: Default::default(),
-            lead_timbre: Default::default(),
-            template_version: "1.0.0".into(),
-            chords: vec![],
-            fixed_bars: vec![],
-            tracks: vec![],
-            favorited: false,
-            created_at: 0,
-        };
-        let piano = render_arrangement_offline(
+        for n in &mut excerpt.notes {
+            n.onset_tick -= start;
+        }
+        let mel = Melody::lock_from_draft(&excerpt, "ab_piano".into(), 0, 0)?;
+        let piano = render_melody_only_offline(
             &mel,
-            &empty_arr,
             PlaybackMode::SteadyTempo,
-            MixBusMode::GuideAudition,
             None,
-            None,
-            1,
+            LeadTimbre::Piano,
             self.active_sf2.as_deref(),
             None,
         )?;
-        let ch = self
-            .active_prepared_clip
-            .as_ref()
-            .map_or(1, |p| p.source_clip.channels);
         let combined = AudioPlayer::build_ab_compare_buffer_48k(
-            &vocal_seg,
-            ch,
+            vocal_seg,
+            prep.source_clip.channels,
             &piano.stereo_interleaved,
             220,
         );
         let player = AudioPlayer::start_stereo_48k(Arc::new(combined), 0, None, None)?;
+        let end_tick = draft.notes.last().and_then(|n| n.end_tick()).unwrap_or(end);
+        self.clock
+            .start_ab_compare(target_id, start, end - start, end_tick);
+        self.session.ab_comparing = true;
+        self.session.playing = false;
         self.player = Some(player);
         Ok(())
+    }
+
+    fn comparison_draft(&self, draft: &Draft) -> Draft {
+        let id = self
+            .session
+            .selected_event_id
+            .as_ref()
+            .or_else(|| draft.notes.first().map(|n| &n.event_id));
+        let mut excerpt = draft.clone();
+        excerpt
+            .notes
+            .retain(|n| Some(&n.event_id) == id || self.multi_selected_ids.contains(&n.event_id));
+        excerpt
     }
 
     pub fn stop_audio(&mut self) {
@@ -1045,13 +1050,16 @@ impl AppController {
         }
         if let Some(did) = snap.project.active_draft_id.as_deref() {
             if let Some(d) = snap.drafts.iter().find(|x| x.draft_id == did) {
-                return render_pitch_roll_svg_with_playhead(
+                return render_pitch_roll_selection(
                     &d.notes,
                     d.meter,
                     d.pickup_ticks,
                     d.key_sig,
                     self.prefs.show_note_names,
-                    self.session.selected_event_id.as_deref(),
+                    |id| {
+                        self.session.selected_event_id.as_deref() == Some(id)
+                            || self.multi_selected_ids.contains(id)
+                    },
                     visible_tick_range,
                     780,
                     220,
@@ -1095,4 +1103,64 @@ fn discover_local_sf2(data_dir: &DataDir) -> (Option<Arc<Sf2Bank>>, String) {
         }
     }
     (None, String::new())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn take(seconds: u64, level: f32) -> RecordedTake {
+        let frame_count = seconds * SAMPLE_RATE;
+        RecordedTake {
+            pcm_48k: vec![level; frame_count as usize],
+            channels: 1,
+            native_sample_rate: SAMPLE_RATE,
+            frame_count,
+            peak_rms: level,
+            device_name: "Test mic".into(),
+            dropped_samples: 0,
+            stream_interrupted: false,
+            stream_error: None,
+        }
+    }
+
+    #[test]
+    fn silent_capture_keeps_previous_audio_and_project() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut app =
+            AppController::open(DataDir::at(tmp.path().join("appdata")).unwrap(), vec![]).unwrap();
+        for duration in [0, 6] {
+            let err = app.accept_recording(take(duration, 0.0)).unwrap_err();
+            assert_eq!(err.code, ErrorCode::MicDenied);
+            assert!(app.active_decoded.is_none());
+            assert!(matches!(
+                app.recording_feedback,
+                RecordingFeedback::CaptureEmpty { .. }
+            ));
+        }
+
+        let project = app.load_builtin_demo().unwrap();
+        let previous_label = app.waveform_source_label.clone();
+        let previous = app.selection_preview_stereo_48k().unwrap();
+        let err = app.accept_recording(take(6, 0.0)).unwrap_err();
+        assert_eq!(err.code, ErrorCode::MicDenied);
+        assert_eq!(app.active_project_id.as_ref(), Some(&project));
+        assert_eq!(app.waveform_source_label, previous_label);
+        assert_eq!(app.selection_preview_stereo_48k().unwrap(), previous);
+    }
+
+    #[test]
+    fn quiet_capture_is_still_playable() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut app =
+            AppController::open(DataDir::at(tmp.path().join("appdata")).unwrap(), vec![]).unwrap();
+        assert_eq!(app.accept_recording(take(5, 0.001)).unwrap(), 5.0);
+        assert!(matches!(
+            app.recording_feedback,
+            RecordingFeedback::CapturedSilent { .. }
+        ));
+        let (stereo, _) = app.selection_preview_stereo_48k().unwrap();
+        assert_eq!(stereo.len(), 480_000);
+        assert!(stereo.iter().all(|sample| *sample == 0.001));
+    }
 }

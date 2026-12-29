@@ -4,7 +4,7 @@
 
 use humfolio_core::{
     BeatAnchor, BeatMap, EditOp, ErrorCode, HumfolioError, Melody, OriginKind, PlaybackMode,
-    Result, SAMPLE_RATE, TICKS_PER_QUARTER,
+    Result, ScoreNote, SAMPLE_RATE, TICKS_PER_QUARTER,
 };
 use humfolio_media::prepare_clip_selection;
 use uuid::Uuid;
@@ -48,6 +48,10 @@ impl AppController {
 
     pub fn active_job_view(&self) -> Option<JobStatusView> {
         self.active_job.as_ref().map(ActiveAsyncJob::snapshot)
+    }
+
+    pub(crate) fn tempo_override(&self) -> Option<u16> {
+        (self.tap_timestamps_ms.len() >= 4 || self.preroll_enabled).then_some(self.selected_bpm)
     }
 
     /// Start non-blocking background transcription of the trimmed clip selection (`JobDialog`).
@@ -97,7 +101,7 @@ impl AppController {
             &pid,
             rev2,
             &clip_id,
-            Some(self.selected_bpm),
+            self.tempo_override(),
             Some(self.selected_meter),
         )?;
         self.service.mark_job_running(&job.job_id, 0.15)?;
@@ -110,7 +114,7 @@ impl AppController {
             clip_id,
             draft_id,
             prep,
-            bpm: self.selected_bpm,
+            bpm: self.tempo_override(),
             meter: self.selected_meter,
             sensitivity: self.transcription_sensitivity,
         }));
@@ -172,6 +176,31 @@ impl AppController {
         }
     }
 
+    pub fn select_note(&mut self, id: &str) {
+        self.session.selected_event_id = Some(id.to_owned());
+        self.multi_selected_ids.clear();
+        self.multi_selected_ids.insert(id.to_owned());
+    }
+
+    /// Extend in score order (event IDs are not ordered by time). Keep the original
+    /// anchor so the next Shift-click can shrink the range or reverse direction.
+    pub fn extend_note_selection(&mut self, notes: &[ScoreNote], target: usize) {
+        let Some(hit) = notes.get(target) else {
+            return;
+        };
+        let Some(anchor) = notes
+            .iter()
+            .position(|n| Some(&n.event_id) == self.session.selected_event_id.as_ref())
+        else {
+            self.select_note(&hit.event_id);
+            return;
+        };
+        self.multi_selected_ids = notes[anchor.min(target)..=anchor.max(target)]
+            .iter()
+            .map(|n| n.event_id.clone())
+            .collect();
+    }
+
     /// Plain clicks never change the music. Insertion is a separate gesture.
     pub fn select_score_note(
         &mut self,
@@ -181,8 +210,7 @@ impl AppController {
         self.score_pointer(x_ratio, None, visible_range)
     }
 
-    /// Handle direct pointer click on the PitchRoll SVG:
-    /// selects an existing note if hit, otherwise inserts a quarter note on an empty rest slot.
+    /// Shift-click extends the selection over notes or inserts on an empty rest.
     pub fn handle_score_pointer_click(
         &mut self,
         x_ratio: f64,
@@ -212,15 +240,16 @@ impl AppController {
         let span = v_end.saturating_sub(v_start).max(draft.meter.bar_ticks()) as f64;
         let click_tick = v_start + (x_ratio.clamp(0.0, 1.0) * span).round() as u64;
 
-        if let Some(hit) = draft
+        if let Some(index) = draft
             .notes
             .iter()
-            .find(|n| click_tick >= n.onset_tick && click_tick < n.onset_tick + n.duration_tick)
+            .position(|n| click_tick >= n.onset_tick && click_tick < n.onset_tick + n.duration_tick)
         {
-            let id = hit.event_id.as_str();
-            self.multi_selected_ids.clear();
-            self.multi_selected_ids.insert(id.to_owned());
-            self.session.selected_event_id = Some(id.to_owned());
+            if insert_y.is_some() {
+                self.extend_note_selection(&draft.notes, index);
+            } else {
+                self.select_note(&draft.notes[index].event_id);
+            }
             return Ok(self.session.selected_event_id.clone());
         }
 
@@ -259,7 +288,7 @@ impl AppController {
             duration_tick: TICKS_PER_QUARTER,
             pitch,
         })?;
-        self.session.selected_event_id = Some(format!("ins_{suffix}"));
+        self.select_note(&format!("ins_{suffix}"));
         Ok(self.session.selected_event_id.clone())
     }
 

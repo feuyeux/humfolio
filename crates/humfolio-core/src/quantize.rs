@@ -139,7 +139,9 @@ pub fn estimate_bpm_candidates(raw_notes: &[RawNote], tap_frames: &[u64]) -> (u1
         }
     }
 
-    // IOI histogram across adjacent & skip-1 note onsets
+    // Duration-weighted IOI histogram across adjacent & skip-1 note onsets
+    // Weighting by `dt.clamp(0.20, 1.20)` prevents a short burst of fast notes from
+    // hijacking the tempo established by longer phrase intervals.
     let mut scores = [0.0f64; 181];
     for i in 0..raw_notes.len() {
         for j in (i + 1)..=(i + 2).min(raw_notes.len().saturating_sub(1)) {
@@ -148,11 +150,12 @@ pub fn estimate_bpm_candidates(raw_notes: &[RawNote], tap_frames: &[u64]) -> (u1
             }
             let dt =
                 (raw_notes[j].start_frame - raw_notes[i].start_frame) as f64 / SAMPLE_RATE as f64;
-            if !(0.15..=2.4).contains(&dt) {
+            if !(0.14..=2.4).contains(&dt) {
                 continue;
             }
-            // Consider dt as half-beat (0.5), full beat (1.0), or 2 beats (2.0)
-            for (mult, weight) in [(0.5, 0.7), (1.0, 1.2), (2.0, 0.8)] {
+            let dur_w = dt.clamp(0.20, 1.20);
+            let pair_w = if j == i + 1 { 1.0 } else { 0.65 };
+            for (mult, weight) in [(0.5, 0.55), (1.0, 1.3), (2.0, 0.85)] {
                 let beat_sec = dt / mult;
                 let bpm = 60.0 / beat_sec;
                 if bpm >= f64::from(MIN_BPM) && bpm <= f64::from(MAX_BPM) {
@@ -161,22 +164,103 @@ pub fn estimate_bpm_candidates(raw_notes: &[RawNote], tap_frames: &[u64]) -> (u1
                         let k = (center as isize + d) as usize;
                         if (MIN_BPM as usize..=MAX_BPM as usize).contains(&k) {
                             let g = (-(d as f64).powi(2) / 2.0).exp();
-                            scores[k] += weight * g;
+                            scores[k] += dur_w * pair_w * weight * g;
                         }
                     }
                 }
             }
         }
     }
-    // Slight musical prior around 90-120 BPM when sparse
+
+    // Perceptual human humming tempo weighting centered around 114 BPM (prevents slow half-time lock)
     for (bpm, s) in scores.iter_mut().enumerate().skip(MIN_BPM as usize) {
-        let prior = 0.05 * (-((bpm as f64 - 104.0) / 35.0).powi(2)).exp();
-        *s += prior;
+        let oct = (bpm as f64 / 114.0).log2();
+        let perceptual = 0.52 + 0.48 * (-(oct / 0.50).powi(2)).exp();
+        *s = (*s) * perceptual + 0.05 * (-(oct / 0.5).powi(2)).exp();
     }
-    let best_bpm = (MIN_BPM as usize..=MAX_BPM as usize)
+
+    let best_hist = (MIN_BPM as usize..=MAX_BPM as usize)
         .max_by(|&a, &b| scores[a].total_cmp(&scores[b]))
         .unwrap_or(96) as u16;
+
+    // Refine among strong IOI peaks (>= 45% of peak mass) & their exact half/double-time multiples
+    let best_bpm = if raw_notes.len() >= 4 {
+        let max_hist = scores[best_hist as usize].max(1e-6);
+        let mut peaks: Vec<usize> = (MIN_BPM as usize..=MAX_BPM as usize)
+            .filter(|&k| {
+                scores[k] >= max_hist * 0.45
+                    && (k == MIN_BPM as usize || scores[k] >= scores[k - 1])
+                    && (k == MAX_BPM as usize || scores[k] >= scores[k + 1])
+            })
+            .collect();
+        peaks.sort_by(|&a, &b| scores[b].total_cmp(&scores[a]));
+        peaks.truncate(4);
+        if peaks.is_empty() {
+            peaks.push(best_hist as usize);
+        }
+        let mut cands = Vec::new();
+        for p in peaks {
+            let p16 = p as u16;
+            cands.push(p16);
+            if p16 * 2 <= MAX_BPM {
+                cands.push(p16 * 2);
+            }
+            if p16 / 2 >= MIN_BPM {
+                cands.push(p16 / 2);
+            }
+        }
+        cands.sort_unstable();
+        cands.dedup();
+        cands
+            .into_iter()
+            .max_by(|&a, &b| {
+                let sa = score_bpm_grid_fit(raw_notes, a, scores[a as usize] / max_hist);
+                let sb = score_bpm_grid_fit(raw_notes, b, scores[b as usize] / max_hist);
+                sa.total_cmp(&sb)
+            })
+            .unwrap_or(best_hist)
+    } else {
+        best_hist
+    };
     (best_bpm, half_double_candidates(best_bpm))
+}
+
+fn score_bpm_grid_fit(raw_notes: &[RawNote], bpm: u16, norm_hist: f64) -> f64 {
+    let origin = raw_notes[0].start_frame as f64;
+    let grid_frames = (SAMPLE_RATE as f64) * 15.0 / f64::from(bpm); // 16th-note grid
+    let mut best_fit = f64::NEG_INFINITY;
+    for p in 0..8 {
+        let phase = (f64::from(p) / 8.0 - 0.5) * grid_frames;
+        let mut err_sq = 0.0_f64;
+        let mut strong = 0.0_f64;
+        let mut collisions = 0usize;
+        let mut prev_slot: Option<i64> = None;
+        for r in raw_notes {
+            let rel = (r.start_frame as f64 - origin + phase) / grid_frames;
+            let slot = rel.round() as i64;
+            let err = rel - slot as f64;
+            err_sq += err * err;
+            if prev_slot == Some(slot) {
+                collisions += 1;
+            }
+            prev_slot = Some(slot);
+            if slot.rem_euclid(4) == 0 {
+                strong += 0.34;
+            } else if slot.rem_euclid(2) == 0 {
+                strong += 0.22;
+            }
+        }
+        let n = raw_notes.len() as f64;
+        let rmse = (err_sq / n).sqrt();
+        let oct = (f64::from(bpm) / 116.0).log2();
+        let prior = -0.35 * oct * oct;
+        let fit =
+            -2.1 * rmse + (strong / n) - 0.70 * (collisions as f64) + 0.55 * norm_hist + prior;
+        if fit > best_fit {
+            best_fit = fit;
+        }
+    }
+    best_fit
 }
 
 fn half_double_candidates(bpm: u16) -> Vec<u16> {
@@ -212,7 +296,24 @@ pub fn quantize_raw_notes(
     annotate_acoustic_doubts(&mut raw);
 
     let (est_bpm, candidate_bpms) = estimate_bpm_candidates(&raw, &opts.tap_frames);
-    let bpm = opts.override_bpm.unwrap_or(est_bpm).clamp(MIN_BPM, MAX_BPM);
+    // Prefer the equivalent double-time pulse when multiple attacks would be
+    // forced into the same sixteenth. Explicit tap/count-in tempos always win.
+    let mut bpm = opts.override_bpm.unwrap_or(est_bpm).clamp(MIN_BPM, MAX_BPM);
+    if opts.allow_sixteenth_grid
+        && opts.override_bpm.is_none()
+        && opts.tap_frames.len() < 4
+        && bpm * 2 <= MAX_BPM
+    {
+        let grid_frames = SAMPLE_RATE * 15 / u64::from(bpm);
+        let crowded = raw
+            .windows(2)
+            .filter(|w| w[1].start_frame - w[0].start_frame < grid_frames)
+            .take(2)
+            .count();
+        if crowded == 2 {
+            bpm *= 2;
+        }
+    }
 
     // Compare 4/4 vs 3/4 meter using phrase-accent alignment score
     let meter = opts
@@ -265,7 +366,8 @@ pub fn quantize_raw_notes(
             }
         }
         let onset_tick = (best_g * grid_ticks).max(prev_end_tick);
-        let raw_dur_grids = (ideal_end_grid - best_g as f64).round().max(1.0) as u64;
+        let actual_g = onset_tick / grid_ticks;
+        let raw_dur_grids = (ideal_end_grid - actual_g as f64).round().max(1.0) as u64;
         let mut dur_tick = raw_dur_grids * grid_ticks;
 
         // Clamp against next note's quantized onset to maintain strict single-voice non-overlap
@@ -279,7 +381,7 @@ pub fn quantize_raw_notes(
 
         let mut doubts = r.doubt_reasons.clone();
         // Flag potential triplet approximation when timing residual > 32% of grid unit
-        let timing_err = (best_g as f64 - ideal_start_grid).abs();
+        let timing_err = (actual_g as f64 - ideal_start_grid).abs();
         if timing_err > 0.32 {
             push_unique(&mut doubts, DoubtReason::TripletApproximation);
         }

@@ -7,8 +7,9 @@ use std::collections::BTreeSet;
 use dioxus::prelude::*;
 use humfolio_audio::{AudioDeviceInfo, AuditionSource};
 use humfolio_core::{
-    ArrangeDensity, ArrangementTrack, ChordSlot, EditOp, ExportFormat, KeySignature, LeadTimbre,
-    Locale, MessageCatalog, Meter, PlaybackMode, Project, ScoreNote, ScoreView, Style,
+    ArrangeDensity, ArrangementTrack, BackingTrackSpec, ChordSlot, ChordSymbol, EditOp,
+    ExportFormat, HarmonyFlavor, KeySignature, LeadTimbre, Locale, MessageCatalog, Meter,
+    PlaybackMode, Project, ScoreNote, ScoreView, Style,
 };
 use humfolio_desktop::{AppController, RecordingFeedback, StepPage};
 use humfolio_infer::TranscriptionSensitivity;
@@ -39,6 +40,7 @@ pub struct UiSnapshot {
     pub rec_live_peaks: Vec<(f32, f32)>,
     pub waveform_source_label: String,
     pub preroll_enabled: bool,
+    pub tempo_tapped: bool,
     pub selected_input_device: Option<String>,
     pub input_devices: Vec<AudioDeviceInfo>,
     pub bpm: u16,
@@ -61,6 +63,10 @@ pub struct UiSnapshot {
     pub selected_bar: u32,
     pub active_style: Style,
     pub arrange_density: ArrangeDensity,
+    pub harmony_flavor: HarmonyFlavor,
+    pub selected_instrumentation: Vec<BackingTrackSpec>,
+    pub variation_counter: u32,
+    pub chord_palette: Vec<ChordSymbol>,
     pub lead_timbre: LeadTimbre,
     pub transcription_sensitivity: TranscriptionSensitivity,
     pub sf2_label: String,
@@ -103,12 +109,24 @@ pub fn icon(name: &str) -> Element {
     } }
 }
 
+pub fn microphone_help(locale: Locale) -> &'static str {
+    match locale {
+        Locale::Zh if cfg!(target_os = "macos") =>
+            "未收到声音。请在「系统设置 → 隐私与安全性 → 麦克风」允许 Humfolio，并在录音设置中检查输入设备。",
+        Locale::Zh => "未收到声音。请检查麦克风权限和录音设置中的输入设备。",
+        _ if cfg!(target_os = "macos") =>
+            "No input. Allow Humfolio in System Settings → Privacy & Security → Microphone and check the input device in recording settings.",
+        _ => "No input. Check microphone permissions and the device in recording settings.",
+    }
+}
+
 pub fn report<T>(mut status: Signal<String>, result: humfolio_core::Result<T>, locale: Locale) {
     use humfolio_core::ErrorCode::*;
     status.set(match result {
         Ok(_) => String::new(),
+        Err(e) if e.code == MicDenied => microphone_help(locale).into(),
         Err(e) if locale == Locale::Zh => match e.code {
-            MicDenied | DeviceLost => "请检查音频设备和麦克风权限，再试一次。".into(),
+            DeviceLost => "音频设备已断开，请重新连接或选择其他设备。".into(),
             NoVoice => "没听清哼唱，请靠近麦克风再录一次。".into(),
             ClipRange => "请录制或选择 5 到 120 秒的声音。".into(),
             NoteOverlap => "音符重叠了，试试先缩短相邻音符。".into(),
@@ -194,18 +212,38 @@ pub fn render_edit_step(
     let notes_expanded = *show_note_list.read();
     let key_c = KeySignature::C_MAJOR;
     let range = ui.score_range;
-    let selected = ui
-        .draft_notes
+    let notes = &ui.draft_notes;
+    let index = notes
         .iter()
-        .find(|n| Some(&n.event_id) == ui.selected_id.as_ref());
+        .position(|n| Some(&n.event_id) == ui.selected_id.as_ref());
+    let selected = index.map(|i| &notes[i]);
+    let previous = index.and_then(|i| i.checked_sub(1)).map(|i| &notes[i]);
+    let next = index.and_then(|i| notes.get(i + 1));
     let pitch = selected
         .map(|n| key_c.spell_pitch(n.pitch))
         .unwrap_or_default();
+    let count = ui.multi_sel.len();
+    let first_pitch = notes
+        .iter()
+        .find(|n| ui.multi_sel.contains(&n.event_id))
+        .map(|n| key_c.spell_pitch(n.pitch))
+        .unwrap_or_default();
+    let split_at = selected.map(|n| n.onset_tick + n.duration_tick / 2);
+    let can_extend = selected.is_some_and(|n| {
+        next.is_none_or(|right| n.onset_tick + n.duration_tick + 120 <= right.onset_tick)
+    });
+    let prev_ids = previous
+        .zip(selected)
+        .map(|(a, b)| vec![a.event_id.clone(), b.event_id.clone()]);
+    let next_ids = selected
+        .zip(next)
+        .map(|(a, b)| vec![a.event_id.clone(), b.event_id.clone()]);
+    let chip_notes = notes_expanded.then(|| std::rc::Rc::new(notes.clone()));
     rsx! {
         section {
             div { class: "heading",
                 h1 { if is_zh {"听听主旋律"} else {"Review your melody"} }
-                p { class: "subtitle", if is_zh {"对照原声，点选音符调整高低和长短。"} else {"Compare with your take. Select a note to adjust its pitch or length."} }
+                p { class: "subtitle", if is_zh {"点选音符来调整或合并。按住 Shift 点击另一个音符，连续选择一段。"} else {"Select a note to edit or merge. Shift-click another note to select a range."} }
             }
             div { class: "panel",
                 div { class: "row-between",
@@ -213,11 +251,11 @@ pub fn render_edit_step(
                         {playback(ctrl,status_msg,ui,AuditionSource::PianoGuide,if is_zh {"试听主旋律"} else {"Play melody"})}
                         if ui.has_vocal_clip { {playback(ctrl,status_msg,ui,AuditionSource::VocalRaw,if is_zh {"听原声"} else {"Original"})} }
                     }
-                    span { class: "muted", if is_zh {"{note_count} 个音符 · {est_sec:.1} 秒"} else {"{note_count} notes · {est_sec:.1} s"} }
+                    span { class: "muted", if is_zh {"{note_count} 个音符 · {est_sec:.1} 秒 · {ui.bpm} BPM"} else {"{note_count} notes · {est_sec:.1} s · {ui.bpm} BPM"} }
                 }
                 div { class: "score-canvas",
                     if prefs_view == ScoreView::PitchRoll {
-                        div { class: "pitch", title: if is_zh {"点选音符，按住 Shift 点击空白处插入音符"} else {"Select notes or Shift-click a rest to add a note"},
+                        div { class: "pitch", title: if is_zh {"Shift 点选另一个音符可连选，点空白处可插入"} else {"Shift-click a note to extend or a rest to insert"},
                             onclick: move |ev| {
                                 let p=ev.element_coordinates();
                                 let mut c = ctrl.write();
@@ -233,28 +271,73 @@ pub fn render_edit_step(
                     } else { div { dangerous_inner_html: "{ui.svg_markup}" } }
                 }
                 div { class: "controls edits",
-                    button { disabled: note_count==0, onclick: move |_| { ctrl.write().select_adjacent_note(-1); }, "‹" }
-                    strong { if selected.is_some() {"{pitch}"} else if is_zh {"选择音符"} else {"Select"} }
-                    button { disabled: note_count==0, onclick: move |_| { ctrl.write().select_adjacent_note(1); }, "›" }
-                    if selected.is_some() {
+                    if count > 1 {
+                        strong { if is_zh {"已选 {count} 音"} else {"{count} selected"} }
+                        button { class: "primary", onclick: move |_| {
+                            let event_ids = ctrl.read().multi_selected_ids.iter().cloned().collect();
+                            report(status_msg,ctrl.write().apply_edit(EditOp::BatchMergeNotes { event_ids }), locale);
+                        }, if is_zh {"合并所选 · 保留 {first_pitch}"} else {"Merge · keep {first_pitch}"} }
+                        button { class: "plain", onclick: move |_| {
+                            let mut c = ctrl.write();
+                            if let Some(id) = c.session.selected_event_id.clone() { c.select_note(&id); }
+                        }, if is_zh {"取消多选"} else {"Clear range"} }
+                    } else {
+                        button { disabled: note_count==0 || index==Some(0), onclick: move |_| { ctrl.write().select_adjacent_note(-1); }, "‹" }
+                        strong { if selected.is_some() {"{pitch}"} else if is_zh {"选择音符"} else {"Select"} }
+                        button { disabled: note_count==0 || (index.is_some() && next.is_none()), onclick: move |_| { ctrl.write().select_adjacent_note(1); }, "›" }
                         for (kind,label) in [(0,if is_zh {"降半音"} else {"Lower"}),(1,if is_zh {"升半音"} else {"Raise"}),(2,if is_zh {"缩短"} else {"Shorter"}),(3,if is_zh {"延长"} else {"Longer"})] {
-                            button { onclick: move |_| {
-                                let mut c=ctrl.write();
-                                if let Some(event_id)=c.session.selected_event_id.clone() {
-                                    let op=if kind<2 {EditOp::ShiftPitch {event_id,semitones:if kind==0 {-1} else {1}}}
-                                    else {EditOp::ResizeDuration {event_id,delta_ticks:if kind==2 {-240} else {240}}};
-                                    report(status_msg,c.apply_edit(op),locale);
-                                }
-                            }, "{label}" }
-                        }
-                        if ui.has_vocal_clip {
-                            button { onclick: move |_| report(status_msg,ctrl.write().play_ab_compare_for_selected(),locale),
-                                if is_zh {"对比单音"} else {"Compare note"}
+                            button {
+                                disabled: selected.is_none() || (kind==2 && selected.is_some_and(|n| n.duration_tick<=120)) || (kind==3 && !can_extend),
+                                onclick: move |_| {
+                                    let mut c=ctrl.write();
+                                    if let Some(event_id)=c.session.selected_event_id.clone() {
+                                        let op=if kind<2 {EditOp::ShiftPitch {event_id,semitones:if kind==0 {-1} else {1}}}
+                                        else {EditOp::ResizeDuration {event_id,delta_ticks:if kind==2 {-120} else {120}}};
+                                        report(status_msg,c.apply_edit(op),locale);
+                                    }
+                                }, "{label}"
                             }
+                        }
+                    }
+                    if ui.has_vocal_clip && selected.is_some() {
+                        button { onclick: move |_| report(status_msg,ctrl.write().play_ab_compare_for_selected(),locale),
+                            if count>1 { if is_zh {"对比选段"} else {"Compare range"} }
+                            else if is_zh {"对比单音"} else {"Compare note"}
                         }
                     }
                     button { class: "plain push", onclick: move |_| report(status_msg,ctrl.write().apply_edit(EditOp::Undo),locale), if is_zh {"撤销"} else {"Undo"} }
                     button { class: "plain", onclick: move |_| report(status_msg,ctrl.write().apply_edit(EditOp::Redo),locale), if is_zh {"重做"} else {"Redo"} }
+                }
+                if count <= 1 {
+                    div { class: "controls edits merge-row",
+                        for (label, ids) in [(if is_zh {"与前音合并"} else {"Merge previous"},prev_ids),(if is_zh {"与后音合并"} else {"Merge next"},next_ids)] {
+                            button { class: "listen", disabled: ids.is_none(), onclick: move |_| {
+                                if let Some(event_ids) = ids.clone() {
+                                    report(status_msg,ctrl.write().apply_edit(EditOp::BatchMergeNotes {event_ids}),locale);
+                                }
+                            }, "{label}" }
+                        }
+                        button { disabled: selected.is_none_or(|n| n.duration_tick<2),
+                            onclick: move |_| {
+                                let mut c=ctrl.write();
+                                if let Some(event_id)=c.session.selected_event_id.clone() {
+                                    if let Some(tick) = split_at {
+                                        report(status_msg,c.apply_edit(EditOp::SplitNote {
+                                            event_id, split_tick:tick, new_event_id: format!("sp_{}",Uuid::new_v4().simple()),
+                                        }),locale);
+                                    }
+                                }
+                            },
+                            if is_zh {"等分为两音"} else {"Split in half"}
+                        }
+                        button { disabled: selected.is_none(), onclick: move |_| {
+                            let mut c=ctrl.write();
+                            if let Some(event_id)=c.session.selected_event_id.clone() {
+                                report(status_msg,c.apply_edit(EditOp::DeleteNote { event_id }),locale);
+                            }
+                        }, if is_zh {"删除"} else {"Delete"} }
+                        span { class: "muted", if is_zh {"合并保留前音音高，填满中间休止。"} else {"Merging keeps the first pitch and fills gaps."} }
+                    }
                 }
             }
             div { class: "row-between actions",
@@ -323,7 +406,7 @@ pub fn render_edit_step(
                                         rsx! {
                                             button {
                                                 class: if is_sel { "chip active" } else { "chip" },
-                                                onclick: move |_| ctrl.write().session.selected_event_id = Some(id_clone.clone()),
+                                                onclick: move |_| ctrl.write().select_note(&id_clone),
                                                 "{note_label}"
                                             }
                                         }
@@ -339,57 +422,12 @@ pub fn render_edit_step(
                         onclick: move |_| {
                             let eid = ctrl.read().session.selected_event_id.clone();
                             if let Some(eid) = eid {
-                                let split_t = ctrl.read().current_snapshot().ok()
-                                    .and_then(|s| s.drafts.into_iter().find(|d| Some(&d.draft_id) == s.project.active_draft_id.as_ref()))
-                                    .and_then(|d| d.notes.into_iter().find(|n| n.event_id == eid))
-                                    .map(|n| n.onset_tick + n.duration_tick / 2);
-                                if let Some(st) = split_t {
-                                    let suffix: String = Uuid::new_v4().simple().to_string().chars().take(6).collect();
-                                    if let Err(e) = ctrl.write().apply_edit(EditOp::SplitNote {
-                                        event_id: eid,
-                                        split_tick: st,
-                                        new_event_id: format!("sp_{suffix}"),
-                                    }) {
-                                        status_msg.set(format!("{e}"));
-                                    }
-                                }
-                            }
-                        },
-                        if is_zh { "拆分" } else { "Split" }
-                    }
-                    button {
-                        disabled: ui.multi_sel.len() < 2,
-                        onclick: move |_| {
-                            let ids: Vec<String> = ctrl.read().multi_selected_ids.iter().cloned().collect();
-                            let res = ctrl.write().apply_edit(EditOp::BatchMergeNotes { event_ids: ids });
-                            match res {
-                                Ok(_) => ctrl.write().multi_selected_ids.clear(),
-                                Err(e) => status_msg.set(format!("{e}")),
-                            }
-                        },
-                        if is_zh { "合并所选 ({ui.multi_sel.len()})" } else { "Batch Merge ({ui.multi_sel.len()})" }
-                    }
-                    button {
-                        onclick: move |_| {
-                            let eid = ctrl.read().session.selected_event_id.clone();
-                            if let Some(eid) = eid {
                                 if let Err(e) = ctrl.write().apply_edit(EditOp::ConfirmDoubt { event_id: eid }) {
                                     status_msg.set(format!("{e}"));
                                 }
                             }
                         },
                         if is_zh { "✓ 确认此音" } else { "Keep Vocal" }
-                    }
-                    button {
-                        onclick: move |_| {
-                            let eid = ctrl.read().session.selected_event_id.clone();
-                            if let Some(eid) = eid {
-                                if let Err(e) = ctrl.write().apply_edit(EditOp::DeleteNote { event_id: eid }) {
-                                    status_msg.set(format!("{e}"));
-                                }
-                            }
-                        },
-                        if is_zh { "删除" } else { "Delete" }
                     }
                     button {
                         onclick: move |_| show_rebeat.set(true),
@@ -412,7 +450,7 @@ pub fn render_edit_step(
                         for (index,n) in ui.draft_notes.iter().enumerate() {
                             {
                                 let nid = n.event_id.clone();
-                                let nid2 = n.event_id.clone();
+                                let chip_notes = chip_notes.clone();
                                 let is_sel = ui.selected_id.as_deref() == Some(nid.as_str());
                                 let is_multi = ui.multi_sel.contains(&nid);
                                 let pitch_name = key_c.spell_pitch(n.pitch);
@@ -422,13 +460,9 @@ pub fn render_edit_step(
                                         onclick: move |ev| {
                                             let mut c = ctrl.write();
                                             if ev.modifiers().shift() {
-                                                if !c.multi_selected_ids.remove(&nid2) {
-                                                    c.multi_selected_ids.insert(nid2.clone());
-                                                }
+                                                if let Some(notes) = &chip_notes { c.extend_note_selection(notes,index); }
                                             } else {
-                                                c.multi_selected_ids.clear();
-                                                c.multi_selected_ids.insert(nid2.clone());
-                                                c.session.selected_event_id = Some(nid2.clone());
+                                                c.select_note(&nid);
                                             }
                                         },
                                         "{index+1} · {pitch_name}"
@@ -449,8 +483,14 @@ pub fn render_export_step(
     ui: &UiSnapshot,
 ) -> Element {
     let zh = ui.cat.locale == Locale::Zh;
-    let style = crate::arrange_view::style_label(ui.active_style, ui.cat.locale);
-    let lead = crate::arrange_view::lead_label(ui.lead_timbre, ui.cat.locale);
+    let style = crate::arrange_labels::style_label(ui.active_style, ui.cat.locale);
+    let lead = crate::arrange_labels::lead_label(ui.lead_timbre, ui.cat.locale);
+    let band: String = ui
+        .selected_instrumentation
+        .iter()
+        .map(|s| crate::arrange_labels::role_label(s.role, ui.cat.locale))
+        .collect::<Vec<_>>()
+        .join(" · ");
     rsx! {
         section { class: "delivery",
             h1 { if zh {"导出音频"} else {"Export audio"} }
@@ -458,6 +498,9 @@ pub fn render_export_step(
             div { class: "panel",
                 div { class: "file-icon", {icon("music")} }
                 h2 { "{style} · {lead}" }
+                if !band.is_empty() {
+                    p { class: "muted", if zh {"伴奏配器：{band}"} else {"Backing: {band}"} }
+                }
                 p { class: "muted", if zh {"乐器主旋律与伴奏 · 不含哼唱原声"} else {"Lead instrument and backing, without vocal"} }
                 p { class: "muted", "WAV · 48 kHz · 24 bit · " if zh {"立体声"} else {"Stereo"} }
                 if ui.has_active_backing {

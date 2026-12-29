@@ -8,12 +8,14 @@ use std::sync::atomic::AtomicBool;
 use std::sync::Arc;
 
 use humfolio_core::arrange::{
-    generate_arrangement_with_density, swap_bar_chord_with_alternative, ArrangeParams,
+    generate_arrangement_with_options, swap_bar_chord_with_alternative, ArrangeOptions,
+    ArrangeParams,
 };
 use humfolio_core::quantize::{quantize_raw_notes, QuantizeOptions};
 use humfolio_core::{
-    Arrangement, DoubtReason, Draft, EditOp, ErrorCode, HumfolioError, KeySignature, Melody, Meter,
-    OriginKind, RawNote, Result, ScoreNote, Style, TrackRole, SAMPLE_RATE,
+    default_instrumentation_for_style, Arrangement, DoubtReason, Draft, EditOp, ErrorCode,
+    HumfolioError, KeySignature, Melody, Meter, OriginKind, RawNote, Result, ScoreNote, Style,
+    TrackRole, SAMPLE_RATE,
 };
 use humfolio_infer::{ModelConfig, WorkerRequest};
 use humfolio_media::{
@@ -22,6 +24,7 @@ use humfolio_media::{
 use humfolio_project::ArrangeRequest;
 use uuid::Uuid;
 
+use crate::arrange_ops::arrangement_is_distinct;
 use crate::state::{AppController, StepPage};
 
 impl AppController {
@@ -34,6 +37,7 @@ impl AppController {
         self.multi_selected_ids.clear();
         self.pinned_bars.clear();
         self.selected_bar = 1;
+        self.variation_counter = 1;
         self.playback_mode = humfolio_core::PlaybackMode::SteadyTempo;
         self.recording_feedback = Default::default();
     }
@@ -98,7 +102,15 @@ impl AppController {
     pub(crate) fn restore_mix_settings(&mut self, arr: &Arrangement) {
         self.active_style = arr.style;
         self.arrange_density = arr.density;
+        self.harmony_flavor = arr.harmony_flavor;
         self.lead_timbre = arr.lead_timbre;
+        let specs = arr.backing_specs();
+        let default_specs = default_instrumentation_for_style(arr.style);
+        self.custom_instrumentation = if specs.is_empty() || specs == default_specs {
+            None
+        } else {
+            Some(specs)
+        };
         self.pinned_bars.clone_from(&arr.fixed_bars);
         self.selected_bar = 1;
         self.playback_mode = humfolio_core::PlaybackMode::SteadyTempo;
@@ -208,7 +220,7 @@ impl AppController {
             &pid,
             rev2,
             &clip_id,
-            Some(self.selected_bpm),
+            self.tempo_override(),
             Some(self.selected_meter),
         )?;
         self.service.mark_job_running(&job.job_id, 0.4)?;
@@ -223,7 +235,8 @@ impl AppController {
         )?;
         let draft_id = format!("dft_{}", Uuid::new_v4().simple());
         let opts = QuantizeOptions {
-            override_bpm: Some(self.selected_bpm),
+            override_bpm: self.tempo_override(),
+            allow_sixteenth_grid: true,
             override_meter: Some(self.selected_meter),
             ..Default::default()
         };
@@ -317,7 +330,7 @@ impl AppController {
         self.active_prepared_clip = Some(prep);
         self.selected_bpm = 96;
         self.selected_meter = Meter::FourFour;
-        self.session.selected_event_id = Some("n6".into());
+        self.select_note("n6");
         self.step = StepPage::Edit;
         Ok(pid)
     }
@@ -398,6 +411,21 @@ impl AppController {
             .project
             .active_draft_id
             .ok_or_else(|| HumfolioError::new(ErrorCode::InvalidTransition, "no active draft"))?;
+        // BatchMergeNotes retains the earliest event, even for a backwards selection.
+        let survivor = if let EditOp::BatchMergeNotes { event_ids } = &op {
+            snap.drafts
+                .iter()
+                .find(|draft| draft.draft_id == draft_id)
+                .and_then(|d| {
+                    d.notes
+                        .iter()
+                        .find(|note| event_ids.contains(&note.event_id))
+                })
+                .map(|note| note.event_id.clone())
+        } else {
+            None
+        };
+        let reconcile = matches!(op, EditOp::Undo | EditOp::Redo | EditOp::DeleteNote { .. });
         let (_, new_rev) = self.service.apply_edits(
             &new_req(),
             &snap.project.project_id,
@@ -405,6 +433,26 @@ impl AppController {
             &draft_id,
             op,
         )?;
+        if let Some(id) = survivor {
+            self.select_note(&id);
+        } else if reconcile {
+            let current = self.current_snapshot()?;
+            let selected = current
+                .drafts
+                .iter()
+                .find(|d| d.draft_id == draft_id)
+                .and_then(|d| {
+                    d.notes
+                        .iter()
+                        .find(|n| Some(&n.event_id) == self.session.selected_event_id.as_ref())
+                });
+            if let Some(note) = selected {
+                self.select_note(&note.event_id);
+            } else {
+                self.session.selected_event_id = None;
+                self.multi_selected_ids.clear();
+            }
+        }
         Ok(new_rev)
     }
 
@@ -420,22 +468,26 @@ impl AppController {
             .session
             .selected_event_id
             .as_deref()
-            .and_then(|id| draft.notes.iter().position(|n| n.event_id == id))
-            .unwrap_or(0);
+            .and_then(|id| draft.notes.iter().position(|n| n.event_id == id));
         let last = draft.notes.len().saturating_sub(1);
-        let next_idx = if delta < 0 {
-            cur_idx.saturating_sub(delta.unsigned_abs())
+        let next_idx = if let Some(cur_idx) = cur_idx {
+            if delta < 0 {
+                cur_idx.saturating_sub(delta.unsigned_abs())
+            } else {
+                cur_idx.saturating_add(delta as usize).min(last)
+            }
         } else {
-            cur_idx.saturating_add(delta as usize).min(last)
+            0
         };
         let next_id = draft.notes[next_idx].event_id.clone();
-        self.session.selected_event_id = Some(next_id.clone());
-        self.multi_selected_ids.clear();
-        self.multi_selected_ids.insert(next_id.clone());
+        self.select_note(&next_id);
         Some(next_id)
     }
 
     pub fn lock_and_arrange(&mut self, style: Style, seed: u64) -> Result<(Melody, Arrangement)> {
+        if style != self.active_style {
+            self.custom_instrumentation = None;
+        }
         let snap = self.current_snapshot()?;
         let pid = snap.project.project_id.clone();
         let draft_id = snap.project.active_draft_id.ok_or_else(|| {
@@ -447,6 +499,7 @@ impl AppController {
         let arr =
             self.run_arrange_for_locked(&pid, rev_locked, &mel, style, seed, vec![], vec![], None)?;
         self.active_style = style;
+        self.variation_counter = 1;
         self.pinned_bars.clear();
         self.step = StepPage::Arrange;
         Ok((mel, arr))
@@ -480,7 +533,12 @@ impl AppController {
         let job = self.service.submit_arrange(project_id, req)?;
         self.service.mark_job_running(&job.job_id, 0.5)?;
         let arr_id = format!("arr_{}", Uuid::new_v4().simple());
-        let mut arr = generate_arrangement_with_density(
+        let opts = ArrangeOptions {
+            density: self.arrange_density,
+            harmony_flavor: self.harmony_flavor,
+            instrumentation: self.custom_instrumentation.clone(),
+        };
+        let mut arr = generate_arrangement_with_options(
             melody,
             &ArrangeParams {
                 arrangement_id: arr_id,
@@ -491,7 +549,7 @@ impl AppController {
                 parent,
                 created_at: 1,
             },
-            self.arrange_density,
+            &opts,
         )?;
         arr.lead_timbre = self.lead_timbre;
         self.service
@@ -499,7 +557,7 @@ impl AppController {
         Ok(arr)
     }
 
-    /// Switch arrangement style cleanly and return any error for visible UI feedback.
+    /// Switch arrangement style cleanly (loads style's curated band) and preserves pinned chords.
     pub fn switch_arrange_style(&mut self, style: Style, seed: u64) -> Result<Arrangement> {
         let snap = self.current_snapshot()?;
         let pid = snap.project.project_id.clone();
@@ -513,7 +571,17 @@ impl AppController {
             .find(|m| m.melody_id() == mel_id)
             .cloned()
             .ok_or_else(|| HumfolioError::new(ErrorCode::InvalidTransition, "melody missing"))?;
-        let arr = self.run_arrange_for_locked(
+        let parent = if self.pinned_bars.is_empty() {
+            None
+        } else {
+            snap.project
+                .active_arrangement_id
+                .as_deref()
+                .and_then(|aid| snap.arrangements.iter().find(|a| a.arrangement_id == aid))
+                .cloned()
+        };
+        let prev_custom = self.custom_instrumentation.take();
+        let arr = match self.run_arrange_for_locked(
             &pid,
             snap.project.rev,
             &mel,
@@ -521,13 +589,21 @@ impl AppController {
             seed,
             self.pinned_bars.clone(),
             vec![],
-            None,
-        )?;
+            parent.as_ref(),
+        ) {
+            Ok(a) => a,
+            Err(e) => {
+                self.custom_instrumentation = prev_custom;
+                return Err(e);
+            }
+        };
         self.active_style = style;
+        self.variation_counter = 1;
         Ok(arr)
     }
 
-    /// Re-generate the active arrangement using `seed` while keeping pinned bars when matching style.
+    /// Re-generate the active arrangement with guaranteed audible/visual variation on unpinned bars,
+    /// keeping custom instrumentation, harmony flavor, density, and pinned bars intact.
     pub fn regenerate_arrangement(&mut self, seed: u64) -> Result<Arrangement> {
         let snap = self.current_snapshot()?;
         let pid = snap.project.project_id.clone();
@@ -553,9 +629,16 @@ impl AppController {
                 .is_some_and(|p| p.style == self.active_style)
         {
             let total = parent.as_ref().map_or(0usize, |p| p.chords.len());
-            (1..=total as u32)
+            let unpinned: Vec<u32> = (1..=total as u32)
                 .filter(|b| !self.pinned_bars.contains(b))
-                .collect()
+                .collect();
+            if unpinned.is_empty() && total > 0 {
+                return Err(HumfolioError::new(
+                    ErrorCode::InvalidTransition,
+                    "All bars are pinned; unpin at least one bar to generate a new variation",
+                ));
+            }
+            unpinned
         } else {
             vec![]
         };
@@ -564,16 +647,50 @@ impl AppController {
         } else {
             parent.as_ref()
         };
-        self.run_arrange_for_locked(
+
+        // Pick a deterministic seed that produces a genuinely distinct variation from `parent`
+        let mut chosen_seed = seed;
+        if let Some(ref prev_arr) = parent {
+            let opts = ArrangeOptions {
+                density: self.arrange_density,
+                harmony_flavor: self.harmony_flavor,
+                instrumentation: self.custom_instrumentation.clone(),
+            };
+            for attempt in 0..8u64 {
+                let candidate_seed = seed.wrapping_add(attempt.wrapping_mul(0x9e37_79b9_7f4a_7c15));
+                if let Ok(probe) = generate_arrangement_with_options(
+                    &mel,
+                    &ArrangeParams {
+                        arrangement_id: "probe".into(),
+                        style: self.active_style,
+                        seed: candidate_seed,
+                        fixed_bars: self.pinned_bars.clone(),
+                        target_bars: target_bars.clone(),
+                        parent: use_parent,
+                        created_at: 1,
+                    },
+                    &opts,
+                ) {
+                    if arrangement_is_distinct(prev_arr, &probe) {
+                        chosen_seed = candidate_seed;
+                        break;
+                    }
+                }
+            }
+        }
+
+        let arr = self.run_arrange_for_locked(
             &pid,
             snap.project.rev,
             &mel,
             self.active_style,
-            seed,
+            chosen_seed,
             self.pinned_bars.clone(),
             target_bars,
             use_parent,
-        )
+        )?;
+        self.variation_counter = self.variation_counter.saturating_add(1);
+        Ok(arr)
     }
 
     /// Re-arrange only `target_bar` while preserving `pinned_bars` and all exterior bars (`01 R08 / T-S01`).
@@ -597,12 +714,41 @@ impl AppController {
             .as_deref()
             .and_then(|aid| snap.arrangements.iter().find(|a| a.arrangement_id == aid))
             .cloned();
+        let mut chosen_seed = seed;
+        if let Some(ref prev_arr) = parent {
+            let opts = ArrangeOptions {
+                density: self.arrange_density,
+                harmony_flavor: self.harmony_flavor,
+                instrumentation: self.custom_instrumentation.clone(),
+            };
+            for attempt in 0..8u64 {
+                let candidate_seed = seed.wrapping_add(attempt.wrapping_mul(0x9e37_79b9_7f4a_7c15));
+                if let Ok(probe) = generate_arrangement_with_options(
+                    &mel,
+                    &ArrangeParams {
+                        arrangement_id: "probe".into(),
+                        style: self.active_style,
+                        seed: candidate_seed,
+                        fixed_bars: self.pinned_bars.clone(),
+                        target_bars: vec![target_bar],
+                        parent: Some(prev_arr),
+                        created_at: 1,
+                    },
+                    &opts,
+                ) {
+                    if arrangement_is_distinct(prev_arr, &probe) {
+                        chosen_seed = candidate_seed;
+                        break;
+                    }
+                }
+            }
+        }
         self.run_arrange_for_locked(
             &pid,
             snap.project.rev,
             &mel,
             self.active_style,
-            seed,
+            chosen_seed,
             self.pinned_bars.clone(),
             vec![target_bar],
             parent.as_ref(),
@@ -769,6 +915,7 @@ impl AppController {
         )?;
         self.pinned_bars.clear();
         self.selected_bar = 1;
+        self.variation_counter = 1;
         self.playback_mode = humfolio_core::PlaybackMode::SteadyTempo;
         self.session.selected_event_id = None;
         self.multi_selected_ids.clear();

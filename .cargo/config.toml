@@ -1,0 +1,3 @@
+# Use Launch Services so macOS attributes microphone consent to Humfolio.
+[target.'cfg(target_os = "macos")']
+runner = "scripts/macos/run.sh"

@@ -150,8 +150,8 @@ pub fn render_arrangement_timeline_svg(
                 let ew = (x_for_tick(ev.onset_tick + ev.duration_tick) - ex).clamp(2.5, 8.0);
                 let row = match ev.pitch {
                     36 => ly + lane_h - 8.0,
-                    38 => ly + lane_h * 0.50,
-                    47 => ly + lane_h * 0.30,
+                    37..=39 => ly + lane_h * 0.50,
+                    47 => ly + lane_h * 0.32,
                     _ => ly + 4.0,
                 };
                 let _ = writeln!(
@@ -224,6 +224,8 @@ fn track_color(role: TrackRole) -> &'static str {
         TrackRole::Keyboard => "#0284c7",
         TrackRole::Guitar => "#b45309",
         TrackRole::Strings => "#7c3aed",
+        TrackRole::Pad => "#0f766e",
+        TrackRole::Pluck => "#d97706",
         TrackRole::Bass => "#1e3a8a",
         TrackRole::Drums => "#be123c",
     }
@@ -237,8 +239,10 @@ fn track_short_name(role: TrackRole, fallback: &str, locale: Locale) -> &str {
         TrackRole::MelodyGuide => "主旋律",
         TrackRole::Piano => "钢琴",
         TrackRole::Keyboard => "电钢键盘",
-        TrackRole::Guitar => "民谣吉他",
-        TrackRole::Strings => "弦乐铺底",
+        TrackRole::Guitar => "吉他",
+        TrackRole::Strings => "弦乐",
+        TrackRole::Pad => "氛围铺底",
+        TrackRole::Pluck => "竖琴点缀",
         TrackRole::Bass => "贝斯",
         TrackRole::Drums => "鼓组",
     }

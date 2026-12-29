@@ -4,7 +4,7 @@
 //! switching on `ProjectService` (`01 R07 / R08 / I-01 / I-05`).
 
 use humfolio_core::{
-    Arrangement, ErrorCode, HumfolioError, ProjectStatus, Result, ScoreNote, TrackRole,
+    Arrangement, ErrorCode, HumfolioError, ProjectStatus, Result, ScoreNote, TrackRole, TrackTimbre,
 };
 
 use crate::service::{ensure_state_allows, now_secs, ProjectService};
@@ -71,6 +71,108 @@ impl ProjectService {
                     )
                 })?;
             track.muted = !track.muted;
+            lp.project.rev += 1;
+            lp.project.updated_at = now_secs();
+            (arr.clone(), lp.project.rev)
+        };
+        self.persist_if_saved(project_id)?;
+        Ok((updated, new_rev))
+    }
+
+    /// Toggle solo on a backing track: isolates `role`, or restores all tracks if already soloed (`I-01 / I-05`).
+    pub fn toggle_arrangement_track_solo(
+        &mut self,
+        project_id: &str,
+        arrangement_id: &str,
+        role: TrackRole,
+    ) -> Result<(Arrangement, u64)> {
+        if !role.is_backing() {
+            return Err(HumfolioError::new(
+                ErrorCode::InvalidTransition,
+                "MelodyGuide is never part of backing track mixer",
+            ));
+        }
+        self.ensure_not_tombstoned(project_id)?;
+        let (updated, new_rev) = {
+            let lp = self.get_live_mut(project_id)?;
+            ensure_state_allows(
+                lp.project.status,
+                &[ProjectStatus::Locked],
+                "ToggleTrackSolo",
+            )?;
+            let arr = lp.arrangements.get_mut(arrangement_id).ok_or_else(|| {
+                HumfolioError::new(
+                    ErrorCode::InvalidTransition,
+                    format!("arrangement '{arrangement_id}' not found"),
+                )
+            })?;
+            if !arr.tracks.iter().any(|t| t.role == role) {
+                return Err(HumfolioError::new(
+                    ErrorCode::InvalidTransition,
+                    format!("track {role:?} not present in arrangement"),
+                ));
+            }
+            let already_solo = arr.tracks.iter().filter(|t| t.role.is_backing()).all(|t| {
+                if t.role == role {
+                    !t.muted
+                } else {
+                    t.muted
+                }
+            });
+            for track in arr.tracks.iter_mut().filter(|t| t.role.is_backing()) {
+                track.muted = if already_solo {
+                    false
+                } else {
+                    track.role != role
+                };
+            }
+            lp.project.rev += 1;
+            lp.project.updated_at = now_secs();
+            (arr.clone(), lp.project.rev)
+        };
+        self.persist_if_saved(project_id)?;
+        Ok((updated, new_rev))
+    }
+
+    /// Update the timbre patch on an existing backing track (`I-01 / I-05`).
+    pub fn set_arrangement_track_timbre(
+        &mut self,
+        project_id: &str,
+        arrangement_id: &str,
+        role: TrackRole,
+        timbre: TrackTimbre,
+    ) -> Result<(Arrangement, u64)> {
+        if !role.is_backing() || timbre.role() != role {
+            return Err(HumfolioError::new(
+                ErrorCode::InvalidTransition,
+                "track timbre does not match backing track role",
+            ));
+        }
+        self.ensure_not_tombstoned(project_id)?;
+        let (updated, new_rev) = {
+            let lp = self.get_live_mut(project_id)?;
+            ensure_state_allows(
+                lp.project.status,
+                &[ProjectStatus::Locked],
+                "SetTrackTimbre",
+            )?;
+            let arr = lp.arrangements.get_mut(arrangement_id).ok_or_else(|| {
+                HumfolioError::new(
+                    ErrorCode::InvalidTransition,
+                    format!("arrangement '{arrangement_id}' not found"),
+                )
+            })?;
+            let track = arr
+                .tracks
+                .iter_mut()
+                .find(|t| t.role == role)
+                .ok_or_else(|| {
+                    HumfolioError::new(
+                        ErrorCode::InvalidTransition,
+                        format!("track {role:?} not present in arrangement"),
+                    )
+                })?;
+            track.timbre = Some(timbre);
             lp.project.rev += 1;
             lp.project.updated_at = now_secs();
             (arr.clone(), lp.project.rev)

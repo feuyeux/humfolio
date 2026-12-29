@@ -8,8 +8,8 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
 use crate::{
-    allowed_clip_frames, ErrorCode, HumfolioError, Locale, Result, MAX_BPM, MAX_MIDI_PITCH,
-    MAX_RELIABLE_RESIDUAL_P95_MS, MIN_BPM, SAMPLE_RATE, TICKS_PER_QUARTER,
+    allowed_clip_frames, ErrorCode, HarmonyFlavor, HumfolioError, Locale, Result, TrackTimbre,
+    MAX_BPM, MAX_MIDI_PITCH, MAX_RELIABLE_RESIDUAL_P95_MS, MIN_BPM, SAMPLE_RATE, TICKS_PER_QUARTER,
 };
 
 /// Project lifecycle state (`02 §8.3`).
@@ -701,19 +701,36 @@ pub enum LeadTimbre {
     #[default]
     Piano,
     ElectricPiano,
+    AcousticGuitar,
     Strings,
+    Violin,
     Flute,
+    Saxophone,
+    SynthLead,
 }
 
 impl LeadTimbre {
-    pub const ALL: [Self; 4] = [Self::Piano, Self::ElectricPiano, Self::Strings, Self::Flute];
+    pub const ALL: [Self; 8] = [
+        Self::Piano,
+        Self::ElectricPiano,
+        Self::AcousticGuitar,
+        Self::Strings,
+        Self::Violin,
+        Self::Flute,
+        Self::Saxophone,
+        Self::SynthLead,
+    ];
 
     pub const fn gm_program(self) -> u8 {
         match self {
             Self::Piano => 0,
             Self::ElectricPiano => 4,
+            Self::AcousticGuitar => 25,
             Self::Strings => 48,
+            Self::Violin => 40,
             Self::Flute => 73,
+            Self::Saxophone => 65,
+            Self::SynthLead => 80,
         }
     }
 }
@@ -724,6 +741,8 @@ pub enum ChordQuality {
     Major,
     Minor,
     Diminished,
+    Sus2,
+    Sus4,
     Major7,
     Minor7,
     Dominant7,
@@ -749,6 +768,8 @@ impl ChordSymbol {
             ChordQuality::Major => &[0, 4, 7],
             ChordQuality::Minor => &[0, 3, 7],
             ChordQuality::Diminished => &[0, 3, 6],
+            ChordQuality::Sus2 => &[0, 2, 7],
+            ChordQuality::Sus4 => &[0, 5, 7],
             ChordQuality::Major7 => &[0, 4, 7, 11],
             ChordQuality::Minor7 => &[0, 3, 7, 10],
             ChordQuality::Dominant7 => &[0, 4, 7, 10],
@@ -776,6 +797,8 @@ impl ChordSymbol {
             ChordQuality::Major => "",
             ChordQuality::Minor => "m",
             ChordQuality::Diminished => "dim",
+            ChordQuality::Sus2 => "sus2",
+            ChordQuality::Sus4 => "sus4",
             ChordQuality::Major7 => "maj7",
             ChordQuality::Minor7 => "m7",
             ChordQuality::Dominant7 => "7",
@@ -804,11 +827,25 @@ pub enum TrackRole {
     Keyboard,
     Guitar,
     Strings,
+    Pad,
+    Pluck,
     Bass,
     Drums,
 }
 
 impl TrackRole {
+    /// All selectable backing accompaniment roles in display order (`I-05`: never includes `MelodyGuide`).
+    pub const ALL_BACKING: [Self; 8] = [
+        Self::Piano,
+        Self::Keyboard,
+        Self::Guitar,
+        Self::Strings,
+        Self::Pad,
+        Self::Pluck,
+        Self::Bass,
+        Self::Drums,
+    ];
+
     /// True iff this role belongs to backing accompaniment (`I-05`: never MelodyGuide).
     pub const fn is_backing(self) -> bool {
         !matches!(self, Self::MelodyGuide)
@@ -822,6 +859,8 @@ impl TrackRole {
             Self::Bass => 3,
             Self::Guitar => 4,
             Self::Strings => 5,
+            Self::Pad => 6,
+            Self::Pluck => 7,
             Self::Drums => 9, // GM percussion channel 10 (0-indexed 9)
         }
     }
@@ -833,8 +872,52 @@ impl TrackRole {
             Self::Keyboard => 4,    // Electric Piano 1
             Self::Guitar => 25,     // Acoustic Guitar (steel)
             Self::Strings => 48,    // String Ensemble 1
+            Self::Pad => 89,        // Warm Pad
+            Self::Pluck => 46,      // Orchestral Harp
             Self::Bass => 33,       // Electric Bass (finger)
             Self::Drums => 0,
+        }
+    }
+
+    pub const fn default_track_id(self) -> &'static str {
+        match self {
+            Self::MelodyGuide => "trk_guide",
+            Self::Piano => "trk_piano",
+            Self::Keyboard => "trk_keyboard",
+            Self::Guitar => "trk_guitar",
+            Self::Strings => "trk_strings",
+            Self::Pad => "trk_pad",
+            Self::Pluck => "trk_pluck",
+            Self::Bass => "trk_bass",
+            Self::Drums => "trk_drums",
+        }
+    }
+
+    pub const fn default_name(self) -> &'static str {
+        match self {
+            Self::MelodyGuide => "Melody Guide",
+            Self::Piano => "Piano",
+            Self::Keyboard => "Keyboard",
+            Self::Guitar => "Acoustic Guitar",
+            Self::Strings => "Strings Ensemble",
+            Self::Pad => "Warm Pad",
+            Self::Pluck => "Harp & Pluck",
+            Self::Bass => "Bass",
+            Self::Drums => "Drums",
+        }
+    }
+
+    pub const fn default_gain_db(self, style: Style) -> f32 {
+        match self {
+            Self::Bass if matches!(style, Style::AcousticGuitar) => -6.5,
+            Self::Strings if matches!(style, Style::AcousticGuitar) => -9.5,
+            Self::Drums => -3.0,
+            Self::Bass => -2.2,
+            Self::Strings => -4.5,
+            Self::Pad => -6.0,
+            Self::Pluck => -4.5,
+            Self::Guitar => -3.5,
+            Self::Piano | Self::Keyboard | Self::MelodyGuide => -1.8,
         }
     }
 }
@@ -855,9 +938,27 @@ pub struct ArrangementTrack {
     pub track_id: String,
     pub name: String,
     pub role: TrackRole,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub timbre: Option<TrackTimbre>,
     pub gain_db: f32,
     pub muted: bool,
     pub events: Vec<TrackEvent>,
+}
+
+impl ArrangementTrack {
+    pub const fn effective_timbre(&self) -> TrackTimbre {
+        match self.timbre {
+            Some(t) => t,
+            None => TrackTimbre::default_for_role(self.role),
+        }
+    }
+
+    pub const fn effective_gm_program(&self) -> u8 {
+        match self.timbre {
+            Some(t) => t.gm_program(),
+            None => self.role.gm_program(),
+        }
+    }
 }
 
 /// Generated arrangement referencing an immutable `Melody` (`02 §8.2`).
@@ -874,6 +975,8 @@ pub struct Arrangement {
     pub lead_timbre: LeadTimbre,
     #[serde(default)]
     pub density: ArrangeDensity,
+    #[serde(default)]
+    pub harmony_flavor: HarmonyFlavor,
     pub template_version: String,
     pub chords: Vec<ChordSlot>,
     pub fixed_bars: Vec<u32>,
@@ -888,6 +991,15 @@ impl Arrangement {
         self.tracks
             .iter()
             .any(|t| t.role.is_backing() && !t.muted && !t.events.is_empty())
+    }
+
+    /// Extract the current backing instrumentation specs from this arrangement.
+    pub fn backing_specs(&self) -> Vec<crate::BackingTrackSpec> {
+        self.tracks
+            .iter()
+            .filter(|t| t.role.is_backing())
+            .map(|t| crate::BackingTrackSpec::new(t.role, t.effective_timbre()))
+            .collect()
     }
 }
 
