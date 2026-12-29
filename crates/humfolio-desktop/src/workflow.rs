@@ -25,9 +25,102 @@ use uuid::Uuid;
 use crate::state::{AppController, StepPage};
 
 impl AppController {
+    /// Commit a new source only after capture or decoding has succeeded.
+    pub(crate) fn detach_project(&mut self) {
+        self.stop_audio();
+        self.active_project_id = None;
+        self.active_prepared_clip = None;
+        self.session = Default::default();
+        self.multi_selected_ids.clear();
+        self.pinned_bars.clear();
+        self.selected_bar = 1;
+        self.playback_mode = humfolio_core::PlaybackMode::SteadyTempo;
+        self.recording_feedback = Default::default();
+    }
+
+    /// The arrangement screen is also the instrument picker. Entering it does
+    /// not lock the draft or generate an arrangement.
+    pub fn navigate(&mut self, page: StepPage) -> Result<()> {
+        if self.is_recording() || self.has_active_job() {
+            return Err(HumfolioError::new(
+                ErrorCode::InvalidTransition,
+                "Finish recording or analysis first",
+            ));
+        }
+        self.stop_audio();
+        if page != StepPage::Record {
+            let snap = self.current_snapshot()?;
+            let p = &snap.project;
+            let locked = p.status == humfolio_core::ProjectStatus::Locked;
+            let has_notes = snap
+                .drafts
+                .iter()
+                .any(|d| Some(&d.draft_id) == p.active_draft_id.as_ref() && !d.notes.is_empty());
+            match page {
+                StepPage::Edit if locked => {
+                    self.fork_draft_from_active()?;
+                }
+                StepPage::Edit if p.active_draft_id.is_none() => {
+                    return Err(HumfolioError::new(
+                        ErrorCode::InvalidTransition,
+                        "No melody to edit",
+                    ))
+                }
+                StepPage::Arrange if !locked && !has_notes => {
+                    return Err(HumfolioError::new(
+                        ErrorCode::InvalidTransition,
+                        "No notes to arrange",
+                    ))
+                }
+                StepPage::Export if !locked || p.active_arrangement_id.is_none() => {
+                    return Err(HumfolioError::new(
+                        ErrorCode::InvalidTransition,
+                        "Generate an arrangement first",
+                    ))
+                }
+                _ => {}
+            }
+        }
+        self.step = page;
+        Ok(())
+    }
+
+    pub fn set_lead_timbre(&mut self, timbre: humfolio_core::LeadTimbre) -> Result<()> {
+        self.stop_audio();
+        let p = self.current_snapshot()?.project;
+        if p.active_arrangement_id.is_some() {
+            self.service.set_lead_timbre(&p.project_id, timbre)?;
+        }
+        self.lead_timbre = timbre;
+        Ok(())
+    }
+
+    pub(crate) fn restore_mix_settings(&mut self, arr: &Arrangement) {
+        self.active_style = arr.style;
+        self.arrange_density = arr.density;
+        self.lead_timbre = arr.lead_timbre;
+        self.pinned_bars.clone_from(&arr.fixed_bars);
+        self.selected_bar = 1;
+        self.playback_mode = humfolio_core::PlaybackMode::SteadyTempo;
+    }
+
+    pub fn generate_song(&mut self, style: Style, seed: u64) -> Result<Arrangement> {
+        self.stop_audio();
+        let snap = self.current_snapshot()?;
+        if snap.project.status == humfolio_core::ProjectStatus::Drafted {
+            self.lock_and_arrange(style, seed).map(|(_, arr)| arr)
+        } else if snap.project.active_arrangement_id.is_some() && self.active_style == style {
+            self.regenerate_arrangement(seed)
+        } else {
+            self.switch_arrange_style(style, seed)
+        }
+    }
+
     /// Load an external audio file for trimming preview (keeps previous workspace on error, `01 R02`).
     pub fn load_file_for_trim(&mut self, path: &Path) -> Result<f64> {
         let decoded = decode_file_to_48k(path, true)?;
+        self.detach_project();
+        self.step = StepPage::Record;
         let dur = decoded.frame_count as f64 / SAMPLE_RATE as f64;
         self.active_waveform = Some(build_waveform_summary(
             &decoded.interleaved,
@@ -95,7 +188,11 @@ impl AppController {
             &clip_id,
             start_frame,
             end_frame,
-            OriginKind::Imported,
+            if self.active_source_path.is_some() {
+                OriginKind::Imported
+            } else {
+                OriginKind::Recorded
+            },
             1,
         )?;
         let clip_bytes = f32_slice_to_bytes(&prep.clip_pcm_48k);
@@ -132,6 +229,7 @@ impl AppController {
         };
         let q = quantize_raw_notes(&pid, &draft_id, &clip_id, &raw_notes, &opts)?;
         self.service.complete_analyze_job(&job.job_id, q.draft)?;
+        self.detach_project();
         self.active_project_id = Some(pid.clone());
         self.active_prepared_clip = Some(prep);
         self.step = StepPage::Edit;
@@ -214,8 +312,11 @@ impl AppController {
         };
         self.service.complete_analyze_job(&job.job_id, draft)?;
 
+        self.detach_project();
         self.active_project_id = Some(pid.clone());
         self.active_prepared_clip = Some(prep);
+        self.selected_bpm = 96;
+        self.selected_meter = Meter::FourFour;
         self.session.selected_event_id = Some("n6".into());
         self.step = StepPage::Edit;
         Ok(pid)
@@ -283,6 +384,7 @@ impl AppController {
         let q = quantize_raw_notes(&pid, &draft_id, &clip_id, &raw_notes, opts)?;
         self.service.complete_analyze_job(&job.job_id, q.draft)?;
 
+        self.detach_project();
         self.active_project_id = Some(pid.clone());
         self.active_prepared_clip = Some(prep);
         self.step = StepPage::Edit;
@@ -290,6 +392,7 @@ impl AppController {
     }
 
     pub fn apply_edit(&mut self, op: EditOp) -> Result<u64> {
+        self.stop_audio();
         let snap = self.current_snapshot()?;
         let draft_id = snap
             .project
@@ -377,7 +480,7 @@ impl AppController {
         let job = self.service.submit_arrange(project_id, req)?;
         self.service.mark_job_running(&job.job_id, 0.5)?;
         let arr_id = format!("arr_{}", Uuid::new_v4().simple());
-        let arr = generate_arrangement_with_density(
+        let mut arr = generate_arrangement_with_density(
             melody,
             &ArrangeParams {
                 arrangement_id: arr_id,
@@ -390,6 +493,7 @@ impl AppController {
             },
             self.arrange_density,
         )?;
+        arr.lead_timbre = self.lead_timbre;
         self.service
             .complete_arrange_job(&job.job_id, arr.clone(), melody.notes())?;
         Ok(arr)
@@ -474,6 +578,7 @@ impl AppController {
 
     /// Re-arrange only `target_bar` while preserving `pinned_bars` and all exterior bars (`01 R08 / T-S01`).
     pub fn rearrange_single_bar(&mut self, target_bar: u32, seed: u64) -> Result<Arrangement> {
+        self.stop_audio();
         let snap = self.current_snapshot()?;
         let pid = snap.project.project_id.clone();
         let mel_id =
@@ -506,6 +611,7 @@ impl AppController {
 
     /// Swap `bar_no`'s chord with its precomputed `alternative` while freezing all exterior bars (`01 R08 / I-01`).
     pub fn swap_bar_chord(&mut self, bar_no: u32) -> Result<Arrangement> {
+        self.stop_audio();
         if self.pinned_bars.contains(&bar_no) {
             return Err(HumfolioError::new(
                 ErrorCode::InvalidTransition,
@@ -551,6 +657,7 @@ impl AppController {
 
     /// Toggle mute on a backing track inside the active arrangement (`I-01 / I-05`).
     pub fn toggle_backing_track_mute(&mut self, role: TrackRole) -> Result<Arrangement> {
+        self.stop_audio();
         let snap = self.current_snapshot()?;
         let arr_id = snap
             .project
@@ -571,6 +678,7 @@ impl AppController {
         role: TrackRole,
         delta_db: f32,
     ) -> Result<Arrangement> {
+        self.stop_audio();
         let snap = self.current_snapshot()?;
         let arr_id = snap
             .project
@@ -612,28 +720,38 @@ impl AppController {
 
     /// Switch active arrangement by ID (e.g. from favorites list).
     pub fn select_arrangement(&mut self, arrangement_id: &str) -> Result<u64> {
+        self.stop_audio();
         let snap = self.current_snapshot()?;
-        let style = snap
+        let arrangement = snap
             .arrangements
             .iter()
-            .find(|a| a.arrangement_id == arrangement_id)
-            .map(|a| a.style);
+            .find(|a| a.arrangement_id == arrangement_id);
         let rev = self
             .service
             .select_active_arrangement(&snap.project.project_id, arrangement_id)?;
-        if let Some(s) = style {
-            self.active_style = s;
+        if let Some(arr) = arrangement {
+            self.restore_mix_settings(arr);
         }
         Ok(rev)
     }
 
     /// Switch between locked melody versions (`v1 / v2`, `01 R07 / I-01`).
     pub fn select_melody_version(&mut self, melody_id: &str) -> Result<u64> {
+        self.stop_audio();
         let snap = self.current_snapshot()?;
         let rev = self
             .service
             .select_active_melody(&snap.project.project_id, melody_id)?;
         self.pinned_bars.clear();
+        self.playback_mode = humfolio_core::PlaybackMode::SteadyTempo;
+        let snap = self.current_snapshot()?;
+        if let Some(a) = snap
+            .arrangements
+            .iter()
+            .find(|a| Some(&a.arrangement_id) == snap.project.active_arrangement_id.as_ref())
+        {
+            self.restore_mix_settings(a);
+        }
         Ok(rev)
     }
 
@@ -649,6 +767,11 @@ impl AppController {
             snap.project.rev,
             &mel_id,
         )?;
+        self.pinned_bars.clear();
+        self.selected_bar = 1;
+        self.playback_mode = humfolio_core::PlaybackMode::SteadyTempo;
+        self.session.selected_event_id = None;
+        self.multi_selected_ids.clear();
         self.step = StepPage::Edit;
         Ok(draft)
     }

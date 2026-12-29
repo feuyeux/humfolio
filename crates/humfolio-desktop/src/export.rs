@@ -6,11 +6,10 @@ use std::path::{Path, PathBuf};
 
 use humfolio_core::quantize::{build_beat_map_from_quantize, quantize_raw_notes, QuantizeOptions};
 use humfolio_core::{
-    BeatMap, ErrorCode, ExportFormat, ExportRecord, HumfolioError, PlaybackMode, RawNote, Result,
-    SAMPLE_RATE,
+    BeatMap, ErrorCode, ExportFormat, ExportRecord, HumfolioError, RawNote, Result, SAMPLE_RATE,
 };
 use humfolio_score::{encode_wav_24bit_stereo, export_midi, export_musicxml, export_staff_pdf};
-use humfolio_synth::{render_arrangement_offline, MixBusMode};
+use humfolio_synth::MixBusMode;
 use uuid::Uuid;
 
 use crate::state::AppController;
@@ -86,43 +85,16 @@ impl AppController {
                     .into_bytes()
             }
             ExportFormat::Midi => export_midi(mel, arr, &snap.project.title)?,
-            ExportFormat::WavBacking => {
+            ExportFormat::WavSong | ExportFormat::WavBacking | ExportFormat::WavMix => {
                 let a = arr.ok_or_else(|| {
                     HumfolioError::new(ErrorCode::InvalidTransition, "arrangement required for WAV")
                 })?;
-                let pcm = render_arrangement_offline(
-                    mel,
-                    a,
-                    self.playback_mode,
-                    MixBusMode::PureBacking,
-                    beat_map,
-                    None,
-                    1,
-                    self.active_sf2.as_deref(),
-                    None,
-                )?;
-                encode_wav_24bit_stereo(&pcm)?
-            }
-            ExportFormat::WavMix => {
-                let a = arr.ok_or_else(|| {
-                    HumfolioError::new(ErrorCode::InvalidTransition, "arrangement required for WAV")
-                })?;
-                let vocal = self
-                    .active_prepared_clip
-                    .as_ref()
-                    .map(|p| (p.clip_pcm_48k.as_slice(), p.source_clip.channels));
-                let pcm = render_arrangement_offline(
-                    mel,
-                    a,
-                    PlaybackMode::FollowVocal,
-                    MixBusMode::VocalMix,
-                    beat_map,
-                    vocal.map(|v| v.0),
-                    vocal.map_or(1, |v| v.1),
-                    self.active_sf2.as_deref(),
-                    None,
-                )?;
-                encode_wav_24bit_stereo(&pcm)?
+                let bus = match format {
+                    ExportFormat::WavSong => MixBusMode::GuideAudition,
+                    ExportFormat::WavMix => MixBusMode::VocalMix,
+                    _ => MixBusMode::PureBacking,
+                };
+                encode_wav_24bit_stereo(&self.render_mix(mel, a, bus, beat_map)?)?
             }
         };
 

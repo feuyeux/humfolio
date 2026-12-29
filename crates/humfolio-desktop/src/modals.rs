@@ -36,6 +36,8 @@ pub fn render_modals(
     mut save_title_input: Signal<String>,
     ui: &UiSnapshot,
 ) -> Element {
+    let zh = ui.cat.locale == Locale::Zh;
+    let active_locale = ui.cat.locale;
     let mut target_meter = use_signal(|| ui.meter);
     let mut target_key_idx = use_signal(|| 0usize);
     let mut overlap_err = use_signal(|| Option::<String>::None);
@@ -49,18 +51,18 @@ pub fn render_modals(
                 rsx! {
                     div { class: "modal-backdrop",
                         div { class: "modal", role: "dialog", aria_modal: "true", aria_label: "Background Job Progress",
-                            h3 { "{job.label}" }
+                            h3 { if zh {"正在提取主旋律…"} else {"Extracting melody…"} }
                             div { class: "progress-bar",
                                 div { class: "progress-fill", style: format!("width: {pct:.0}%;") }
                             }
-                            p { class: "muted", "{pct:.0}% · UI remains responsive" }
+                            p { class: "muted", "{pct:.0}%" }
                             button {
                                 class: "danger",
                                 onclick: move |_| {
                                     ctrl.write().cancel_async_job();
-                                    status_msg.set("Cancellation requested…".into());
+                                    status_msg.set(String::new());
                                 },
-                                "Cancel"
+                                if zh {"取消"} else {"Cancel"}
                             }
                         }
                     }
@@ -72,8 +74,8 @@ pub fn render_modals(
         if *show_rebeat.read() {
             div { class: "modal-backdrop",
                 div { class: "modal", role: "dialog", aria_modal: "true", aria_label: "Meter and Key Signature",
-                    h3 { "Meter / Key Signature (Spelling Only)" }
-                    p { class: "muted", "Changing key changes pitch spelling only — sounding MIDI pitches are never transposed." }
+                    h3 { if zh {"拍号与调号"} else {"Meter / Key Signature (Spelling Only)"} }
+                    p { class: "muted", if zh {"更改调号只会改变记谱方式，实际音高保持不变。"} else {"Changing key changes pitch spelling only — sounding MIDI pitches are never transposed."} }
                     div { class: "controls",
                         button {
                             class: if *target_meter.read() == Meter::FourFour { "primary" } else { "" },
@@ -97,7 +99,7 @@ pub fn render_modals(
                     }
                     if let Some(ref conflict) = *overlap_err.read() {
                         div { class: "warn-bar", role: "alert",
-                            strong { "Overlap conflict: {conflict}" }
+                            strong { if zh {"音符出现重叠"} else {"Overlap conflict: {conflict}"} }
                             div { class: "controls",
                                 button {
                                     class: "primary",
@@ -114,19 +116,19 @@ pub fn render_modals(
                                             Ok(_) => {
                                                 overlap_err.set(None);
                                                 show_rebeat.set(false);
-                                                status_msg.set("Applied meter/key (shortened overlapping note)".into());
+                                                status_msg.set(String::new());
                                             }
                                             Err(e) => status_msg.set(format!("{e}")),
                                         }
                                     },
-                                    "Shorten Previous Note"
+                                    if zh {"缩短前一个音符"} else {"Shorten Previous Note"}
                                 }
                                 button {
                                     onclick: move |_| {
                                         overlap_err.set(None);
                                         show_rebeat.set(false);
                                     },
-                                    "Abort Rebeat"
+                                    if zh {"取消调整"} else {"Abort Rebeat"}
                                 }
                             }
                         }
@@ -146,7 +148,7 @@ pub fn render_modals(
                                     }) {
                                         Ok(_) => {
                                             show_rebeat.set(false);
-                                            status_msg.set("Updated meter/key signature".into());
+                                            status_msg.set(String::new());
                                         }
                                         Err(e) if e.code == ErrorCode::NoteOverlap => {
                                             overlap_err.set(Some(e.message));
@@ -154,9 +156,9 @@ pub fn render_modals(
                                         Err(e) => status_msg.set(format!("{e}")),
                                     }
                                 },
-                                "Apply"
+                                if zh {"应用"} else {"Apply"}
                             }
-                            button { onclick: move |_| { overlap_err.set(None); show_rebeat.set(false); }, "Close" }
+                            button { onclick: move |_| { overlap_err.set(None); show_rebeat.set(false); }, if zh {"关闭"} else {"Close"} }
                         }
                     }
                 }
@@ -241,7 +243,7 @@ pub fn render_modals(
                                         tap_beats_ms.write().clear();
                                         show_tap_beat.set(false);
                                     },
-                                    if is_zh { "关闭" } else { "Close" }
+                                    if is_zh { "关闭" } else {"Close"}
                                 }
                             }
                         }
@@ -253,8 +255,8 @@ pub fn render_modals(
         if *show_library.read() {
             div { class: "modal-backdrop",
                 div { class: "modal", role: "dialog", aria_modal: "true", aria_label: "Project Library",
-                    h3 { "Project Library" }
-                    div { class: "controls",
+                    h3 { if zh {"作品库"} else {"Library"} }
+                    if ctrl.read().active_project_id.is_some() { div { class: "controls",
                         input {
                             aria_label: "Project Title",
                             value: "{save_title_input}",
@@ -268,30 +270,33 @@ pub fn render_modals(
                                 let mut c = ctrl.write();
                                 if let Some(pid) = c.active_project_id.clone() {
                                     match c.service_mut().save_project(&pid, &t) {
-                                        Ok(r) => status_msg.set(format!("Saved '{t}' (rev {r})")),
+                                        Ok(_) => {show_library.set(false); status_msg.set(if zh {format!("已保存「{t}」")} else {format!("Saved {t}")});},
                                         Err(e) => status_msg.set(format!("{e}")),
                                     }
                                 }
                             },
-                            "Save Current"
+                            if zh {"保存当前作品"} else {"Save current"}
                         }
                     }
-                    p { class: "muted", "{ui.cat.delete_confirm_note}" }
+                    }
+                    if ui.saved_projects.is_empty() {
+                        p { class:"muted",if zh {"保存后的作品会显示在这里。"} else {"Saved projects appear here."} }
+                    } else { p { class: "muted", "{ui.cat.delete_confirm_note}" } }
                     for p in ui.saved_projects.iter() {
                         {
                             let pid_open = p.project_id.clone();
                             let pid_del = p.project_id.clone();
                             rsx! {
                                 div { class: "row-between lib-row",
-                                    span { "{p.title} (rev {p.rev})" }
+                                    span { "{p.title}" }
                                     div { class: "controls",
                                         button {
                                             onclick: move |_| {
-                                                if ctrl.write().open_saved_project(&pid_open).is_ok() {
-                                                    show_library.set(false);
-                                                }
+                                                let result=ctrl.write().open_saved_project(&pid_open);
+                                                if result.is_ok() {show_library.set(false);}
+                                                crate::views::report(status_msg,result,active_locale);
                                             },
-                                            "Open"
+                                            if zh {"打开"} else {"Open"}
                                         }
                                         button {
                                             class: "danger",
@@ -305,14 +310,14 @@ pub fn render_modals(
                                                     status_msg.set(format!("{error}"));
                                                 }
                                             },
-                                            "Delete"
+                                            if zh {"删除"} else {"Delete"}
                                         }
                                     }
                                 }
                             }
                         }
                     }
-                    button { onclick: move |_| show_library.set(false), "Close" }
+                    button { onclick: move |_| show_library.set(false), if zh {"关闭"} else {"Close"} }
                 }
             }
         }
@@ -320,9 +325,19 @@ pub fn render_modals(
         if *show_diag.read() {
             div { class: "modal-backdrop",
                 div { class: "modal", role: "dialog", aria_modal: "true", aria_label: "Diagnostic Summary",
-                    h3 { "Diagnostic Summary (Privacy Preview)" }
-                    pre { class: "diag-pre", "{ui.diag_json}" }
-                    button { onclick: move |_| show_diag.set(false), "Close" }
+                    h3 { if zh {"设置"} else {"Settings"} }
+                    label { class:"controls", if zh {"语言"} else {"Language"}
+                        select { value: "{active_locale.code()}",
+                            onchange: move |ev| {
+                                if let Some(loc)=Locale::from_tag(&ev.value()){ctrl.write().switch_language(loc);}
+                            },
+                            for loc in Locale::ALL { option {value:"{loc.code()}", selected:loc==active_locale,"{loc.autonym()}"} }
+                        }
+                    }
+                    details {class:"options",summary { if zh {"诊断信息"} else {"Diagnostics"} }
+                        pre { class: "diag-pre", "{ui.diag_json}" }
+                    }
+                    button { onclick: move |_| show_diag.set(false), if zh {"关闭"} else {"Close"} }
                 }
             }
         }
@@ -336,12 +351,13 @@ pub fn export_with_dialog(
     default_name: &str,
     ext: &str,
 ) {
+    ctrl.write().stop_audio();
     if let Some(raw_path) = rfd::FileDialog::new()
         .set_file_name(default_name)
         .add_filter(ext, &[ext])
         .save_file()
     {
-        let safe_path = AppController::collision_safe_path(&raw_path);
+        let safe_path = AppController::collision_safe_path(&raw_path.with_extension(ext));
         let mut c = ctrl.write();
         let bm = c.current_snapshot().ok().and_then(|s| {
             let active_mid = s.project.active_melody_id.as_deref();
@@ -353,7 +369,11 @@ pub fn export_with_dialog(
                 .or_else(|| s.beat_maps.last().cloned())
         });
         match c.export_artifact(fmt, &safe_path, bm.as_ref()) {
-            Ok(p) => status_msg.set(format!("Exported -> {}", p.display())),
+            Ok(p) => status_msg.set(if c.active_locale() == Locale::Zh {
+                format!("已导出到 {}", p.display())
+            } else {
+                format!("Saved to {}", p.display())
+            }),
             Err(e) => status_msg.set(format!("{e}")),
         }
     }

@@ -61,6 +61,8 @@ fn sample_arrangement(project_id: &str, melody_id: &str) -> Arrangement {
         parent_arrangement_id: None,
         style: Style::LightPop,
         seed: 41,
+        density: Default::default(),
+        lead_timbre: Default::default(),
         template_version: "1.0".into(),
         chords: vec![],
         fixed_bars: vec![],

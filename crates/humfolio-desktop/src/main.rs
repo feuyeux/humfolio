@@ -27,16 +27,21 @@ use brand::{topbar_logo_data_uri, APP_ICON_PNG};
 use modals::render_modals;
 use record_view::render_record_step;
 use styles::APP_CSS;
-use views::{render_edit_step, render_export_step, UiSnapshot};
+use views::{go, icon, render_edit_step, render_export_step, UiSnapshot};
 
 fn main() {
     let mut cfg = Config::new()
         .with_window(
             WindowBuilder::new()
                 .with_title(BRAND_NAME)
+                .with_inner_size(dioxus::desktop::tao::dpi::LogicalSize::new(1080., 760.))
                 .with_resizable(true),
         )
         .with_navigation_handler(is_allowed_local_webview_url);
+    #[cfg(target_os = "windows")]
+    {
+        cfg = cfg.with_menu(None);
+    }
 
     match icon_from_memory::<Icon>(APP_ICON_PNG) {
         Ok(icon) => cfg = cfg.with_icon(icon),
@@ -77,7 +82,7 @@ fn App() -> Element {
     let show_staff_in_arrange = use_signal(|| false);
     let show_all_doubts = use_signal(|| false);
     let show_note_list = use_signal(|| false);
-    let save_title_input = use_signal(|| "My Humfolio Song".to_string());
+    let mut save_title_input = use_signal(|| "我的哼唱".to_string());
 
     // Live UI ticker (~12.5 Hz) strictly while recording, playing, or running a background job,
     // plus one trailing tick when returning to idle so buttons/playhead reset cleanly.
@@ -92,13 +97,18 @@ fn App() -> Element {
                     c.has_active_job(),
                 )
             };
+            if ctrl.read().recording_elapsed_sec() >= 120.0 {
+                let locale = ctrl.read().active_locale();
+                views::report(status_msg, ctrl.write().stop_recording(), locale);
+            }
+            if was_active && !active {
+                ctrl.write().stop_audio();
+            }
             if has_job {
                 let done = ctrl.write().poll_async_job();
                 if let Some(res) = done {
-                    match res {
-                        Ok(_) => status_msg.set("Score generated".into()),
-                        Err(e) => status_msg.set(format!("{e}")),
-                    }
+                    let locale = ctrl.read().active_locale();
+                    views::report(status_msg, res, locale);
                 }
             }
             if active || was_active {
@@ -109,34 +119,21 @@ fn App() -> Element {
     });
     let _tick = *live_tick.read();
 
-    let (active_locale, step, rev, title, saved, has_draft, has_locked, ui) = {
+    let (active_locale, step, title, has_draft, ui) = {
         let c = ctrl.read();
         let snap = c.current_snapshot().ok();
-        let rev = snap.as_ref().map_or(0, |s| s.project.rev);
-        let title = snap.as_ref().map_or_else(
-            || {
-                if c.active_locale() == Locale::Zh {
-                    "未命名项目".to_string()
-                } else {
-                    "Untitled Project".to_string()
-                }
-            },
-            |s| s.project.title.clone(),
-        );
-        let saved = snap.as_ref().is_some_and(|s| s.project.saved);
+        let title = snap.as_ref().map(|s| s.project.title.clone());
         let has_draft = snap
             .as_ref()
             .is_some_and(|s| s.project.active_draft_id.is_some());
-        let draft_notes = snap
-            .as_ref()
-            .and_then(|s| {
-                s.project
-                    .active_draft_id
-                    .as_deref()
-                    .and_then(|did| s.drafts.iter().find(|d| d.draft_id == did))
-            })
-            .map(|d| d.notes.clone())
-            .unwrap_or_default();
+        let draft = snap.as_ref().and_then(|s| {
+            s.project
+                .active_draft_id
+                .as_deref()
+                .and_then(|did| s.drafts.iter().find(|d| d.draft_id == did))
+        });
+        let meter = draft.map_or(c.selected_meter, |d| d.meter);
+        let draft_notes = draft.map(|d| d.notes.clone()).unwrap_or_default();
         let doubt_ids: Vec<String> = draft_notes
             .iter()
             .filter(|n| !n.doubt_reasons.is_empty() && !n.confirmed_doubt)
@@ -178,7 +175,7 @@ fn App() -> Element {
         let active_arrangement_id = snap
             .as_ref()
             .and_then(|s| s.project.active_arrangement_id.clone());
-        let has_locked = active_melody_id.is_some();
+
         let has_reliable_beat_map = snap.as_ref().is_some_and(|s| {
             active_melody_id
                 .as_deref()
@@ -189,7 +186,11 @@ fn App() -> Element {
             .as_ref()
             .map(|w| w.peaks.clone())
             .unwrap_or_default();
-        let diag_json = serde_json::to_string_pretty(&c.diagnostic_summary()).unwrap_or_default();
+        let diag_json = if *show_diag.read() {
+            serde_json::to_string_pretty(&c.diagnostic_summary()).unwrap_or_default()
+        } else {
+            String::new()
+        };
 
         let active_loc = c.active_locale();
         let active_mel = snap.as_ref().and_then(|s| {
@@ -198,18 +199,24 @@ fn App() -> Element {
                 .and_then(|mid| s.melodies.iter().find(|m| m.melody_id() == mid))
         });
         let arrange_timeline_svg = match (active_mel, active_arr) {
-            (Some(mel), Some(arr)) => render_arrangement_timeline_svg(
-                mel,
-                arr,
-                c.playhead_tick(),
-                c.selected_bar,
-                &c.pinned_bars,
-                active_loc,
-            ),
+            (Some(mel), Some(arr))
+                if c.step == StepPage::Arrange && !*show_staff_in_arrange.read() =>
+            {
+                render_arrangement_timeline_svg(
+                    mel,
+                    arr,
+                    c.playhead_tick(),
+                    c.selected_bar,
+                    &c.pinned_bars,
+                    active_loc,
+                )
+            }
             _ => String::new(),
         };
         let arrange_staff_svg = match (snap.as_ref(), active_mel) {
-            (Some(s), Some(mel)) => {
+            (Some(s), Some(mel))
+                if c.step == StepPage::Arrange && *show_staff_in_arrange.read() =>
+            {
                 let chord_slice = active_arr.map(|a| a.chords.as_slice());
                 humfolio_score::render_staff_svg(mel, chord_slice, &s.project.title, 4)
                     .unwrap_or_default()
@@ -222,11 +229,27 @@ fn App() -> Element {
         } else {
             Vec::new()
         };
+        let score_range = views::score_range(
+            &draft_notes,
+            if c.step == StepPage::Edit {
+                c.playhead_tick()
+            } else {
+                None
+            },
+            c.session.selected_event_id.as_deref(),
+            meter,
+        );
         let ui = UiSnapshot {
+            score_range,
+            audition_source: c.audition_source,
             cat: c.catalog(),
             prefs_view: c.prefs().view,
             show_names: c.prefs().show_note_names,
-            svg_markup: c.render_current_score_svg((0, 15_360)),
+            svg_markup: if c.step == StepPage::Edit {
+                c.render_current_score_svg(score_range)
+            } else {
+                String::new()
+            },
             selected_id: c.session.selected_event_id.clone(),
             is_recording,
             is_playing: c.is_playing_audio(),
@@ -244,8 +267,16 @@ fn App() -> Element {
             preroll_enabled: c.preroll_enabled,
             selected_input_device: c.selected_input_device.clone(),
             input_devices: c.input_devices.clone(),
-            bpm: c.selected_bpm,
-            meter: c.selected_meter,
+            bpm: if c.step == StepPage::Record {
+                c.selected_bpm
+            } else {
+                draft.map_or(c.selected_bpm, |d| d.bpm)
+            },
+            meter: if c.step == StepPage::Record {
+                c.selected_meter
+            } else {
+                meter
+            },
             trim_s: c.trim_start_sec,
             trim_e: c.trim_end_sec,
             waveform_peaks: peaks,
@@ -275,20 +306,44 @@ fn App() -> Element {
             active_job: c.active_job_view(),
             has_audio: c.active_decoded.is_some(),
             total_dur_sec: c.active_duration_sec(),
-            saved_projects: c.list_saved_projects(),
+            saved_projects: if *show_library.read() {
+                c.list_saved_projects()
+            } else {
+                Vec::new()
+            },
             diag_json,
         };
-        (
-            c.active_locale(),
-            c.step,
-            rev,
-            title,
-            saved,
-            has_draft,
-            has_locked,
-            ui,
-        )
+        (c.active_locale(), c.step, title, has_draft, ui)
     };
+    let zh = active_locale == Locale::Zh;
+    let busy = ui.is_recording || ui.active_job.is_some();
+    let has_song = ui.active_arrangement_id.is_some();
+    let stages = [
+        (
+            StepPage::Record,
+            if zh { "哼唱" } else { ui.cat.step_record },
+            true,
+        ),
+        (
+            StepPage::Edit,
+            if zh { "主旋律" } else { ui.cat.step_edit },
+            has_draft,
+        ),
+        (
+            StepPage::Arrange,
+            if zh { "编曲" } else { ui.cat.step_arrange },
+            !ui.draft_notes.is_empty() || ui.active_melody_id.is_some(),
+        ),
+        (
+            StepPage::Export,
+            if zh { "导出" } else { ui.cat.step_export },
+            has_song,
+        ),
+    ];
+    let current = stages
+        .iter()
+        .position(|(p, _, _)| *p == step)
+        .unwrap_or_default();
 
     rsx! {
         style { {APP_CSS} }
@@ -305,34 +360,28 @@ fn App() -> Element {
                     }
                     return;
                 }
+                if busy {return;}
                 let mods = ev.modifiers();
                 match ev.key() {
                     Key::Escape => {
                         ctrl.write().stop_audio();
                     }
-                    Key::Character(ref ch) if ch == " " => {
+                    Key::Character(ref ch) if ch == " " && (step != StepPage::Record || ui.has_audio) => {
+                        ev.prevent_default();
                         if let Err(e) = ctrl.write().toggle_play_pause() {
                             status_msg.set(format!("{e}"));
                         }
                     }
                     Key::Character(ref ch)
-                        if (ch == "z" || ch == "Z") && (mods.meta() || mods.ctrl()) =>
+                        if step == StepPage::Edit && (ch == "z" || ch == "Z") && (mods.meta() || mods.ctrl()) =>
                     {
                         let op = if mods.shift() { EditOp::Redo } else { EditOp::Undo };
                         if let Err(e) = ctrl.write().apply_edit(op) {
                             status_msg.set(format!("{e}"));
                         }
                     }
-                    Key::ArrowLeft if step == StepPage::Edit => {
-                        if let Some(id) = ctrl.write().select_adjacent_note(-1) {
-                            status_msg.set(format!("Selected {id}"));
-                        }
-                    }
-                    Key::ArrowRight if step == StepPage::Edit => {
-                        if let Some(id) = ctrl.write().select_adjacent_note(1) {
-                            status_msg.set(format!("Selected {id}"));
-                        }
-                    }
+                    Key::ArrowLeft if step == StepPage::Edit => {ctrl.write().select_adjacent_note(-1);}
+                    Key::ArrowRight if step == StepPage::Edit => {ctrl.write().select_adjacent_note(1);}
                     _ => {}
                 }
             },
@@ -341,68 +390,41 @@ fn App() -> Element {
                     img { class: "brand-logo", src: "{logo_uri}", alt: "{BRAND_NAME}", width: "32", height: "32" }
                     span { "{BRAND_NAME}" }
                 }
-                nav { class: "steps", aria_label: "Workflow Steps",
-                    button {
-                        class: if step == StepPage::Record { "step active" } else { "step" },
-                        aria_current: if step == StepPage::Record { "step" } else { "false" },
-                        onclick: move |_| ctrl.write().step = StepPage::Record,
-                        "1. {ui.cat.step_record}"
-                    }
-                    button {
-                        class: if step == StepPage::Edit { "step active" } else { "step" },
-                        aria_current: if step == StepPage::Edit { "step" } else { "false" },
-                        disabled: !has_draft,
-                        onclick: move |_| ctrl.write().step = StepPage::Edit,
-                        "2. {ui.cat.step_edit}"
-                    }
-                    button {
-                        class: if step == StepPage::Arrange { "step active" } else { "step" },
-                        aria_current: if step == StepPage::Arrange { "step" } else { "false" },
-                        disabled: !has_locked,
-                        onclick: move |_| ctrl.write().step = StepPage::Arrange,
-                        "3. {ui.cat.step_arrange}"
-                    }
-                    button {
-                        class: if step == StepPage::Export { "step active" } else { "step" },
-                        aria_current: if step == StepPage::Export { "step" } else { "false" },
-                        disabled: !has_locked,
-                        onclick: move |_| ctrl.write().step = StepPage::Export,
-                        "4. {ui.cat.step_export}"
-                    }
-                }
-                div { class: "toolbar-right",
-                    span { class: "badge", if saved { "{ui.cat.state_saved}" } else { "{ui.cat.state_unsaved}" } }
-                    button { onclick: move |_| show_library.set(true), "Library" }
-                    button { onclick: move |_| show_diag.set(true), "Diag" }
-                    select {
-                        aria_label: "Language",
-                        value: "{active_locale.code()}",
-                        onchange: move |ev| {
-                            if let Some(loc) = Locale::from_tag(&ev.value()) {
-                                ctrl.write().switch_language(loc);
-                            }
-                        },
-                        for loc in Locale::ALL {
-                            option { value: "{loc.code()}", selected: loc == active_locale, "{loc.autonym()}" }
+                nav { class: "steps", aria_label: if zh {"创作步骤"} else {"Steps"},
+                    for (index, (page, label, ready)) in stages.into_iter().enumerate() {
+                        if index > 0 { span { class: "connector" } }
+                        button {
+                            class: if page == step { "step current" } else if index < current { "step done" } else { "step" },
+                            aria_current: if page == step { "step" } else { "false" },
+                            disabled: busy || !ready,
+                            onclick: move |_| go(ctrl, status_msg, page),
+                            span { if index < current { {icon("check")} } else { "{index + 1}" } }
+                            "{label}"
                         }
                     }
                 }
-            }
-
-            main { class: "content",
-                div { class: "row-between meta-bar",
-                    div {
-                        strong { "{title}" }
-                        span { class: "muted", " · rev {rev} · {ui.bpm} BPM · {ui.meter.beats_per_bar()}/{ui.meter.beat_unit()}" }
+                div { class: "toolbar-right",
+                    button { class: "plain", disabled: busy,
+                        onclick: move |_| {
+                            if let Some(ref name) = title {save_title_input.set(name.clone());}
+                            show_library.set(true);
+                        },
+                        {icon("folder")} if zh {"作品库"} else {"Library"}
                     }
-                    span { class: "muted", "{ui.cat.local_privacy_notice}" }
+                    button { class: "plain", disabled: busy, title: if zh {"设置"} else {"Settings"},
+                        onclick: move |_| show_diag.set(true), {icon("settings")}
+                    }
                 }
+            }
+            main { class: "content",
                 if !status_msg.read().is_empty() {
-                    div { class: "status", "{status_msg}" }
+                    div { class: "status", role: "status",
+                        span { "{status_msg}" }
+                        button { class: "plain", onclick: move |_| status_msg.set(String::new()), "×" }
+                    }
                 }
-
                 if step == StepPage::Record {
-                    {render_record_step(ctrl, status_msg, save_title_input, &ui)}
+                    {render_record_step(ctrl, status_msg, &ui)}
                 }
                 if step == StepPage::Edit {
                     {render_edit_step(ctrl, status_msg, show_rebeat, show_all_doubts, show_note_list, &ui)}

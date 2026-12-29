@@ -128,6 +128,8 @@ pub fn render_melody_only_offline(
         parent_arrangement_id: None,
         style: humfolio_core::Style::PianoBallad,
         seed: 0,
+        density: Default::default(),
+        lead_timbre: Default::default(),
         template_version: "1.0.0".into(),
         chords: vec![],
         fixed_bars: vec![],

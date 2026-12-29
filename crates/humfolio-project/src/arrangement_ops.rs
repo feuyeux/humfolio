@@ -10,6 +10,29 @@ use humfolio_core::{
 use crate::service::{ensure_state_allows, now_secs, ProjectService};
 
 impl ProjectService {
+    /// Change only the instrument used to render the immutable melody.
+    pub fn set_lead_timbre(
+        &mut self,
+        project_id: &str,
+        timbre: humfolio_core::LeadTimbre,
+    ) -> Result<()> {
+        self.ensure_not_tombstoned(project_id)?;
+        let lp = self.get_live_mut(project_id)?;
+        ensure_state_allows(lp.project.status, &[ProjectStatus::Locked], "SetLeadTimbre")?;
+        let arr = lp
+            .project
+            .active_arrangement_id
+            .as_ref()
+            .and_then(|id| lp.arrangements.get_mut(id))
+            .ok_or_else(|| {
+                HumfolioError::new(ErrorCode::InvalidTransition, "no active arrangement")
+            })?;
+        arr.lead_timbre = timbre;
+        lp.project.rev += 1;
+        lp.project.updated_at = now_secs();
+        self.persist_if_saved(project_id)
+    }
+
     /// Toggle mute on a backing track inside `arrangement_id` without altering locked melody (`I-01 / I-05`).
     pub fn toggle_arrangement_track_mute(
         &mut self,

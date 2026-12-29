@@ -1,4 +1,8 @@
 #![forbid(unsafe_code)]
+#![expect(
+    clippy::cast_precision_loss,
+    reason = "waveform bucket indices are bounded by the preview size"
+)]
 
 //! Step 1 (`Record / Import`) view with live elapsed timer, RMS level meter, scrolling peak
 //! waveform, explicit microphone refresh, and clear post-stop outcome banners.
@@ -7,580 +11,254 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use dioxus::prelude::*;
 use humfolio_core::{Locale, Meter};
-use humfolio_desktop::{AppController, RecordingFeedback};
+use humfolio_desktop::{AppController, RecordingFeedback, StepPage};
 use humfolio_infer::TranscriptionSensitivity;
 
-use crate::views::UiSnapshot;
+use crate::views::{icon, playback, report, UiSnapshot};
+use humfolio_audio::AuditionSource;
 
 pub fn render_record_step(
     mut ctrl: Signal<AppController>,
-    mut status_msg: Signal<String>,
-    save_title_input: Signal<String>,
+    status_msg: Signal<String>,
     ui: &UiSnapshot,
 ) -> Element {
-    let cat = &ui.cat;
-    let is_recording = ui.is_recording;
-    let is_zh = cat.locale == Locale::Zh;
+    let locale = ui.cat.locale;
+    let is_zh = locale == Locale::Zh;
+    let live = ui.is_recording;
+    let ready = !live && ui.has_audio;
     let cur_meter = ui.meter;
-    let rms_pct = (f64::from(ui.rec_rms) * 260.0).clamp(0.0, 100.0);
-    let peak_pct = (f64::from(ui.rec_peak_rms) * 100.0).clamp(0.0, 100.0);
-    let display_sec = if ui.rec_sec > 0.05 {
-        ui.rec_sec
-    } else {
-        ui.rec_wall_sec
-    };
-    let min_progress_pct = (display_sec / 5.0 * 100.0).clamp(0.0, 100.0);
-    let remain_sec = (5.0 - display_sec).max(0.0);
     let selected_dev = ui.selected_input_device.clone().unwrap_or_default();
-    let stop_label = if is_zh {
-        format!("结束录音（{display_sec:.1}s）")
-    } else {
-        format!("Stop Recording ({display_sec:.1}s)")
-    };
-    let cancel_label = if is_zh { "取消" } else { "Cancel" };
-    let refresh_label = if is_zh {
-        "刷新麦克风"
-    } else {
-        "Refresh Mic"
-    };
-    let meter_text = if is_zh {
-        format!("实时 {rms_pct:.0}% · 峰值 {peak_pct:.0}%")
-    } else {
-        format!("Live {rms_pct:.0}% · Peak {peak_pct:.0}%")
-    };
-    let min_hint_text = if display_sec >= 5.0 {
-        if is_zh {
-            "✓ 已满 5 秒，可随时点击「结束录音」".to_string()
-        } else {
-            "✓ 5s minimum reached — click Stop Recording anytime".to_string()
-        }
-    } else if is_zh {
-        format!("至少录满 5 秒（还差 {remain_sec:.1}s）")
-    } else {
-        format!("Minimum 5s ({remain_sec:.1}s left)")
-    };
-    let captured_frames_label = if is_zh {
-        format!("已采集：{:.1}s", ui.rec_sec)
-    } else {
-        format!("Captured: {:.1}s", ui.rec_sec)
-    };
-    let wave_bars: &[(f32, f32)] = if ui.is_recording {
+    let length = ui.trim_e - ui.trim_s;
+    let valid = (5.0..=120.0).contains(&length);
+    let wave = if live {
         &ui.rec_live_peaks
     } else {
         &ui.waveform_peaks
     };
-    let wave_heading = if ui.is_recording {
-        if is_zh {
-            format!("实时录音波形 · {}", ui.rec_device_name)
-        } else {
-            format!("Live Input Waveform · {}", ui.rec_device_name)
-        }
-    } else if ui.waveform_source_label.is_empty() {
-        if is_zh {
-            "当前波形：暂无音频".to_string()
-        } else {
-            "Waveform: no audio loaded".to_string()
-        }
-    } else if is_zh {
-        format!("当前波形：{}", ui.waveform_source_label)
-    } else {
-        format!("Waveform: {}", ui.waveform_source_label)
+    let total = ui.total_dur_sec.max(0.01);
+    let missing = ui.rec_wall_sec > 1.5 && (ui.rec_sec < 0.05 || ui.rec_peak_rms < 0.002);
+    let quiet = matches!(ui.rec_feedback, RecordingFeedback::CapturedSilent { .. });
+    let level = (ui.rec_rms * 400.).clamp(0., 100.);
+    let remaining = (5. - ui.rec_sec).max(0.);
+    let can_resume = ui.has_vocal_clip;
+    let arranged = ui.active_melody_id.is_some();
+    let analyze = move |_| {
+        ctrl.write().stop_audio();
+        let title = if is_zh { "我的哼唱" } else { "My melody" };
+        report(
+            status_msg,
+            ctrl.write().start_analyze_async(Some(title)),
+            locale,
+        );
     };
-
-    let (feedback_class, feedback_role, feedback_text) =
-        format_recording_feedback(&ui.rec_feedback, cat.locale);
-    let show_confirm_actions = matches!(
-        ui.rec_feedback,
-        RecordingFeedback::CapturedReady { .. } | RecordingFeedback::CapturedSilent { .. }
-    ) && ui.has_audio;
-    let is_captured_ready = matches!(ui.rec_feedback, RecordingFeedback::CapturedReady { .. });
-    let play_btn_label = if ui.is_playing {
-        if is_zh {
-            format!("⏹ 停止试听 ({:.1}s)", ui.playhead_sec)
-        } else {
-            format!("⏹ Stop ({:.1}s)", ui.playhead_sec)
-        }
-    } else if is_zh {
-        "▶ 试听选段".to_string()
-    } else {
-        "▶ Play Selection".to_string()
-    };
-    let retake_label = if is_zh {
-        "↻ 重新录制"
-    } else {
-        "↻ Retake"
-    };
-
     rsx! {
-        section { class: "card",
-            h2 { "{cat.step_record}" }
-            div { class: "controls",
-                if !ui.is_recording {
-                    button {
-                        class: "primary",
-                        onclick: move |_| {
-                            let res = ctrl.write().start_recording();
-                            match res {
-                                Ok(()) => {
-                                    let dev = ctrl.read().recording_device_name();
-                                    status_msg.set(if is_zh {
-                                        format!("正在通过「{dev}」录音… 请至少唱满 5 秒")
-                                    } else {
-                                        format!("Recording from '{dev}'... sing for at least 5s")
-                                    });
-                                }
-                                Err(e) => status_msg.set(if is_zh {
-                                    format!("无法开始录音：{e}")
-                                } else {
-                                    format!("Could not start recording: {e}")
-                                }),
-                            }
-                        },
-                        "{cat.start_recording}"
-                    }
-                } else {
-                    button {
-                        class: "danger",
-                        onclick: move |_| match ctrl.write().stop_recording() {
-                            Ok(d) => status_msg.set(if is_zh {
-                                format!("已结束录音，共录到 {d:.1} 秒，请先试听确认。")
-                            } else {
-                                format!("Recording stopped: captured {d:.1}s. Listen back to confirm.")
-                            }),
-                            Err(e) => status_msg.set(if is_zh {
-                                format!("录音未完成：{e}")
-                            } else {
-                                format!("Recording incomplete: {e}")
-                            }),
-                        },
-                        "{stop_label}"
-                    }
-                    button {
-                        onclick: move |_| {
-                            ctrl.write().cancel_recording();
-                            status_msg.set(if is_zh {
-                                "已取消本次录音".into()
-                            } else {
-                                "Recording cancelled".into()
-                            });
-                        },
-                        "{cancel_label}"
-                    }
-                }
-                select {
-                    aria_label: "Microphone Input Device",
-                    value: "{selected_dev}",
-                    disabled: ui.is_recording,
-                    onchange: move |ev| {
-                        let val = ev.value();
-                        ctrl.write().selected_input_device = if val.is_empty() { None } else { Some(val) };
-                    },
-                    option { value: "", if is_zh { "默认麦克风" } else { "Default Microphone" } }
-                    for dev in ui.input_devices.iter() {
-                        option { value: "{dev.name}", selected: dev.name == selected_dev, "{dev.name}" }
-                    }
-                }
-                button {
-                    disabled: ui.is_recording,
-                    onclick: move |_| match ctrl.write().refresh_input_devices() {
-                        Ok(n) => status_msg.set(if is_zh {
-                            format!("已检测到 {n} 个输入设备")
-                        } else {
-                            format!("Detected {n} input device(s)")
-                        }),
-                        Err(e) => status_msg.set(format!("{e}")),
-                    },
-                    "{refresh_label}"
-                }
-                button {
-                    class: if ui.preroll_enabled { "primary" } else { "" },
-                    disabled: ui.is_recording,
-                    onclick: move |_| {
-                        let mut c = ctrl.write();
-                        c.preroll_enabled = !c.preroll_enabled;
-                    },
-                    if ui.preroll_enabled { "Pre-roll Click: ON" } else { "Pre-roll Click: OFF" }
-                }
-                button {
-                    disabled: ui.is_recording,
-                    onclick: move |_| {
-                        if let Some(path) = rfd::FileDialog::new()
-                            .add_filter("Audio", &["wav", "mp3", "m4a"])
-                            .pick_file()
-                        {
-                            match ctrl.write().load_file_for_trim(&path) {
-                                Ok(d) => status_msg.set(format!("Loaded {} ({d:.1}s)", path.display())),
-                                Err(e) => status_msg.set(format!("{e}")),
-                            }
-                        }
-                    },
-                    "{cat.import_audio}"
-                }
-                button {
-                    disabled: ui.is_recording,
-                    onclick: move |_| match ctrl.write().load_builtin_demo() {
-                        Ok(_) => status_msg.set("Loaded built-in demo".into()),
-                        Err(error) => status_msg.set(format!("{error}")),
-                    },
-                    "Demo: {cat.demo_title}"
-                }
-            }
-
-            if ui.is_recording {
-                div { class: "rec-banner live", role: "status", aria_live: "polite",
-                    div { class: "rec-row",
-                        span { class: "rec-dot" }
-                        strong { if is_zh { "正在录音" } else { "Recording" } }
-                        span { class: "rec-timer", "{display_sec:.1}s / 120.0s" }
-                        span { class: "muted", "· {ui.rec_device_name}" }
-                        div { class: "rms-meter", aria_label: "Input Level",
-                            div { class: "rms-fill", style: format!("width: {rms_pct:.0}%;") }
-                        }
-                        span { class: "muted", "{meter_text}" }
-                    }
-                    div { class: "rec-row",
-                        div { class: "rec-min-bar",
-                            div { class: "rec-min-fill", style: format!("width: {min_progress_pct:.0}%;") }
-                        }
-                        span { strong { "{min_hint_text}" } }
-                    }
+        section { class: "capture",
+            if ready {
+                h1 { if is_zh {"听听你的哼唱"} else {"Listen to your take"} }
+                p { class: "subtitle", "{ui.waveform_source_label}" }
+            } else if live {
+                h1 { class: "timer", span { class: "rec-dot" } "{ui.rec_sec:.1} s" }
+                p { class: "subtitle",
                     if ui.rec_stream_lost {
-                        div {
-                            strong {
-                                {match ui.rec_stream_error {
-                                    Some(ref err) if is_zh => format!("⚠ 麦克风数据流中断：{err}"),
-                                    Some(ref err) => format!("⚠ Audio input stream interrupted: {err}"),
-                                    None if is_zh => "⚠ 麦克风数据流中断，请结束录音后检查设备。".to_string(),
-                                    None => "⚠ Audio input stream interrupted. Stop and check your microphone.".to_string(),
-                                }}
-                            }
-                        }
-                    } else if ui.rec_wall_sec > 1.5 && ui.rec_sec < 0.05 {
-                        div {
-                            strong {
-                                if is_zh {
-                                    "⚠ 已开始 1.5 秒但尚未收到任何音频数据！请检查 macOS「系统设置 → 隐私与安全性 → 麦克风」是否允许当前终端/应用访问，或切换输入设备。"
-                                } else {
-                                    "⚠ No audio frames received after 1.5s. Check microphone permission in System Settings or switch input device."
-                                }
-                            }
-                        }
-                    } else if ui.rec_wall_sec > 1.5 && ui.rec_peak_rms < 0.002 {
-                        div {
-                            strong {
-                                if is_zh {
-                                    "⚠ 当前音量几乎为 0（未检测到人声）：请确认麦克风未静音，或尝试切换到其他输入设备。"
-                                } else {
-                                    "⚠ Almost no input signal detected: check if your mic is muted or select another input device."
-                                }
-                            }
-                        }
-                    }
+                        if is_zh {"麦克风已断开，请检查设备。"} else {"Microphone disconnected."}
+                        if let Some(ref error) = ui.rec_stream_error { " {error}" }
+                    } else if missing {
+                        if is_zh {"没听到声音，请检查麦克风或输入权限。"} else {"Check your microphone and input permissions."}
+                    } else if remaining > 0. {
+                        if is_zh {"再哼 {remaining:.1} 秒就可以生成旋律"} else {"Hum for {remaining:.1} more seconds"}
+                    } else if is_zh {"唱完后，点击结束录音"} else {"Stop when you’re done"}
                 }
-            } else if let Some(text) = feedback_text {
-                div { class: "{feedback_class}", role: "{feedback_role}",
-                    strong { "{text}" }
-                    if show_confirm_actions {
-                        div { class: "rec-actions",
-                            button {
-                                class: if is_captured_ready && !ui.is_playing { "primary" } else { "" },
-                                onclick: move |_| {
-                                    let playing = ctrl.read().is_playing_audio();
-                                    if playing {
-                                        ctrl.write().stop_audio();
-                                    } else {
-                                        match ctrl.write().play_selection_preview() {
-                                            Ok(()) => status_msg.set(if is_zh {
-                                                "正在试听当前选段…（按空格或点停止可结束）".into()
-                                            } else {
-                                                "Playing selected audio… (Space or Stop to finish)".into()
-                                            }),
-                                            Err(e) => status_msg.set(format!("{e}")),
-                                        }
-                                    }
-                                },
-                                "{play_btn_label}"
-                            }
-                            button {
-                                onclick: move |_| {
-                                    let res = ctrl.write().start_recording();
-                                    match res {
-                                        Ok(()) => {
-                                            let dev = ctrl.read().recording_device_name();
-                                            status_msg.set(if is_zh {
-                                                format!("正在通过「{dev}」重新录音… 请至少唱满 5 秒")
-                                            } else {
-                                                format!("Re-recording from '{dev}'... sing for at least 5s")
-                                            });
-                                        }
-                                        Err(e) => status_msg.set(if is_zh {
-                                            format!("无法开始录音：{e}")
-                                        } else {
-                                            format!("Could not start recording: {e}")
-                                        }),
-                                    }
-                                },
-                                "{retake_label}"
-                            }
-                            if is_captured_ready {
-                                button {
-                                    class: "primary",
-                                    disabled: ui.active_job.is_some(),
-                                    onclick: move |_| {
-                                        ctrl.write().stop_audio();
-                                        let t = save_title_input.read().clone();
-                                        match ctrl.write().start_analyze_async(Some(&t)) {
-                                            Ok(()) => status_msg.set(if is_zh {
-                                                "正在后台生成乐谱…".into()
-                                            } else {
-                                                "Generating score in background…".into()
-                                            }),
-                                            Err(e) => status_msg.set(format!("{e}")),
-                                        }
-                                    },
-                                    "{cat.generate_score}"
-                                }
-                            }
-                            if ui.is_playing {
-                                span { class: "muted", "{ui.playhead_sec:.1}s / {ui.trim_e:.1}s" }
-                            }
-                        }
-                    }
-                }
+            } else {
+                h1 { if is_zh {"哼一段旋律"} else {"Hum a melody"} }
+                p { class: "subtitle", if is_zh {"随意哼唱 5 秒到 2 分钟，录好后可以先听一遍。"} else {"Record 5 seconds to 2 minutes. Listen back before creating your melody."} }
             }
-
-            div { class: "wave-label",
-                span { "{wave_heading}" }
-                if ui.is_recording {
-                    span { "{captured_frames_label}" }
-                }
-            }
-            div {
-                class: "wave-strip",
-                aria_label: "Waveform Selection",
-                onclick: move |ev| {
-                    if !is_recording {
-                        let ratio = (ev.element_coordinates().x / 900.0).clamp(0.0, 1.0);
-                        ctrl.write().apply_wave_click_trim(ratio);
-                    }
-                },
-                if !ui.is_recording && ui.total_dur_sec > 0.0 {
-                    {
-                        let left_pct = (ui.trim_s / ui.total_dur_sec * 100.0).clamp(0.0, 100.0);
-                        let width_pct = ((ui.trim_e - ui.trim_s) / ui.total_dur_sec * 100.0).clamp(1.0, 100.0 - left_pct);
-                        let play_pct = (ui.playhead_sec / ui.total_dur_sec * 100.0).clamp(0.0, 100.0);
-                        rsx! {
-                            div {
-                                class: "wave-sel",
-                                style: format!("left: {left_pct:.1}%; width: {width_pct:.1}%;"),
-                            }
-                            if ui.is_playing {
-                                div {
-                                    class: "wave-playhead",
-                                    style: format!("left: {play_pct:.2}%;"),
+            if live || ready {
+                div { class: "wave-strip",
+                    for (i, (low, high)) in wave.iter().enumerate() {
+                        {
+                            let pos = total * i as f64 / wave.len() as f64;
+                            let height = ((high-low) * 85.).clamp(4.,100.);
+                            rsx! {
+                                span {
+                                    class: if live {"wave-bar live"} else if pos < ui.trim_s || pos > ui.trim_e {"wave-bar outside"} else if ui.is_playing && pos <= ui.playhead_sec {"wave-bar played"} else {"wave-bar"},
+                                    style: "height:{height}%"
                                 }
                             }
                         }
                     }
+                    if ready && ui.is_playing { span { class: "wave-playhead", style: format!("left:{}%",100.*ui.playhead_sec/total) } }
                 }
-                if wave_bars.is_empty() {
-                    div { class: "wave-empty",
-                        if ui.is_recording {
-                            if is_zh { "正在等待麦克风输入信号…" } else { "Waiting for microphone signal…" }
-                        } else if is_zh {
-                            "点击「开始录音」或「导入音频」以查看波形"
-                        } else {
-                            "Click Start Recording or Import Audio to see waveform"
+                if live {
+                    div { class: "center muted", "{ui.rec_device_name}"
+                        div { class: "meter", span { style: "width:{level}%" } }
+                    }
+                    div { class: "center actions",
+                        button { class: "danger large",
+                            onclick: move |_| report(status_msg, ctrl.write().stop_recording(), locale),
+                            {icon("stop")} if is_zh {"结束录音"} else {"Stop recording"}
+                        }
+                        button { class: "plain", onclick: move |_| ctrl.write().cancel_recording(),
+                            if is_zh {"取消"} else {"Cancel"}
                         }
                     }
                 } else {
-                    for (lo, hi) in wave_bars.iter().take(90) {
-                        div {
-                            class: if ui.is_recording { "wave-bar live" } else { "wave-bar" },
-                            style: format!("height: {:.0}%;", ((hi - lo).clamp(0.02, 2.0) * 60.0).max(6.0))
+                    div { class: "center",
+                        {playback(ctrl,status_msg,ui,AuditionSource::VocalRaw,if is_zh {"试听哼唱"} else {"Play take"})}
+                        span { class: "muted", "{length:.1} s" }
+                        button { class: "plain", onclick: move |_| report(status_msg,ctrl.write().start_recording(),locale),
+                            {icon("redo")} if is_zh {"重录"} else {"Retake"}
                         }
                     }
-                }
-            }
-            div { class: "controls",
-                button {
-                    disabled: !ui.has_audio || ui.is_recording,
-                    onclick: move |_| {
-                        let playing = ctrl.read().is_playing_audio();
-                        if playing {
-                            ctrl.write().stop_audio();
+                    if !valid || quiet {
+                        p { class: "warn-bar",
+                            if !valid {
+                                if total < 5.0 && is_zh {"这段录音可以回听。请录满 5 秒再生成旋律。"} else if is_zh {"请选择 5 到 120 秒的片段。"} else {"Select 5 to 120 seconds."}
+                            } else if is_zh {"录音声音很轻，建议先试听或重录。"} else {"This recording is very quiet. Play it back or try again."}
+                        }
+                    }
+                    div { class: "center actions",
+                        if can_resume {
+                            button { class: "primary large",
+                                onclick: move |_| crate::views::go(ctrl,status_msg,if arranged {StepPage::Arrange} else {StepPage::Edit}),
+                                if arranged { if is_zh {"继续编曲"} else {"Resume arrangement"} }
+                                else if is_zh {"继续调整主旋律"} else {"Resume melody"}
+                                {icon("next")}
+                            }
                         } else {
-                            match ctrl.write().play_selection_preview() {
-                                Ok(()) => status_msg.set(if is_zh {
-                                    "正在试听当前选段…（按空格或点停止可结束）".into()
-                                } else {
-                                    "Playing selected audio… (Space or Stop to finish)".into()
-                                }),
-                                Err(e) => status_msg.set(format!("{e}")),
+                            button { class: "primary large", disabled: !valid || ui.active_job.is_some(), onclick: analyze,
+                                if is_zh {"生成主旋律"} else {"Create melody"}
+                                {icon("next")}
                             }
                         }
-                    },
-                    "{play_btn_label}"
+                    }
                 }
-                span { class: "muted", "Selection: {ui.trim_s:.1}s - {ui.trim_e:.1}s ({ui.trim_e - ui.trim_s:.1}s)" }
-                button { onclick: move |_| ctrl.write().nudge_trim_start(-1.0), "Start -1s" }
-                button { onclick: move |_| ctrl.write().nudge_trim_start(-0.1), "-0.1s" }
-                button { onclick: move |_| ctrl.write().nudge_trim_start(0.1), "+0.1s" }
-                button { onclick: move |_| ctrl.write().nudge_trim_start(1.0), "Start +1s" }
-                button { onclick: move |_| ctrl.write().nudge_trim_end(-1.0), "End -1s" }
-                button { onclick: move |_| ctrl.write().nudge_trim_end(-0.1), "-0.1s" }
-                button { onclick: move |_| ctrl.write().nudge_trim_end(0.1), "+0.1s" }
-                button { onclick: move |_| ctrl.write().nudge_trim_end(1.0), "End +1s" }
-                button {
-                    onclick: move |_| {
-                        ctrl.write().clamp_selection_to_120s();
-                        status_msg.set("Clamped selection to 120s".into());
-                    },
-                    "Trim <= 120s"
-                }
-                button {
-                    onclick: move |_| {
-                        let now = now_millis();
-                        if let Some(b) = ctrl.write().tap_tempo(now) {
-                            status_msg.set(format!("Tapped tempo: {b} BPM"));
-                        } else {
-                            status_msg.set("Keep tapping (>= 4 taps)...".into());
+            } else {
+                button { class: "record-trigger", onclick: move |_| report(status_msg,ctrl.write().start_recording(),locale),
+                    span { class: "sound-mark", aria_hidden: "true",
+                        for h in [6,12,24,15,35,55,31,18,43,75,104,66,40,61,32,19,12] {
+                            i { style: "height:{h}px" }
                         }
-                    },
-                    "Tap Tempo ({ui.bpm} BPM)"
-                }
-                button {
-                    onclick: move |_| {
-                        let next = if cur_meter == Meter::FourFour { Meter::ThreeFour } else { Meter::FourFour };
-                        ctrl.write().selected_meter = next;
-                    },
-                    "Meter: {cur_meter.beats_per_bar()}/4"
-                }
-                select {
-                    aria_label: "Vocal-to-Melody Sensitivity",
-                    value: match ui.transcription_sensitivity {
-                        TranscriptionSensitivity::Gentle => "gentle",
-                        TranscriptionSensitivity::Balanced => "balanced",
-                        TranscriptionSensitivity::Sensitive => "sensitive",
-                    },
-                    onchange: move |ev| {
-                        let next = match ev.value().as_str() {
-                            "gentle" => TranscriptionSensitivity::Gentle,
-                            "sensitive" => TranscriptionSensitivity::Sensitive,
-                            _ => TranscriptionSensitivity::Balanced,
-                        };
-                        ctrl.write().transcription_sensitivity = next;
-                    },
-                    option {
-                        value: "gentle",
-                        selected: ui.transcription_sensitivity == TranscriptionSensitivity::Gentle,
-                        if is_zh { "转谱：稳健（降噪）" } else { "Transcribe: Gentle" }
                     }
-                    option {
-                        value: "balanced",
-                        selected: ui.transcription_sensitivity == TranscriptionSensitivity::Balanced,
-                        if is_zh { "转谱：标准" } else { "Transcribe: Balanced" }
-                    }
-                    option {
-                        value: "sensitive",
-                        selected: ui.transcription_sensitivity == TranscriptionSensitivity::Sensitive,
-                        if is_zh { "转谱：灵敏（轻唱）" } else { "Transcribe: Sensitive" }
-                    }
-                }
-                button {
-                    class: "primary",
-                    disabled: !ui.has_audio || ui.active_job.is_some(),
-                    onclick: move |_| {
-                        ctrl.write().stop_audio();
-                        let t = save_title_input.read().clone();
-                        match ctrl.write().start_analyze_async(Some(&t)) {
-                            Ok(()) => status_msg.set(if is_zh {
-                                "正在后台生成乐谱…".into()
-                            } else {
-                                "Generating score in background…".into()
-                            }),
-                            Err(e) => status_msg.set(format!("{e}")),
+                    span { class: "mic", {icon("mic")} }
+                    span { class: "sound-mark reverse", aria_hidden: "true",
+                        for h in [6,12,22,33,18,34,47,24,52,88,60,99,65,35,52,20,10] {
+                            i { style: "height:{h}px" }
                         }
-                    },
-                    "{cat.generate_score}"
+                    }
+                    strong { if is_zh {"开始录音"} else {"Start recording"} }
                 }
             }
-        }
-    }
-}
+            if !live {
+                div { class: "center alternatives",
+                    button { class: "plain", title: "WAV · MP3 · M4A",
+                        onclick: move |_| {
+                            if let Some(path) = rfd::FileDialog::new().add_filter("Audio", &["wav","mp3","m4a"]).pick_file() {
+                                report(status_msg,ctrl.write().load_file_for_trim(&path),locale);
+                            }
+                        },
+                        {icon("upload")} if is_zh {"导入音频"} else {"Import audio"}
+                    }
+                    if !ready {
+                        button { class: "plain", onclick: move |_| report(status_msg,ctrl.write().load_builtin_demo(),locale),
+                            {icon("music")} if is_zh {"体验示例"} else {"Try a demo"}
+                        }
+                    }
+                }
+                details { class: "options",
+                    summary { if ready {
+                        if is_zh {"裁剪与录音设置"} else {"Trim and settings"}
+                    } else if is_zh {"录音设置"} else {"Recording settings"} }
+                    if ready {
+                        for start in [true, false] {
+                            {
+                                let value = if start {ui.trim_s} else {ui.trim_e};
+                                rsx! {
+                                    label { class: "trim",
+                                        if start { if is_zh {"起点"} else {"Start"} } else if is_zh {"终点"} else {"End"}
+                                        input { r#type: "range", min: "0", max: "{total}", step: "0.1", value: "{value}",
+                                            oninput: move |ev| {
+                                                if let Ok(v) = ev.value().parse::<f64>() {
+                                                    let mut c=ctrl.write();
+                                                    c.stop_audio();
+                                                    if start {let delta=v-c.trim_start_sec; c.nudge_trim_start(delta);}
+                                                    else {let delta=v-c.trim_end_sec; c.nudge_trim_end(delta);}
+                                                }
+                                            }
+                                        }
+                                        "{value:.1} s"
+                                    }
+                                }
+                            }
+                        }
+                        if length > 120.0 {
+                            button { onclick: move |_| ctrl.write().clamp_selection_to_120s(), if is_zh {"从起点保留 120 秒"} else {"Keep first 120 seconds"} }
+                        }
+                    }
+                    div { class: "controls",
+                        select { aria_label: "Microphone", value: "{selected_dev}",
+                            onchange: move |ev| { let val=ev.value(); ctrl.write().selected_input_device=(!val.is_empty()).then_some(val); },
+                            option { value: "", if is_zh {"默认麦克风"} else {"Default microphone"} }
+                            for dev in ui.input_devices.iter() { option { value: "{dev.name}", selected: dev.name==selected_dev, "{dev.name}" } }
+                        }
+                        button { onclick: move |_| report(status_msg,ctrl.write().refresh_input_devices(),locale),
+                            if is_zh {"刷新设备"} else {"Refresh"}
+                        }
+                        button { aria_pressed: ui.preroll_enabled,
+                            onclick: move |_| {let mut c=ctrl.write();c.preroll_enabled = !c.preroll_enabled;},
+                            if is_zh {"预备拍"} else {"Count in"}
+                            if ui.preroll_enabled {" ✓"}
+                        }
+                    }
+                    div { class: "controls",
+                        button { onclick: move |_| { ctrl.write().tap_tempo(now_millis()); },
+                            if is_zh {"点按测速 · {ui.bpm} BPM"} else {"Tap · {ui.bpm} BPM"}
+                        }
+                        button { onclick: move |_| ctrl.write().selected_meter=if cur_meter==Meter::FourFour {Meter::ThreeFour} else {Meter::FourFour},
+                            "{cur_meter.beats_per_bar()}/4"
+                        }
+                        select {
+                            aria_label: "Vocal-to-Melody Sensitivity",
+                            value: match ui.transcription_sensitivity {
+                                TranscriptionSensitivity::Gentle => "gentle",
+                                TranscriptionSensitivity::Balanced => "balanced",
+                                TranscriptionSensitivity::Sensitive => "sensitive",
+                            },
+                            onchange: move |ev| {
+                                let next = match ev.value().as_str() {
+                                    "gentle" => TranscriptionSensitivity::Gentle,
+                                    "sensitive" => TranscriptionSensitivity::Sensitive,
+                                    _ => TranscriptionSensitivity::Balanced,
+                                };
+                                ctrl.write().transcription_sensitivity = next;
+                            },
+                            option {
+                                value: "gentle",
+                                selected: ui.transcription_sensitivity == TranscriptionSensitivity::Gentle,
+                                if is_zh { "转谱：稳健（降噪）" } else { "Transcribe: Gentle" }
+                            }
+                            option {
+                                value: "balanced",
+                                selected: ui.transcription_sensitivity == TranscriptionSensitivity::Balanced,
+                                if is_zh { "转谱：标准" } else { "Transcribe: Balanced" }
+                            }
+                            option {
+                                value: "sensitive",
+                                selected: ui.transcription_sensitivity == TranscriptionSensitivity::Sensitive,
+                                if is_zh { "转谱：灵敏（轻唱）" } else { "Transcribe: Sensitive" }
+                            }
+                        }
 
-fn format_recording_feedback(
-    feedback: &RecordingFeedback,
-    locale: Locale,
-) -> (&'static str, &'static str, Option<String>) {
-    let is_zh = locale == Locale::Zh;
-    match *feedback {
-        RecordingFeedback::Idle | RecordingFeedback::Recording => ("rec-banner", "status", None),
-        RecordingFeedback::Cancelled => (
-            "rec-banner",
-            "status",
-            Some(if is_zh {
-                "已取消本次录音，原有音频未受影响。".to_string()
-            } else {
-                "Recording cancelled; previous clip preserved.".to_string()
-            }),
-        ),
-        RecordingFeedback::CapturedReady {
-            dur_sec,
-            peak_rms,
-            ref device_name,
-        } => {
-            let peak = (f64::from(peak_rms) * 100.0).clamp(0.0, 100.0);
-            let msg = if is_zh {
-                format!("✓ 已成功录入 {dur_sec:.1} 秒（设备：{device_name}，峰值音量 {peak:.0}%）。请先试听确认，满意后再生成乐谱。")
-            } else {
-                format!("✓ Captured {dur_sec:.1}s from '{device_name}' (peak {peak:.0}%). Listen back to confirm before generating the score.")
-            };
-            ("rec-banner ok", "status", Some(msg))
-        }
-        RecordingFeedback::CapturedTooShort {
-            dur_sec,
-            peak_rms,
-            ref device_name,
-        } => {
-            let peak = (f64::from(peak_rms) * 100.0).clamp(0.0, 100.0);
-            let msg = if is_zh {
-                format!("⚠ 已录到 {dur_sec:.1} 秒（设备：{device_name}，峰值 {peak:.0}%），但不足最短 5 秒要求，请重新录满 5 秒。")
-            } else {
-                format!("⚠ Captured {dur_sec:.1}s from '{device_name}' (peak {peak:.0}%), below the 5.0s minimum. Please record at least 5s.")
-            };
-            ("rec-banner warn", "status", Some(msg))
-        }
-        RecordingFeedback::CapturedSilent {
-            dur_sec,
-            ref device_name,
-        } => {
-            let msg = if is_zh {
-                format!("⚠ 已录入 {dur_sec:.1} 秒（设备：{device_name}），但音量几乎为 0。请检查麦克风是否静音、系统麦克风权限，或换一个输入设备重录。")
-            } else {
-                format!("⚠ Captured {dur_sec:.1}s from '{device_name}', but input is nearly silent. Check mic mute/permission or switch device.")
-            };
-            ("rec-banner warn", "status", Some(msg))
-        }
-        RecordingFeedback::CaptureEmpty {
-            ref device_name,
-            ref stream_error,
-        } => {
-            let msg = match stream_error {
-                Some(err) if is_zh => format!("✕ 未录到任何音频帧（设备：{device_name}）：{err}"),
-                Some(err) => format!("✕ No audio frames captured from '{device_name}': {err}"),
-                None if is_zh => format!("✕ 未录到任何音频帧（0.0 秒，设备：{device_name}）。请检查 macOS「系统设置 → 隐私与安全性 → 麦克风」权限，或切换输入设备。"),
-                None => format!("✕ No audio frames captured (0.0s) from '{device_name}'. Check macOS Microphone permission or switch device."),
-            };
-            ("rec-banner err", "alert", Some(msg))
-        }
-        RecordingFeedback::Failed(ref err) => {
-            let msg = if is_zh {
-                format!("✕ 启动录音失败：{err}")
-            } else {
-                format!("✕ Failed to start recording: {err}")
-            };
-            ("rec-banner err", "alert", Some(msg))
+                    }
+                    if can_resume {
+                        div { class:"center", button { disabled: !valid, onclick: analyze,
+                            if is_zh {"用当前选段重新生成主旋律"} else {"Create a new melody from selection"}
+                        } }
+                    }
+                }
+                if !ready {
+                    p { class: "privacy", {icon("lock")} if is_zh {"录音仅在本机处理"} else {"Your audio stays on this device"} }
+                }
+            }
         }
     }
 }

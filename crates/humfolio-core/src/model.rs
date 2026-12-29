@@ -694,7 +694,7 @@ impl ArrangeDensity {
     pub const ALL: [Self; 3] = [Self::Sparse, Self::Balanced, Self::Full];
 }
 
-/// Audition-only instrument timbre for the locked lead `Melody` guide (`I-05`: never exported in pure backing).
+/// Playback and full-song export timbre for the locked lead `Melody` guide (`I-05`: never exported in pure backing).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum LeadTimbre {
@@ -870,6 +870,10 @@ pub struct Arrangement {
     pub parent_arrangement_id: Option<String>,
     pub style: Style,
     pub seed: u64,
+    #[serde(default)]
+    pub lead_timbre: LeadTimbre,
+    #[serde(default)]
+    pub density: ArrangeDensity,
     pub template_version: String,
     pub chords: Vec<ChordSlot>,
     pub fixed_bars: Vec<u32>,
@@ -900,6 +904,8 @@ pub enum ExportFormat {
     Pdf,
     MusicXml,
     Midi,
+    /// Instrumental lead plus the current backing mix.
+    WavSong,
     WavBacking,
     WavMix,
 }

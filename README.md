@@ -4,16 +4,18 @@
 
 <h1 align="center">Humfolio</h1>
 
-**离线、免账户、跨平台清唱转谱与智能编曲桌面应用（Rust）**
+**把一段哼唱做成可以带走的音乐。** Humfolio 是离线运行的 Rust 桌面应用，无需账户。
 
-让不会读谱的人也能把自己的清唱或哼唱，离线转化为可听辨修改的五线谱与可跟唱的伴奏——先记录真实唱法，不静默修音，锁定主旋律后永不篡改，并支持打印 PDF、MusicXML 4.0、标准 MIDI 与 48 kHz / 24-bit WAV 交付。
+1. **哼唱**。录下 5 到 120 秒的旋律，或导入 WAV、MP3、M4A。先听原声，满意后生成主旋律。
+2. **主旋律**。对照原声试听乐器演奏，点选音符修改音高和时长。按住 Shift 点击音高图的空白处可以插入音符。
+3. **编曲**。选择钢琴抒情、轻流行、民谣吉他或弦乐抒情，指定主旋律乐器和伴奏层次后生成编曲。试听整曲或单独听伴奏，按需调整各轨音量。
+4. **导出**。默认保存与整曲试听一致的 48 kHz、24-bit 立体声 WAV，包含乐器主旋律与伴奏，不含哼唱原声。其他选项包括纯伴奏、对齐后的原声混音、PDF、MusicXML 和 MIDI。
 
 ---
 
 ## 1. 核心特性与不变量
 
 - **本地离线与隐私优先**：免账户、默认不开网络端口、禁止 WebView 远程导航；音频、旋律、文件名与歌词不出本机，临时会话退出即清、异常启动自动补清。
-- **四步创作闭环**：`录入（录音 / 导入 WAV·MP3·M4A）→ 校谱（音高图 / 五线谱同源视图 + 220 ms 原声/钢琴短对比）→ 编曲（钢琴抒情 / 轻流行、固定小节与局部重编）→ 导出`。
 - **主旋律不可变保护（I-01）**：锁定 `Melody` 后永久只读；换风格、固定小节、局部重编、切版与导出前均逐音核对 `(eventId, pitch, onsetTick, durationTick)`，异常即拦截（`MELODY_CHANGED`）。
 - **纯伴奏隔离与跟唱降级（I-04 / I-05）**：纯伴奏总线硬拦截原声与示范轨；`BeatMap` 残差超过 `100 ms` 或逆序时自动禁用同步跟唱与原声混音，完整保留按谱匀速编配与符号导出。
 - **7 语言文化中立体验**：首轮内置 `简体中文 / English / Español / 日本語 / 한국어 / Bahasa Indonesia / ไทย`，全局统一品牌 `Humfolio`，界面偏好与工程修订严格隔离；任何视图下打印与 PDF 恒为标准五线谱。
@@ -42,7 +44,7 @@ flowchart LR
 | `crates/humfolio-audio` | CPAL 原生录放流（`AudioPlayer` / `AudioRecorder`）、无锁 SPSC 环形缓冲与 25% 回调预算监测、耳机预备拍总线、常规播放与 220 ms 短对比互斥时钟 |
 | `crates/humfolio-synth` | `RustySynth` SF2 与内置零外部许可离线多轨合成器、响度限制、纯伴奏总线硬守卫（`I-05`） |
 | `crates/humfolio-score` | 同源五线谱/音高图矢量 SVG、`svg2pdf` PDF（支持离线字体目录）、MusicXML 4.0（`divisions=480`, `tie/tied` + 独立回读）、MIDI Type 1（`480 PPQ` + `midly` 回读）、48 kHz / 24-bit / stereo WAV |
-| `crates/humfolio-desktop` | Dioxus Desktop `0.7.10` 四步离线桌面应用（WebView 本地白名单导航拦截、`rfd` 原生文件框、实时录音反馈/波形点选与 `±0.1s` 微调、后台异步 `JobDialog` 进度与取消、SVG 点选/插入与实时播放游标、改拍号/改调号冲突二选一、`FollowVocal` 补拍对齐、备选和弦切换、分轨混音、收藏与 `v1/v2` 版本切换、快捷键、作品库与隐私诊断预览）及 `wp03_bench` 基准 |
+| `crates/humfolio-desktop` | Dioxus Desktop `0.7.10` 四步离线桌面应用（WebView 本地白名单导航拦截、`rfd` 原生文件框、实时录音反馈与选段滑杆微调、后台异步 `JobDialog` 进度与取消、SVG 点选/插入与实时播放游标、改拍号/改调号冲突二选一、`FollowVocal` 补拍对齐、备选和弦切换、分轨混音、收藏与 `v1/v2` 版本切换、快捷键、作品库与隐私诊断预览）及 `wp03_bench` 基准 |
 | `crates/humfolio-egui-probe` | `WP-03` 框架同场对照的 `egui + eframe` 校谱页对照应用（复用同一 `humfolio-core` 数据集） |
 | `docs/` | 完整规范文档：[01-产品需求.md](docs/01-产品需求.md)、[02-技术实现.md](docs/02-技术实现.md)、[03-交互原型.md](docs/03-交互原型.md) 与单文件交互原型 [prototype/index.html](docs/prototype/index.html) |
 | `scripts/audit_release.sh` | 发布前一键回归、特性核验、`clippy` 严检、`humfolio-core` 纯度审计、release 动态库检查与性能基准脚本 |
@@ -62,7 +64,7 @@ cargo run --release -p humfolio-desktop --bin humfolio-desktop
 ### 3.2 运行全套自动化测试与审计
 
 ```sh
-# 1. 全工作区单元/契约/端到端测试（32 项自动化测试）
+# 1. 全工作区单元/契约/端到端测试
 cargo test --workspace
 
 # 2. 含 tract-onnx 可选特性的编译验证

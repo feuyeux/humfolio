@@ -403,8 +403,6 @@ impl AppController {
         let take = rec.stop_and_take();
         let dur_sec = take.frame_count as f64 / SAMPLE_RATE as f64;
         if take.frame_count == 0 {
-            self.active_waveform = None;
-            self.waveform_source_label = "0.0s (no samples)".to_string();
             self.recording_feedback = RecordingFeedback::CaptureEmpty {
                 device_name: take.device_name,
                 stream_error: take.stream_error,
@@ -417,15 +415,7 @@ impl AppController {
             return Err(err);
         }
 
-        // Always update the visible waveform so the user sees what was actually recorded.
-        self.active_waveform = Some(build_waveform_summary(
-            &take.pcm_48k,
-            usize::from(take.channels),
-            120,
-        ));
-        self.waveform_source_label = format!("{} ({dur_sec:.1}s)", take.device_name);
-
-        if take.frame_count < 5 * SAMPLE_RATE {
+        if take.frame_count < 5 * SAMPLE_RATE && self.active_decoded.is_some() {
             self.recording_feedback = RecordingFeedback::CapturedTooShort {
                 dur_sec,
                 peak_rms: take.peak_rms,
@@ -439,6 +429,15 @@ impl AppController {
             return Err(err);
         }
 
+        self.detach_project();
+        // Always update the visible waveform so the user sees what was actually recorded.
+        self.active_waveform = Some(build_waveform_summary(
+            &take.pcm_48k,
+            usize::from(take.channels),
+            120,
+        ));
+        self.waveform_source_label = format!("{} ({dur_sec:.1}s)", take.device_name);
+
         let decoded = DecodedAudio {
             sample_rate: SAMPLE_RATE,
             channels: take.channels,
@@ -450,7 +449,14 @@ impl AppController {
         self.active_decoded = Some(decoded);
         self.active_prepared_clip = None;
         self.active_source_path = None;
-        if take.peak_rms < 0.003 {
+        if take.frame_count < 5 * SAMPLE_RATE {
+            // A short first take can still be heard even though analysis needs five seconds.
+            self.recording_feedback = RecordingFeedback::CapturedTooShort {
+                dur_sec,
+                peak_rms: take.peak_rms,
+                device_name: take.device_name,
+            };
+        } else if take.peak_rms < 0.003 {
             self.recording_feedback = RecordingFeedback::CapturedSilent {
                 dur_sec,
                 device_name: take.device_name,
@@ -490,16 +496,29 @@ impl AppController {
 
     /// Toggle play/stop for the `Space` shortcut based on the current workflow step.
     pub fn toggle_play_pause(&mut self) -> Result<()> {
-        if self.is_playing_audio() || self.session.playing {
+        if self.is_playing_audio() {
             self.stop_audio();
             return Ok(());
         }
-        let source = match self.step {
-            StepPage::Record => AuditionSource::VocalRaw,
-            StepPage::Edit => AuditionSource::PianoGuide,
-            StepPage::Arrange | StepPage::Export => AuditionSource::BackingOnly,
-        };
-        self.play_audible_preview(source)
+        if self.is_recording() || self.has_active_job() {
+            return Ok(());
+        }
+        match self.step {
+            StepPage::Record => self.play_selection_preview(),
+            StepPage::Edit => self.play_melody_only(),
+            StepPage::Arrange
+                if self
+                    .current_snapshot()?
+                    .project
+                    .active_arrangement_id
+                    .is_none() =>
+            {
+                self.play_melody_only()
+            }
+            StepPage::Arrange | StepPage::Export => {
+                self.play_audible_preview(AuditionSource::PianoGuide)
+            }
+        }
     }
 
     /// Slice the active decoded recording/import to `[trim_start_sec, trim_end_sec]` as stereo 48 kHz PCM.
@@ -555,6 +574,7 @@ impl AppController {
             .file_name()
             .and_then(|s| s.to_str())
             .map_or_else(|| "Custom SoundFont.sf2".to_string(), str::to_string);
+        self.stop_audio();
         self.active_sf2 = Some(Arc::new(bank));
         self.active_sf2_label = label.clone();
         Ok(label)
@@ -562,6 +582,7 @@ impl AppController {
 
     /// Clear any loaded `.sf2` bank and revert to the upgraded built-in synthesizer.
     pub fn clear_sf2_bank(&mut self) {
+        self.stop_audio();
         self.active_sf2 = None;
         self.active_sf2_label.clear();
     }
@@ -664,6 +685,32 @@ impl AppController {
         }
     }
 
+    /// One renderer for playback and WAV delivery, including the chosen lead and sound bank.
+    pub(crate) fn render_mix(
+        &self,
+        mel: &Melody,
+        arr: &Arrangement,
+        bus: MixBusMode,
+        map: Option<&humfolio_core::BeatMap>,
+    ) -> Result<humfolio_synth::RenderedAudio> {
+        let vocal = self
+            .active_prepared_clip
+            .as_ref()
+            .filter(|_| bus == MixBusMode::VocalMix);
+        render_arrangement_offline_with_lead(
+            mel,
+            arr,
+            self.playback_mode,
+            bus,
+            map,
+            vocal.map(|p| p.clip_pcm_48k.as_slice()),
+            vocal.map_or(1, |p| p.source_clip.channels),
+            self.active_sf2.as_deref(),
+            None,
+            self.lead_timbre,
+        )
+    }
+
     /// Play audible preview through real CPAL `AudioPlayer` (stops prior playback cleanly).
     pub fn play_audible_preview(&mut self, source: AuditionSource) -> Result<()> {
         if source == AuditionSource::VocalRaw
@@ -673,9 +720,6 @@ impl AppController {
             return self.play_selection_preview();
         }
         self.stop_audio();
-        self.audition_source = source;
-        self.play_normal(source);
-
         let stereo = match source {
             AuditionSource::VocalRaw => {
                 let prep = self.active_prepared_clip.as_ref().ok_or_else(|| {
@@ -714,6 +758,8 @@ impl AppController {
                         parent_arrangement_id: None,
                         style: self.active_style,
                         seed: 1,
+                        density: Default::default(),
+                        lead_timbre: Default::default(),
                         template_version: "1.0.0".into(),
                         chords: vec![],
                         fixed_bars: vec![],
@@ -732,31 +778,13 @@ impl AppController {
                     .rev()
                     .find(|b| b.is_reliable_for(mel.melody_id()))
                     .or_else(|| snap.beat_maps.last());
-                let vocal = self
-                    .active_prepared_clip
-                    .as_ref()
-                    .map(|p| (p.clip_pcm_48k.as_slice(), p.source_clip.channels));
-                let rendered = render_arrangement_offline_with_lead(
-                    &mel,
-                    &arr,
-                    self.playback_mode,
-                    bus,
-                    bm,
-                    if bus == MixBusMode::VocalMix {
-                        vocal.map(|v| v.0)
-                    } else {
-                        None
-                    },
-                    vocal.map_or(1, |v| v.1),
-                    self.active_sf2.as_deref(),
-                    None,
-                    self.lead_timbre,
-                )?;
-                rendered.stereo_interleaved
+                self.render_mix(&mel, &arr, bus, bm)?.stereo_interleaved
             }
         };
 
         let player = AudioPlayer::start_stereo_48k(Arc::new(stereo), 0, None, None)?;
+        self.audition_source = source;
+        self.play_normal(source);
         self.player = Some(player);
         Ok(())
     }
@@ -827,6 +855,8 @@ impl AppController {
             parent_arrangement_id: None,
             style: Style::PianoBallad,
             seed: 1,
+            density: Default::default(),
+            lead_timbre: Default::default(),
             template_version: "1.0.0".into(),
             chords: vec![],
             fixed_bars: vec![],
@@ -902,8 +932,81 @@ impl AppController {
     pub fn open_saved_project(&mut self, project_id: &str) -> Result<ProjectSnapshot> {
         self.stop_audio();
         let snap = self.service.open_project(project_id)?;
+        self.detach_project();
+        self.active_decoded = None;
+        self.active_waveform = None;
+        self.active_source_path = None;
+        self.waveform_source_label.clear();
         self.active_project_id = Some(snap.project.project_id.clone());
-        self.step = if snap.project.active_melody_id.is_some() {
+        // The saved blob already starts at the selected origin. Never replay a
+        // previous project's take if a file has been moved or is unreadable.
+        if let Some(clip) = snap
+            .clips
+            .iter()
+            .find(|c| Some(&c.clip_id) == snap.project.active_clip_id.as_ref())
+        {
+            let path = self
+                .service
+                .data_dir()
+                .project_clips_dir(project_id)
+                .join(format!("{}.f32.pcm", clip.clip_id));
+            if let Ok(bytes) = std::fs::read(path) {
+                if clip.validate().is_ok()
+                    && bytes.len() as u64 == clip.frame_count * u64::from(clip.channels) * 4
+                {
+                    let decoded = DecodedAudio {
+                        sample_rate: SAMPLE_RATE,
+                        channels: clip.channels,
+                        frame_count: clip.frame_count,
+                        interleaved: bytes
+                            .as_chunks::<4>()
+                            .0
+                            .iter()
+                            .map(|b| f32::from_le_bytes(*b))
+                            .collect(),
+                    };
+                    if let Ok(mut prep) = humfolio_media::prepare_clip_selection(
+                        &decoded,
+                        project_id,
+                        &clip.clip_id,
+                        0,
+                        clip.frame_count,
+                        clip.origin_kind,
+                        clip.created_at,
+                    ) {
+                        if prep.source_clip.sha256 == clip.sha256 {
+                            prep.source_clip = clip.clone();
+                            self.active_waveform = Some(build_waveform_summary(
+                                &decoded.interleaved,
+                                usize::from(clip.channels),
+                                120,
+                            ));
+                            self.trim_start_sec = 0.0;
+                            self.trim_end_sec = clip.duration_sec();
+                            self.waveform_source_label = snap.project.title.clone();
+                            self.active_decoded = Some(decoded);
+                            self.active_prepared_clip = Some(prep);
+                        }
+                    }
+                }
+            }
+        }
+        if let Some(d) = snap
+            .drafts
+            .iter()
+            .find(|d| Some(&d.draft_id) == snap.project.active_draft_id.as_ref())
+        {
+            self.selected_bpm = d.bpm;
+            self.selected_meter = d.meter;
+        }
+        if let Some(a) = snap
+            .arrangements
+            .iter()
+            .find(|a| Some(&a.arrangement_id) == snap.project.active_arrangement_id.as_ref())
+        {
+            self.restore_mix_settings(a);
+        }
+        self.step = if snap.project.status == humfolio_core::ProjectStatus::Locked {
             StepPage::Arrange
         } else if snap.project.active_draft_id.is_some() {
             StepPage::Edit

@@ -77,7 +77,11 @@ impl AppController {
             &clip_id,
             start_frame,
             end_frame,
-            OriginKind::Imported,
+            if self.active_source_path.is_some() {
+                OriginKind::Imported
+            } else {
+                OriginKind::Recorded
+            },
             1,
         )?;
         let clip_bytes = f32_slice_to_bytes(&prep.clip_pcm_48k);
@@ -126,6 +130,7 @@ impl AppController {
                     self.record_error(&err);
                     return Some(Err(err));
                 }
+                self.detach_project();
                 self.active_project_id = Some(payload.project_id);
                 self.active_prepared_clip = Some(payload.prep);
                 self.step = StepPage::Edit;
@@ -167,12 +172,30 @@ impl AppController {
         }
     }
 
+    /// Plain clicks never change the music. Insertion is a separate gesture.
+    pub fn select_score_note(
+        &mut self,
+        x_ratio: f64,
+        visible_range: (u64, u64),
+    ) -> Result<Option<String>> {
+        self.score_pointer(x_ratio, None, visible_range)
+    }
+
     /// Handle direct pointer click on the PitchRoll SVG:
     /// selects an existing note if hit, otherwise inserts a quarter note on an empty rest slot.
     pub fn handle_score_pointer_click(
         &mut self,
         x_ratio: f64,
         y_ratio: f64,
+        visible_range: (u64, u64),
+    ) -> Result<Option<String>> {
+        self.score_pointer(x_ratio, Some(y_ratio), visible_range)
+    }
+
+    fn score_pointer(
+        &mut self,
+        x_ratio: f64,
+        insert_y: Option<f64>,
         visible_range: (u64, u64),
     ) -> Result<Option<String>> {
         let snap = self.current_snapshot()?;
@@ -201,6 +224,9 @@ impl AppController {
             return Ok(self.session.selected_event_id.clone());
         }
 
+        let Some(y_ratio) = insert_y else {
+            return Ok(None);
+        };
         let grid_tick = (click_tick / TICKS_PER_QUARTER) * TICKS_PER_QUARTER;
         let min_p = draft
             .notes

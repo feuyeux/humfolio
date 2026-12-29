@@ -599,6 +599,7 @@ impl ProjectService {
         lp.melodies.insert(melody_id.clone(), melody.clone());
         lp.project.status = ProjectStatus::Locked;
         lp.project.active_melody_id = Some(melody_id);
+        lp.project.active_arrangement_id = None;
         lp.project.rev += 1;
         lp.project.updated_at = now_secs();
         let new_rev = lp.project.rev;
@@ -659,6 +660,9 @@ impl ProjectService {
         lp.editors.insert(new_draft_id.clone(), editor);
         lp.project.status = ProjectStatus::Drafted;
         lp.project.active_draft_id = Some(new_draft_id);
+        // History stays available, but a draft has no playable locked mix yet.
+        lp.project.active_melody_id = None;
+        lp.project.active_arrangement_id = None;
         lp.project.rev += 1;
         lp.project.updated_at = now_secs();
         let new_rev = lp.project.rev;
@@ -959,10 +963,13 @@ impl ProjectService {
             }
         }
         // I-05: Backing WAV requires at least one unmuted backing track
-        if matches!(format, ExportFormat::WavBacking | ExportFormat::WavMix) {
+        if matches!(
+            format,
+            ExportFormat::WavSong | ExportFormat::WavBacking | ExportFormat::WavMix
+        ) {
             let arr_ok = arrangement_id
                 .and_then(|id| lp.arrangements.get(id))
-                .is_some_and(|a| a.has_active_backing_track());
+                .is_some_and(|a| a.melody_id == melody_id && a.has_active_backing_track());
             if !arr_ok {
                 return Err(HumfolioError::new(
                     ErrorCode::AudioAllMuted,

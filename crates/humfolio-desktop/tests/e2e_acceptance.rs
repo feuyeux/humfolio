@@ -751,3 +751,104 @@ fn p1_async_jobs_pointer_interactions_tap_beat_and_locale_matrix() {
         }
     }
 }
+
+#[test]
+fn guided_song_flow_keeps_preview_and_export_in_sync() {
+    use humfolio_core::{LeadTimbre, ProjectStatus};
+    use humfolio_desktop::StepPage;
+    use humfolio_synth::{render_arrangement_offline_with_lead, MixBusMode};
+
+    let tmp = TempDir::new().unwrap();
+    let mut app = AppController::open(
+        DataDir::at(tmp.path().join("studio")).unwrap(),
+        vec!["zh-Hans".into()],
+    )
+    .unwrap();
+    assert!(app.navigate(StepPage::Arrange).is_err());
+    let pid = app.load_builtin_demo().unwrap();
+    let original = app.selection_preview_stereo_48k().unwrap().0;
+    let draft_rev = app.current_snapshot().unwrap().project.rev;
+    // Clicking empty space must not insert a note by accident.
+    assert!(app.select_score_note(0.99, (0, 15_360)).unwrap().is_none());
+    assert_eq!(app.current_snapshot().unwrap().project.rev, draft_rev);
+    app.navigate(StepPage::Arrange).unwrap();
+    let snap = app.current_snapshot().unwrap();
+    assert_eq!(snap.project.status, ProjectStatus::Drafted);
+    assert!(snap.arrangements.is_empty() && snap.melodies.is_empty());
+    assert!(app.navigate(StepPage::Export).is_err());
+
+    app.arrange_density = humfolio_core::ArrangeDensity::Sparse;
+    app.set_lead_timbre(LeadTimbre::Strings).unwrap();
+    let arrangement = app.generate_song(Style::AcousticGuitar, 35).unwrap();
+    assert_eq!(arrangement.style, Style::AcousticGuitar);
+    app.set_lead_timbre(LeadTimbre::Flute).unwrap();
+    let mix = app
+        .adjust_backing_track_gain(TrackRole::Guitar, -2.0)
+        .unwrap();
+    app.navigate(StepPage::Export).unwrap();
+    let path = tmp.path().join("final.wav");
+    app.export_artifact(ExportFormat::WavSong, &path, None)
+        .unwrap();
+    let bytes = fs::read(path).unwrap();
+    let hdr = inspect_wav_header(&bytes).unwrap();
+    assert_eq!(
+        (hdr.sample_rate, hdr.bits_per_sample, hdr.channels),
+        (48_000, 24, 2)
+    );
+
+    let snap = app.current_snapshot().unwrap();
+    let lead = &snap.melodies[0];
+    let preview = render_arrangement_offline_with_lead(
+        lead,
+        &mix,
+        PlaybackMode::SteadyTempo,
+        MixBusMode::GuideAudition,
+        None,
+        None,
+        1,
+        None,
+        None,
+        LeadTimbre::Flute,
+    )
+    .unwrap();
+    assert!(bytes == humfolio_score::encode_wav_24bit_stereo(&preview).unwrap());
+    app.service_mut()
+        .save_project(&pid, "My recording")
+        .unwrap();
+    app.navigate(StepPage::Record).unwrap();
+    let other = tmp.path().join("other.wav");
+    write_test_wav(&other, &[(0.1, 1.0, 62)], 6.0);
+    app.load_file_for_trim(&other).unwrap();
+    assert!(app.active_prepared_clip.is_none());
+    assert!(app.navigate(StepPage::Export).is_err());
+    drop(app);
+    let mut app = AppController::open(
+        DataDir::at(tmp.path().join("studio")).unwrap(),
+        vec!["zh-Hans".into()],
+    )
+    .unwrap();
+    app.open_saved_project(&pid).unwrap();
+    assert_eq!(app.arrange_density, humfolio_core::ArrangeDensity::Sparse);
+    assert_eq!(app.lead_timbre, LeadTimbre::Flute);
+    assert!(original == app.selection_preview_stereo_48k().unwrap().0);
+    assert_eq!(app.active_style, Style::AcousticGuitar);
+
+    app.navigate(StepPage::Edit).unwrap();
+    app.apply_edit(EditOp::ShiftPitch {
+        event_id: "n6".into(),
+        semitones: -1,
+    })
+    .unwrap();
+    let editing = app.current_snapshot().unwrap();
+    assert!(editing.project.active_arrangement_id.is_none());
+    assert!(editing.project.active_melody_id.is_none());
+    assert_eq!(editing.melodies[0].notes()[5].pitch, 68);
+    assert!(app.navigate(StepPage::Export).is_err());
+    app.navigate(StepPage::Arrange).unwrap();
+    app.generate_song(Style::WarmStrings, 64).unwrap();
+    let updated = app.current_snapshot().unwrap();
+    assert!(updated
+        .melodies
+        .iter()
+        .any(|m| m.version_no() == 2 && m.notes()[5].pitch == 67));
+}
