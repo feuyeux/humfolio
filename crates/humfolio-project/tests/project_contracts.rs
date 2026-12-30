@@ -4,88 +4,14 @@
 
 use std::fs;
 
+mod common;
+use common::{sample_arrangement, sample_clip, sample_draft, sample_pcm};
 use humfolio_core::{
-    Arrangement, ArrangementTrack, BeatAnchor, Draft, EditOp, ErrorCode, ExportFormat,
-    ExportRecord, JobState, KeySignature, Meter, OriginKind, PlaybackMode, ScoreNote, SourceClip,
-    Style, TrackEvent, TrackRole, SAMPLE_RATE,
+    BeatAnchor, EditOp, ErrorCode, ExportFormat, ExportRecord, JobState, Meter, PlaybackMode,
+    Style, SAMPLE_RATE,
 };
 use humfolio_project::{ArrangeRequest, DataDir, ProjectService, WriteFault};
 use tempfile::TempDir;
-
-fn sample_clip(project_id: &str) -> SourceClip {
-    SourceClip {
-        clip_id: "c1".into(),
-        project_id: project_id.into(),
-        source_offset_frames: 12 * SAMPLE_RATE,
-        frame_count: 10 * SAMPLE_RATE,
-        sample_rate: SAMPLE_RATE,
-        channels: 1,
-        sha256: "deadbeef".into(),
-        origin_kind: OriginKind::Imported,
-        created_at: 100,
-    }
-}
-
-fn sample_draft(project_id: &str, draft_id: &str, pitch: u8) -> Draft {
-    Draft {
-        draft_id: draft_id.into(),
-        project_id: project_id.into(),
-        draft_rev: 1,
-        base_melody_id: None,
-        clip_id: "c1".into(),
-        meter: Meter::FourFour,
-        bpm: 96,
-        key_sig: KeySignature::C_MAJOR,
-        pickup_ticks: 0,
-        has_beat_grid: true,
-        notes: vec![ScoreNote {
-            event_id: "n1".into(),
-            pitch,
-            onset_tick: 0,
-            duration_tick: 480,
-            source_event_ids: vec!["r1".into()],
-            source_frame_range: Some((0, 24_000)),
-            spelling_override: None,
-            confirmed_doubt: false,
-            doubt_reasons: Vec::new(),
-        }],
-        manual_edit_ids: Vec::new(),
-    }
-}
-
-fn sample_arrangement(project_id: &str, melody_id: &str) -> Arrangement {
-    Arrangement {
-        arrangement_id: "a1".into(),
-        project_id: project_id.into(),
-        melody_id: melody_id.into(),
-        parent_arrangement_id: None,
-        style: Style::LightPop,
-        seed: 41,
-        density: Default::default(),
-        harmony_flavor: Default::default(),
-        lead_timbre: Default::default(),
-        template_version: "1.0".into(),
-        chords: vec![],
-        fixed_bars: vec![],
-        tracks: vec![ArrangementTrack {
-            track_id: "t_piano".into(),
-            name: "Piano".into(),
-            role: TrackRole::Piano,
-            timbre: None,
-            gain_db: 0.0,
-            muted: false,
-            events: vec![TrackEvent {
-                bar_index: 1,
-                pitch: 60,
-                onset_tick: 0,
-                duration_tick: 480,
-                velocity: 80,
-            }],
-        }],
-        favorited: false,
-        created_at: 200,
-    }
-}
 
 /// T-A01: `(projectId, requestId)` idempotency deduplication, REQUEST_CONFLICT on payload mismatch, and STALE_REV.
 #[test]
@@ -101,7 +27,7 @@ fn t_a01_idempotency_conflict_and_stale_rev() {
             &prj.project_id,
             prj.rev,
             sample_clip(&prj.project_id),
-            &[0u8; 64],
+            sample_pcm(),
         )
         .unwrap();
     assert_eq!(rev2, 2);
@@ -170,7 +96,7 @@ fn t_a02_late_analysis_never_overwrites_edits() {
             &prj.project_id,
             prj.rev,
             sample_clip(&prj.project_id),
-            &[1u8; 32],
+            sample_pcm(),
         )
         .unwrap();
 
@@ -250,7 +176,7 @@ fn t_a03_atomic_rollback_and_startup_tmp_sweep() {
                 &prj.project_id,
                 prj.rev,
                 sample_clip(&prj.project_id),
-                &[7u8; 32],
+                sample_pcm(),
             )
             .unwrap();
         let j = svc
@@ -369,7 +295,7 @@ fn t_a04_delete_during_render_prevents_resurrection_and_preserves_externals() {
             &prj.project_id,
             prj.rev,
             sample_clip(&prj.project_id),
-            &[2u8; 32],
+            sample_pcm(),
         )
         .unwrap();
     let j_ana = svc
@@ -471,7 +397,7 @@ fn t_a05_temp_session_cleanup_and_crash_sweep() {
             &p1.project_id,
             p1.rev,
             sample_clip(&p1.project_id),
-            &[3u8; 32],
+            sample_pcm(),
         )
         .unwrap();
         assert!(s1_dir.exists());
@@ -479,7 +405,7 @@ fn t_a05_temp_session_cleanup_and_crash_sweep() {
         assert!(!s1_dir.exists());
     }
 
-    // 2. Simulated SIGKILL (drop without close_temp_session) -> next startup sweeps it automatically
+    // 2. Dropping the service also cleans up when no explicit close was requested.
     let crashed_dir = {
         let (mut svc2, _) = ProjectService::open(dd.clone()).unwrap();
         let dir = dd.tmp_session_dir(svc2.session_id());
@@ -489,13 +415,16 @@ fn t_a05_temp_session_cleanup_and_crash_sweep() {
             &p2.project_id,
             p2.rev,
             sample_clip(&p2.project_id),
-            &[4u8; 32],
+            sample_pcm(),
         )
         .unwrap();
         assert!(dir.exists());
         dir
     };
-    assert!(crashed_dir.exists());
+    assert!(!crashed_dir.exists());
+    // A killed process never runs Drop. Recreate the on-disk residue of such a session.
+    fs::create_dir_all(&crashed_dir).unwrap();
+    fs::write(crashed_dir.join("crashed.f32.pcm"), sample_pcm()).unwrap();
     let (_svc3, sweep) = ProjectService::open(dd).unwrap();
     assert_eq!(sweep.removed_temp_sessions, 1);
     assert!(!crashed_dir.exists());

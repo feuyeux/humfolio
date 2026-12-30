@@ -2,7 +2,7 @@
 
 //! Normative core entities (`02-技术实现.md §8.2`) and invariants I-01, I-02, I-04, I-08.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -37,6 +37,11 @@ pub struct Project {
     pub active_draft_id: Option<String>,
     pub active_melody_id: Option<String>,
     pub active_arrangement_id: Option<String>,
+    /// Last selected versions, keyed by locked melody. Older snapshots omit these.
+    #[serde(default)]
+    pub selected_arrangements: BTreeMap<String, String>,
+    #[serde(default)]
+    pub selected_beat_maps: BTreeMap<String, String>,
     pub created_at: u64,
     pub updated_at: u64,
 }

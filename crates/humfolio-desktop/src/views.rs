@@ -142,6 +142,23 @@ pub fn go(mut ctrl: Signal<AppController>, status: Signal<String>, page: StepPag
     report(status, ctrl.write().navigate(page), locale);
 }
 
+pub fn preference_warning(mut ctrl: Signal<AppController>, locale: Locale) -> Element {
+    let zh = locale == Locale::Zh;
+    rsx! {
+        if ctrl.read().preferences_unsaved() {
+            div { class: "status", role: "alert",
+                span {
+                    if zh { "设置未能保存，重启后可能丢失。请检查磁盘空间和写入权限。" }
+                    else { "Settings could not be saved for the next launch. Check free space and write permissions." }
+                }
+                button { onclick: move |_| ctrl.write().save_preferences(),
+                    if zh { "重试保存" } else { "Retry save" }
+                }
+            }
+        }
+    }
+}
+
 pub fn playback(
     mut ctrl: Signal<AppController>,
     status: Signal<String>,

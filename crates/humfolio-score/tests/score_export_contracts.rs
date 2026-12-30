@@ -179,3 +179,24 @@ fn t_u03_print_and_pdf_always_render_staff() {
     let pdf = export_staff_pdf(&mel, None, "สายลมเบา ๆ · そよ風の便り").unwrap();
     assert!(pdf.starts_with(b"%PDF-"));
 }
+
+#[test]
+fn staff_middle_c_is_on_the_first_ledger_line_and_e4_on_the_bottom_line() {
+    let svg = render_staff_svg(&sample_export_melody(), None, "Staff positions", 4).unwrap();
+    let note_y = |id: &str| {
+        svg.lines()
+            .find(|line| {
+                line.contains("<ellipse ") && line.contains(&format!("data-event-id=\"{id}\""))
+            })
+            .unwrap()
+            .split("cy=\"")
+            .nth(1)
+            .unwrap()
+            .split('"')
+            .next()
+            .unwrap()
+    };
+    // The first system starts at y=118 with 9 px between adjacent lines.
+    assert_eq!(note_y("n1"), "163.0");
+    assert_eq!(note_y("n2"), "154.0");
+}

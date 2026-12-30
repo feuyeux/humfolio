@@ -94,6 +94,7 @@ pub struct DiagnosticSummary {
 pub struct AppController {
     pub(crate) service: ProjectService,
     pub(crate) prefs: UiPreferences,
+    preferences_unsaved: bool,
     os_locales: Vec<String>,
     pub session: EditorSession,
     pub clock: TransportClock,
@@ -145,6 +146,7 @@ impl AppController {
         Ok(Self {
             service,
             prefs,
+            preferences_unsaved: false,
             os_locales,
             session: EditorSession::default(),
             clock: TransportClock::default(),
@@ -241,6 +243,12 @@ impl AppController {
             .map_or(0.0, AudioRecorder::captured_duration_sec)
     }
 
+    pub fn count_in_remaining_sec(&self) -> f64 {
+        self.recorder
+            .as_ref()
+            .map_or(0.0, AudioRecorder::count_in_remaining_sec)
+    }
+
     pub fn recording_wall_sec(&self) -> f64 {
         self.recorder
             .as_ref()
@@ -298,19 +306,34 @@ impl AppController {
     /// Switch language: updates `UiPreferences` ONLY. NEVER mutates `Project`, `rev`, playback, or selection (`I-08 / T-U02`).
     pub fn switch_language(&mut self, locale: Locale) {
         self.prefs.language_override = Some(locale);
-        let _ = self.service.data_dir().save_ui_preferences(&self.prefs);
+        self.save_preferences();
     }
 
     /// Switch score view (`PitchRoll` / `Staff`): NEVER mutates `Project`, `rev`, playback, or selection (`I-08 / T-U02`).
     pub fn switch_view(&mut self, view: ScoreView) {
         self.prefs.view = view;
-        let _ = self.service.data_dir().save_ui_preferences(&self.prefs);
+        self.save_preferences();
     }
 
     /// Toggle A-G note names (`01 R13 / I-08`).
     pub fn toggle_note_names(&mut self) {
         self.prefs.show_note_names = !self.prefs.show_note_names;
-        let _ = self.service.data_dir().save_ui_preferences(&self.prefs);
+        self.save_preferences();
+    }
+
+    pub fn preferences_unsaved(&self) -> bool {
+        self.preferences_unsaved
+    }
+
+    /// Keep changes active for this session and let the UI retry the entire set.
+    pub fn save_preferences(&mut self) {
+        match self.service.data_dir().save_ui_preferences(&self.prefs) {
+            Ok(()) => self.preferences_unsaved = false,
+            Err(err) => {
+                self.preferences_unsaved = true;
+                self.record_error(&err);
+            }
+        }
     }
 
     /// Record a Tap Tempo press (`03 §3.1`: reset if gap > 1500 ms; `>= 4` taps updates BPM within 50..=180).
@@ -373,19 +396,23 @@ impl AppController {
                 self.input_devices = devs;
             }
         }
-        if self.preroll_enabled {
-            let click_mono =
-                render_preroll_click_48k(self.selected_bpm, self.selected_meter.beats_per_bar());
-            let mut stereo = Vec::with_capacity(click_mono.len() * 2);
-            for s in click_mono {
-                stereo.push(s);
-                stereo.push(s);
-            }
-            if let Ok(p) = AudioPlayer::start_stereo_48k(Arc::new(stereo), 0, None, None) {
-                self.player = Some(p);
-            }
-        }
-        match AudioRecorder::start(self.selected_input_device.as_deref()) {
+        // Get microphone permission before starting the count-in. Device setup can take
+        // several seconds, and a failed click must not discard part of the user's take.
+        let capture =
+            AudioRecorder::start(self.selected_input_device.as_deref()).and_then(|mut rec| {
+                if self.preroll_enabled {
+                    let click = render_preroll_click_48k(
+                        self.selected_bpm,
+                        self.selected_meter.beats_per_bar(),
+                    );
+                    let stereo = mono_or_stereo_to_stereo(&click, 1);
+                    let player = AudioPlayer::start_stereo_48k(Arc::new(stereo), 0, None, None)?;
+                    rec.mark_count_in(click.len() as u64);
+                    self.player = Some(player);
+                }
+                Ok(rec)
+            });
+        match capture {
             Ok(rec) => {
                 self.recording_feedback = RecordingFeedback::Recording;
                 self.recorder = Some(rec);
@@ -409,7 +436,15 @@ impl AppController {
     }
 
     fn accept_recording(&mut self, take: RecordedTake) -> Result<f64> {
-        let dur_sec = take.frame_count as f64 / SAMPLE_RATE as f64;
+        let musical_frames = take.frame_count.saturating_sub(take.downbeat_frame);
+        let dur_sec = musical_frames as f64 / SAMPLE_RATE as f64;
+        if take.downbeat_frame > 0 && musical_frames == 0 {
+            self.recording_feedback = RecordingFeedback::Cancelled;
+            return Err(HumfolioError::new(
+                ErrorCode::ClipRange,
+                "recording stopped during count-in",
+            ));
+        }
         // Core Audio can deliver zero-filled buffers when microphone access is blocked.
         // Reject digital silence before detaching the previous take, but keep quiet audio.
         if take.frame_count == 0 || take.peak_rms == 0.0 {
@@ -429,7 +464,7 @@ impl AppController {
             return Err(err);
         }
 
-        if take.frame_count < 5 * SAMPLE_RATE && self.active_decoded.is_some() {
+        if musical_frames < 5 * SAMPLE_RATE && self.active_decoded.is_some() {
             self.recording_feedback = RecordingFeedback::CapturedTooShort {
                 dur_sec,
                 peak_rms: take.peak_rms,
@@ -458,12 +493,14 @@ impl AppController {
             interleaved: take.pcm_48k,
             frame_count: take.frame_count,
         };
-        self.trim_start_sec = 0.0;
-        self.trim_end_sec = dur_sec.min(120.0);
+        // Keep the entire take available for pickups. Preview and analysis start on the
+        // downbeat unless the user explicitly moves the trim handle into pre-roll.
+        self.trim_start_sec = take.downbeat_frame as f64 / SAMPLE_RATE as f64;
+        self.trim_end_sec = self.trim_start_sec + dur_sec.min(120.0);
         self.active_decoded = Some(decoded);
         self.active_prepared_clip = None;
         self.active_source_path = None;
-        if take.frame_count < 5 * SAMPLE_RATE {
+        if musical_frames < 5 * SAMPLE_RATE {
             // A short first take can still be heard even though analysis needs five seconds.
             self.recording_feedback = RecordingFeedback::CapturedTooShort {
                 dur_sec,
@@ -671,11 +708,7 @@ impl AppController {
         .ok_or_else(|| {
             HumfolioError::new(ErrorCode::InvalidTransition, "no melody ready to audition")
         })?;
-        let bm = snap
-            .beat_maps
-            .iter()
-            .rev()
-            .find(|b| b.is_reliable_for(mel.melody_id()));
+        let bm = snap.active_beat_map();
         let rendered = render_melody_only_offline(
             &mel,
             self.playback_mode,
@@ -787,12 +820,7 @@ impl AppController {
                     AuditionSource::VocalWithBacking => MixBusMode::VocalMix,
                     _ => MixBusMode::GuideAudition,
                 };
-                let bm = snap
-                    .beat_maps
-                    .iter()
-                    .rev()
-                    .find(|b| b.is_reliable_for(mel.melody_id()))
-                    .or_else(|| snap.beat_maps.last());
+                let bm = snap.active_beat_map();
                 self.render_mix(&mel, &arr, bus, bm)?.stereo_interleaved
             }
         };
@@ -932,6 +960,30 @@ impl AppController {
 
     pub fn list_saved_projects(&self) -> Vec<Project> {
         self.service.list_saved_projects().unwrap_or_default()
+    }
+
+    /// Dismissing the native confirmation dialog must leave the project and playback intact.
+    pub fn delete_saved_project(
+        &mut self,
+        project_id: &str,
+        decision: rfd::MessageDialogResult,
+    ) -> Result<()> {
+        if decision != rfd::MessageDialogResult::Yes {
+            return Ok(());
+        }
+        self.service
+            .delete_project(&crate::workflow::new_req(), project_id, true)?;
+        if self.active_project_id.as_deref() == Some(project_id) {
+            self.detach_project();
+            self.active_decoded = None;
+            self.active_source_path = None;
+            self.active_waveform = None;
+            self.waveform_source_label.clear();
+            self.trim_start_sec = 0.0;
+            self.trim_end_sec = 20.0;
+            self.step = StepPage::Record;
+        }
+        Ok(())
     }
 
     pub fn open_saved_project(&mut self, project_id: &str) -> Result<ProjectSnapshot> {
@@ -1109,6 +1161,48 @@ fn discover_local_sf2(data_dir: &DataDir) -> (Option<Arc<Sf2Bank>>, String) {
 mod tests {
     use super::*;
 
+    #[test]
+    fn failed_preference_writes_are_visible_and_retryable() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dd = DataDir::at(tmp.path().into()).unwrap();
+        let mut app = AppController::open(dd.clone(), vec![]).unwrap();
+        // A directory at the file path forces atomic rename to fail on every OS.
+        std::fs::create_dir(dd.ui_preferences_path()).unwrap();
+        app.switch_language(Locale::Es);
+        app.switch_view(ScoreView::Staff);
+        app.toggle_note_names();
+        assert!(app.preferences_unsaved());
+        assert_eq!(app.recent_errors, vec![ErrorCode::StorageFull; 3]);
+        std::fs::remove_dir(dd.ui_preferences_path()).unwrap();
+        app.save_preferences();
+        assert!(!app.preferences_unsaved());
+        assert_eq!(&dd.load_ui_preferences(), app.prefs());
+    }
+
+    #[test]
+    fn deletion_requires_explicit_confirmation_and_clears_the_active_take() {
+        use rfd::MessageDialogResult::{Cancel, No, Yes};
+        let tmp = tempfile::tempdir().unwrap();
+        let dd = DataDir::at(tmp.path().into()).unwrap();
+        let mut app = AppController::open(dd.clone(), vec![]).unwrap();
+        let id = app.load_builtin_demo().unwrap();
+        app.service.save_project(&id, "Demo").unwrap();
+        for decision in [No, Cancel] {
+            app.delete_saved_project(&id, decision).unwrap();
+            assert!(dd.project_db_path(&id).exists());
+            assert_eq!(app.active_project_id.as_ref(), Some(&id));
+            assert!(app.active_prepared_clip.is_some());
+        }
+        app.delete_saved_project(&id, Yes).unwrap();
+        assert!(!dd.project_dir(&id).exists());
+        assert!(app.active_project_id.is_none());
+        assert!(app.active_prepared_clip.is_none());
+        assert!(app.active_decoded.is_none());
+        assert!(app.active_waveform.is_none());
+        assert!(app.session.selected_event_id.is_none());
+        assert_eq!(app.step, StepPage::Record);
+    }
+
     fn take(seconds: u64, level: f32) -> RecordedTake {
         let frame_count = seconds * SAMPLE_RATE;
         RecordedTake {
@@ -1116,12 +1210,38 @@ mod tests {
             channels: 1,
             native_sample_rate: SAMPLE_RATE,
             frame_count,
+            downbeat_frame: 0,
             peak_rms: level,
             device_name: "Test mic".into(),
             dropped_samples: 0,
             stream_interrupted: false,
             stream_error: None,
         }
+    }
+
+    #[test]
+    fn count_in_stays_available_for_pickups_but_is_outside_default_selection() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut app =
+            AppController::open(DataDir::at(tmp.path().join("appdata")).unwrap(), vec![]).unwrap();
+        let mut recording = take(7, 0.2);
+        recording.downbeat_frame = 2 * SAMPLE_RATE;
+        recording.pcm_48k[..recording.downbeat_frame as usize].fill(0.1);
+        assert_eq!(app.accept_recording(recording).unwrap(), 5.);
+        assert_eq!(app.active_duration_sec(), 7.);
+        let (stereo, origin) = app.selection_preview_stereo_48k().unwrap();
+        assert_eq!(origin, 2.);
+        assert_eq!(stereo.len(), 480_000);
+        assert!(stereo.iter().all(|&s| s == 0.2));
+        app.nudge_trim_start(-0.25);
+        assert_eq!(app.selection_preview_stereo_48k().unwrap().0[0], 0.1);
+        let mut too_short = take(6, 0.5);
+        too_short.downbeat_frame = 2 * SAMPLE_RATE;
+        assert_eq!(
+            app.accept_recording(too_short).unwrap_err().code,
+            ErrorCode::ClipRange
+        );
+        assert_eq!(app.active_duration_sec(), 7.);
     }
 
     #[test]

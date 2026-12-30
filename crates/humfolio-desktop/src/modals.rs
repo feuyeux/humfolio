@@ -10,7 +10,6 @@ use humfolio_core::{
     EditOp, ErrorCode, ExportFormat, KeyMode, KeySignature, Locale, Meter, OverlapResolution,
 };
 use humfolio_desktop::AppController;
-use uuid::Uuid;
 
 use crate::views::UiSnapshot;
 
@@ -59,8 +58,7 @@ pub fn render_modals(
                             button {
                                 class: "danger",
                                 onclick: move |_| {
-                                    ctrl.write().cancel_async_job();
-                                    status_msg.set(String::new());
+                                    crate::views::report(status_msg, ctrl.write().cancel_async_job(), active_locale);
                                 },
                                 if zh {"取消"} else {"Cancel"}
                             }
@@ -170,6 +168,26 @@ pub fn render_modals(
             {
                 let is_zh = ui.cat.locale == Locale::Zh;
                 let tap_count = tap_beats_ms.read().len();
+                let mut finish_alignment = move |result: humfolio_core::Result<humfolio_core::BeatMap>| {
+                    tap_beats_ms.write().clear();
+                    show_tap_beat.set(false);
+                    let message = match result {
+                        Err(error) => error.to_string(),
+                        Ok(map) => match (map.quality, map.residual_p95_ms, is_zh) {
+                            (humfolio_core::BeatMapQuality::Reliable, Some(ms), true) =>
+                                format!("已对齐原声（P95 偏差 {ms:.0} ms），已切至「跟随原唱」。"),
+                            (humfolio_core::BeatMapQuality::Reliable, Some(ms), false) =>
+                                format!("Follow Vocal enabled (P95 error {ms:.0} ms)."),
+                            (_, Some(ms), true) =>
+                                format!("偏差过大（P95 偏差 {ms:.0} ms），已切至按谱匀速。请重新点拍。"),
+                            (_, Some(ms), false) =>
+                                format!("Timing error is too high (P95 {ms:.0} ms). Using steady tempo. Tap again to realign."),
+                            (_, None, true) => "起音不足或点拍未覆盖整曲，已切至按谱匀速。".into(),
+                            (_, None, false) => "Not enough vocal onsets or taps to verify the entire song. Using steady tempo.".into(),
+                        }
+                    };
+                    status_msg.set(message);
+                };
                 rsx! {
                     div { class: "modal-backdrop",
                         div { class: "modal", role: "dialog", aria_modal: "true", aria_label: "Tap Beat Align",
@@ -178,36 +196,16 @@ pub fn render_modals(
                             }
                             p { class: "muted",
                                 if is_zh {
-                                    "你可以直接按人声音符时间自动对齐，或手动点击至少 2 次小节重拍来生成节拍映射（不会改动主旋律音符）。"
+                                    "可按人声起音自动对齐。手动点拍时，从第一小节开始，每小节第一拍点一次，最后一小节结束时再点一次。"
                                 } else {
-                                    "Auto-align from recorded vocal note timings, or tap at least 2 bar downbeats to build a strictly monotonic BeatMap without altering melody notes."
+                                    "Auto-align from vocal onsets, or tap the first beat of each bar and once more at the end of the last bar."
                                 }
                             }
                             div { class: "controls",
                                 button {
                                     class: "primary",
                                     disabled: ui.active_melody_id.is_none(),
-                                    onclick: move |_| match ctrl.write().auto_align_beat_map_from_melody() {
-                                        Ok(bm) => {
-                                            tap_beats_ms.write().clear();
-                                            let p95 = bm.residual_p95_ms.unwrap_or(0.0);
-                                            if bm.quality == humfolio_core::BeatMapQuality::Reliable {
-                                                show_tap_beat.set(false);
-                                                status_msg.set(if is_zh {
-                                                    format!("已自动对齐原声节拍（P95 偏差 {p95:.0} ms），已切至「跟随原唱」模式")
-                                                } else {
-                                                    format!("Auto-aligned BeatMap (P95 {p95:.0} ms); FollowVocal enabled")
-                                                });
-                                            } else {
-                                                status_msg.set(if is_zh {
-                                                    format!("自动对齐偏差过大（P95 {p95:.0} ms > 100 ms），请改用下方手动点拍")
-                                                } else {
-                                                    format!("Auto-align residual too high (P95 {p95:.0} ms > 100 ms); tap downbeats manually")
-                                                });
-                                            }
-                                        }
-                                        Err(e) => status_msg.set(format!("{e}")),
-                                    },
+                                    onclick: move |_| finish_alignment(ctrl.write().auto_align_beat_map_from_melody()),
                                     if is_zh { "按人声音符自动对齐" } else { "Auto-Align from Vocal" }
                                 }
                             }
@@ -223,18 +221,7 @@ pub fn render_modals(
                                     disabled: tap_count < 2,
                                     onclick: move |_| {
                                         let taps = tap_beats_ms.read().clone();
-                                        match ctrl.write().commit_beat_map_from_taps(&taps) {
-                                            Ok(_) => {
-                                                tap_beats_ms.write().clear();
-                                                show_tap_beat.set(false);
-                                                status_msg.set(if is_zh {
-                                                    "已提交节拍映射，已切至「跟随原唱」模式".into()
-                                                } else {
-                                                    "Committed BeatMap; FollowVocal enabled".into()
-                                                });
-                                            }
-                                            Err(e) => status_msg.set(format!("{e}")),
-                                        }
+                                        finish_alignment(ctrl.write().commit_beat_map_from_taps(&taps));
                                     },
                                     if is_zh { "提交节拍映射" } else { "Commit BeatMap" }
                                 }
@@ -286,6 +273,12 @@ pub fn render_modals(
                         {
                             let pid_open = p.project_id.clone();
                             let pid_del = p.project_id.clone();
+                            let question = if zh {
+                                format!("永久删除「{}」？此操作无法撤销。", p.title)
+                            } else {
+                                format!("Permanently delete “{}”? This cannot be undone.", p.title)
+                            };
+                            let scope = ui.cat.delete_confirm_note;
                             rsx! {
                                 div { class: "row-between lib-row",
                                     span { "{p.title}" }
@@ -301,14 +294,14 @@ pub fn render_modals(
                                         button {
                                             class: "danger",
                                             onclick: move |_| {
-                                                let outcome = ctrl.write().service_mut().delete_project(
-                                                    &format!("del_{}", Uuid::new_v4().simple()),
-                                                    &pid_del,
-                                                    true,
-                                                );
-                                                if let Err(error) = outcome {
-                                                    status_msg.set(format!("{error}"));
-                                                }
+                                                let decision = rfd::MessageDialog::new()
+                                                    .set_title(if zh { "确认删除作品" } else { "Confirm deletion" })
+                                                    .set_description(format!("{question}\n\n{scope}"))
+                                                    .set_level(rfd::MessageLevel::Warning)
+                                                    .set_buttons(rfd::MessageButtons::YesNo)
+                                                    .show();
+                                                let outcome = ctrl.write().delete_saved_project(&pid_del, decision);
+                                                crate::views::report(status_msg, outcome, active_locale);
                                             },
                                             if zh {"删除"} else {"Delete"}
                                         }
@@ -326,6 +319,7 @@ pub fn render_modals(
             div { class: "modal-backdrop",
                 div { class: "modal", role: "dialog", aria_modal: "true", aria_label: "Diagnostic Summary",
                     h3 { if zh {"设置"} else {"Settings"} }
+                    {crate::views::preference_warning(ctrl, active_locale)}
                     label { class:"controls", if zh {"语言"} else {"Language"}
                         select { value: "{active_locale.code()}",
                             onchange: move |ev| {
@@ -359,16 +353,7 @@ pub fn export_with_dialog(
     {
         let safe_path = AppController::collision_safe_path(&raw_path.with_extension(ext));
         let mut c = ctrl.write();
-        let bm = c.current_snapshot().ok().and_then(|s| {
-            let active_mid = s.project.active_melody_id.as_deref();
-            s.beat_maps
-                .iter()
-                .rev()
-                .find(|b| active_mid.is_some_and(|mid| b.is_reliable_for(mid)))
-                .cloned()
-                .or_else(|| s.beat_maps.last().cloned())
-        });
-        match c.export_artifact(fmt, &safe_path, bm.as_ref()) {
+        match c.export_artifact(fmt, &safe_path, None) {
             Ok(p) => status_msg.set(if c.active_locale() == Locale::Zh {
                 format!("已导出到 {}", p.display())
             } else {

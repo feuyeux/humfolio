@@ -2,9 +2,10 @@
 
 //! Interactive pointer, playhead, async job, and `FollowVocal` tap-beat helpers on `AppController`.
 
+use humfolio_core::quantize::{covers_follow_vocal, fit_tapped_anchors, fit_vocal_anchors};
 use humfolio_core::{
-    BeatAnchor, BeatMap, EditOp, ErrorCode, HumfolioError, Melody, OriginKind, PlaybackMode,
-    Result, ScoreNote, SAMPLE_RATE, TICKS_PER_QUARTER,
+    BeatMap, EditOp, ErrorCode, HumfolioError, JobState, Melody, OriginKind, PlaybackMode, Result,
+    ScoreNote, SAMPLE_RATE, TICKS_PER_QUARTER,
 };
 use humfolio_media::prepare_clip_selection;
 use uuid::Uuid;
@@ -124,38 +125,52 @@ impl AppController {
     /// Poll an in-flight background job; commits completed draft atomically when finished.
     pub fn poll_async_job(&mut self) -> Option<Result<String>> {
         let result = self.active_job.as_ref()?.try_poll()?;
-        self.active_job = None;
-        match result {
-            Ok(payload) => {
-                if let Err(err) = self
-                    .service
-                    .complete_analyze_job(&payload.job_id, payload.draft)
-                {
-                    self.record_error(&err);
-                    return Some(Err(err));
-                }
+        let job = self.active_job.take()?;
+        let completed = result.and_then(|payload| {
+            let event = self
+                .service
+                .complete_analyze_job(&job.job_id, payload.draft)?;
+            if event.state != JobState::Succeeded {
+                return Err(HumfolioError::new(
+                    event.error_code.unwrap_or(ErrorCode::InvalidTransition),
+                    "Analysis was cancelled or superseded",
+                ));
+            }
+            Ok((event.project_id, payload.prep))
+        });
+        match completed {
+            Ok((project_id, prep)) => {
                 self.detach_project();
-                self.active_project_id = Some(payload.project_id);
-                self.active_prepared_clip = Some(payload.prep);
+                self.active_project_id = Some(project_id.clone());
+                self.active_prepared_clip = Some(prep);
                 self.step = StepPage::Edit;
-                Some(Ok(self
-                    .active_project_id
-                    .as_deref()
-                    .unwrap_or_default()
-                    .to_string()))
+                Some(Ok(project_id))
             }
             Err(err) => {
                 self.record_error(&err);
+                if let Err(failure) = self.service.fail_job(&job.job_id, err.code) {
+                    self.record_error(&failure);
+                    return Some(Err(failure));
+                }
                 Some(Err(err))
             }
         }
     }
 
-    /// Request cooperative cancellation of the running background analysis job.
-    pub fn cancel_async_job(&mut self) {
+    /// Cancel in the service before dropping the receiver, including any queued result.
+    pub fn cancel_async_job(&mut self) -> Result<()> {
         if let Some(job) = self.active_job.as_ref() {
+            let record = self.service.cancel_job(&job.job_id)?;
+            if record.state != JobState::Cancelled {
+                return Err(HumfolioError::new(
+                    ErrorCode::InvalidTransition,
+                    "Analysis is no longer cancellable",
+                ));
+            }
             job.request_cancel();
+            self.active_job = None;
         }
+        Ok(())
     }
 
     /// Snap the nearest waveform trim handle (`start` or `end`) to `ratio` in `0.0..=1.0`.
@@ -292,116 +307,49 @@ impl AppController {
         Ok(self.session.selected_event_id.clone())
     }
 
-    /// Derive a strictly monotonic `BeatMap` from the locked melody's real `source_frame_range`
-    /// timestamps (enforces `I-04`: switches to `FollowVocal` only if measured P95 residual `<= 100 ms`).
+    /// Fit alternate vocal onsets and check against the remaining observations.
     pub fn auto_align_beat_map_from_melody(&mut self) -> Result<BeatMap> {
-        let snap = self.current_snapshot()?;
-        let mel_id =
-            snap.project.active_melody_id.as_deref().ok_or_else(|| {
-                HumfolioError::new(ErrorCode::InvalidTransition, "no locked melody")
-            })?;
-        let mel = snap
-            .melodies
-            .iter()
-            .find(|m| m.melody_id() == mel_id)
-            .ok_or_else(|| HumfolioError::new(ErrorCode::InvalidTransition, "melody missing"))?;
-
-        let mut pairs: Vec<(u64, u64)> = mel
-            .notes()
-            .iter()
-            .filter_map(|n| n.source_frame_range.map(|(sf, _)| (n.onset_tick, sf)))
-            .collect();
-        pairs.sort_by_key(|p| p.0);
-
-        let mut anchors: Vec<BeatAnchor> = Vec::new();
-        for (tick, frame) in pairs {
-            let strictly_after = anchors
-                .last()
-                .is_none_or(|prev| tick > prev.tick && frame > prev.frame);
-            if strictly_after {
-                anchors.push(BeatAnchor { tick, frame });
-            }
-        }
-        if anchors.len() < 2 {
-            return Err(HumfolioError::new(
-                ErrorCode::InvalidBeatMap,
-                "not enough vocal timing anchors; please tap downbeats manually",
-            ));
-        }
-
-        // Measure P95 deviation from straight-line fit across `(tick, frame)` anchors
-        let first = &anchors[0];
-        let last = &anchors[anchors.len() - 1];
-        let tick_span = last.tick.saturating_sub(first.tick).max(1) as f64;
-        let frame_span = last.frame.saturating_sub(first.frame) as f64;
-        let mut residuals_ms: Vec<f64> = anchors
-            .iter()
-            .map(|a| {
-                let expected_f = first.frame as f64
-                    + ((a.tick.saturating_sub(first.tick)) as f64 / tick_span) * frame_span;
-                (a.frame as f64 - expected_f).abs() * 1000.0 / (SAMPLE_RATE as f64)
-            })
-            .collect();
-        residuals_ms.sort_by(f64::total_cmp);
-        let p95_idx = ((residuals_ms.len() * 95) / 100).min(residuals_ms.len() - 1);
-        let residual_p95_ms = residuals_ms[p95_idx];
-
-        let (saved, _) = self.service.update_beat_map(
-            &new_req(),
-            &snap.project.project_id,
-            snap.project.rev,
-            mel.melody_id(),
-            anchors,
-            Some(residual_p95_ms),
-        )?;
-        if saved.is_reliable_for(mel.melody_id()) {
-            self.playback_mode = PlaybackMode::FollowVocal;
-        }
-        Ok(saved)
+        self.align_vocal(None)
     }
 
-    /// Build & persist a strictly monotonic `BeatMap` from user-tapped phrase downbeats (`UpdateBeatMap`).
+    /// Use tapped bar intervals and validate them against independent vocal onsets.
     pub fn commit_beat_map_from_taps(&mut self, tap_times_ms: &[u64]) -> Result<BeatMap> {
-        if tap_times_ms.len() < 2 {
-            return Err(HumfolioError::new(
-                ErrorCode::InvalidBeatMap,
-                "tap at least 2 beats to align FollowVocal",
-            ));
-        }
+        self.align_vocal(Some(tap_times_ms))
+    }
+
+    fn align_vocal(&mut self, taps: Option<&[u64]>) -> Result<BeatMap> {
+        self.stop_audio();
+        self.playback_mode = PlaybackMode::SteadyTempo;
         let snap = self.current_snapshot()?;
-        let mel_id =
-            snap.project.active_melody_id.as_deref().ok_or_else(|| {
-                HumfolioError::new(ErrorCode::InvalidTransition, "no locked melody")
-            })?;
         let mel = snap
             .melodies
             .iter()
-            .find(|m| m.melody_id() == mel_id)
-            .ok_or_else(|| HumfolioError::new(ErrorCode::InvalidTransition, "melody missing"))?;
-        let t0 = tap_times_ms[0];
-        let mut anchors = Vec::with_capacity(tap_times_ms.len());
-        let bar_ticks = mel.meter().bar_ticks();
-        for (idx, &ts) in tap_times_ms.iter().enumerate() {
-            let delta_ms = ts.saturating_sub(t0);
-            let frame = (delta_ms * SAMPLE_RATE / 1000).max(if idx == 0 { 0 } else { 1 });
-            let tick = (idx as u64) * bar_ticks;
-            let safe_frame = anchors
-                .last()
-                .map_or(frame, |prev: &BeatAnchor| frame.max(prev.frame + 1));
-            anchors.push(BeatAnchor {
-                tick,
-                frame: safe_frame,
-            });
-        }
+            .find(|m| Some(m.melody_id()) == snap.project.active_melody_id.as_deref())
+            .ok_or_else(|| HumfolioError::new(ErrorCode::InvalidTransition, "no locked melody"))?;
+        let (anchors, residual) = match taps {
+            Some(times) => fit_tapped_anchors(mel, times)?,
+            None => fit_vocal_anchors(mel.notes(), mel.meter(), mel.pickup_ticks(), mel.bpm()),
+        };
         let (saved, _) = self.service.update_beat_map(
             &new_req(),
             &snap.project.project_id,
             snap.project.rev,
             mel.melody_id(),
             anchors,
-            Some(25.0),
+            residual,
         )?;
-        self.playback_mode = PlaybackMode::FollowVocal;
+        let arrangement = snap
+            .arrangements
+            .iter()
+            .find(|a| Some(&a.arrangement_id) == snap.project.active_arrangement_id.as_ref());
+        if covers_follow_vocal(&saved, mel, arrangement) {
+            self.playback_mode = PlaybackMode::FollowVocal;
+        } else if saved.is_reliable_for(mel.melody_id()) {
+            return Err(HumfolioError::new(
+                ErrorCode::InvalidBeatMap,
+                "Alignment does not cover the arrangement. Use steady tempo.",
+            ));
+        }
         Ok(saved)
     }
 }

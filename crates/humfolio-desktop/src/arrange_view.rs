@@ -37,8 +37,7 @@ pub fn render_arrange_step(
     let selected_alt_label = selected_slot
         .and_then(|s| s.alternative)
         .map(|c| c.display_name(false));
-    let selected_bar_pinned =
-        ui.pinned_bars.contains(&selected_bar) || selected_slot.is_some_and(|s| s.fixed);
+    let selected_bar_pinned = ui.pinned_bars.contains(&selected_bar);
     let playback_mode = ui.playback_mode;
     let has_reliable_beat_map = ui.has_reliable_beat_map;
     let can_vocal_mix =
@@ -361,7 +360,7 @@ pub fn render_arrange_step(
                             for slot in ui.chords.iter() {
                                 {
                                     let b = slot.bar_index;
-                                    let is_pinned = ui.pinned_bars.contains(&b) || slot.fixed;
+                                    let is_pinned = ui.pinned_bars.contains(&b);
                                     let is_sel = selected_bar == b;
                                     let cname = slot.chord.display_name(false);
                                     rsx! {
@@ -405,7 +404,7 @@ pub fn render_arrange_step(
                                     }
                                 }
                                 button {
-                                    onclick: move |_| ctrl.write().toggle_pin_bar(selected_bar),
+                                    onclick: move |_| report(status_msg, ctrl.write().toggle_pin_bar(selected_bar), locale),
                                     if selected_bar_pinned {
                                         if is_zh { "取消固定" } else { "Unpin" }
                                     } else if is_zh {

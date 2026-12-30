@@ -6,9 +6,63 @@
 use serde::{Deserialize, Serialize};
 
 use crate::{
-    BeatAnchor, BeatMap, DoubtReason, Draft, ErrorCode, HumfolioError, KeySignature, Meter,
-    RawNote, Result, ScoreNote, MAX_BPM, MAX_MIDI_PITCH, MIN_BPM, SAMPLE_RATE, TICKS_PER_QUARTER,
+    steady_tick_to_frame, Arrangement, BeatAnchor, BeatMap, DoubtReason, Draft, ErrorCode,
+    HumfolioError, KeySignature, Melody, Meter, RawNote, Result, ScoreNote, MAX_BPM,
+    MAX_CLIP_FRAMES, MAX_MIDI_PITCH, MAX_RELIABLE_RESIDUAL_P95_MS, MIN_BPM, SAMPLE_RATE,
+    TICKS_PER_QUARTER,
 };
+
+/// A vocal take can end part way through the final bar. Only its instrumental
+/// remainder may extend beyond the maximum recording length.
+const MAX_MAP_FRAME: u64 = MAX_CLIP_FRAMES + 4 * 60 * SAMPLE_RATE / MIN_BPM as u64;
+
+/// Check the entire schedule before playback, including a possible instrumental
+/// tail. Persisted maps may predate these checks or a change in orchestration.
+pub fn covers_follow_vocal(
+    map: &BeatMap,
+    melody: &Melody,
+    arrangement: Option<&Arrangement>,
+) -> bool {
+    if !map.is_reliable_for(melody.melody_id())
+        || map.project_id != melody.project_id()
+        || !map
+            .residual_p95_ms
+            .is_some_and(|ms| (0.0..=MAX_RELIABLE_RESIDUAL_P95_MS).contains(&ms))
+        || !valid_anchors(map.anchors())
+    {
+        return false;
+    }
+    let covered = |start: u64, duration: u64| {
+        map.frame_at(start)
+            .zip(
+                start
+                    .checked_add(duration)
+                    .and_then(|end| map.frame_at(end)),
+            )
+            .is_some_and(|(a, b)| a < b)
+    };
+    melody
+        .notes()
+        .iter()
+        .all(|n| covered(n.onset_tick, n.duration_tick))
+        && arrangement.is_none_or(|arr| {
+            arr.melody_id == melody.melody_id()
+                && arr
+                    .tracks
+                    .iter()
+                    .filter(|t| !t.muted)
+                    .flat_map(|t| &t.events)
+                    .all(|ev| covered(ev.onset_tick, ev.duration_tick))
+        })
+}
+
+fn valid_anchors(anchors: &[BeatAnchor]) -> bool {
+    anchors.len() >= 2
+        && anchors.last().is_some_and(|a| a.frame <= MAX_MAP_FRAME)
+        && anchors
+            .windows(2)
+            .all(|pair| pair[0].tick < pair[1].tick && pair[0].frame < pair[1].frame)
+}
 
 /// Options controlling tempo/meter estimation and manual overrides (`01 R03 / R06`).
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
@@ -405,8 +459,7 @@ pub fn quantize_raw_notes(
     }
 
     // Build BeatMap anchors and compute holdout-onset residual P95 (`02 §7.3`)
-    let (beat_anchors, residual_p95_ms) =
-        build_and_validate_anchors(&raw, &notes, origin_frame, frames_per_beat);
+    let (beat_anchors, residual_p95_ms) = fit_vocal_anchors(&notes, meter, pickup_ticks, bpm);
 
     let draft = Draft {
         draft_id: draft_id.to_string(),
@@ -494,92 +547,157 @@ fn estimate_pickup_ticks(
     0
 }
 
-fn build_and_validate_anchors(
-    raw: &[RawNote],
+/// Fit alternating acoustic onsets, retaining the others for independent QC.
+/// A final release anchor preserves the last note, even with leading silence
+/// or a ritardando. The instrumental remainder is relative to that release.
+pub fn fit_vocal_anchors(
     notes: &[ScoreNote],
-    origin_frame: u64,
-    frames_per_beat: f64,
+    meter: Meter,
+    pickup_ticks: u64,
+    bpm: u16,
 ) -> (Vec<BeatAnchor>, Option<f64>) {
-    // Pair each note's quantized tick with its observed acoustic onset frame.
-    let pairs: Vec<(u64, u64)> = raw
-        .iter()
-        .zip(notes.iter())
-        .map(|(r, n)| (n.onset_tick, r.start_frame))
-        .collect();
-
-    // Fit anchors using even-indexed points (and endpoints), validate on odd-indexed holdout onsets (`02 §7.3`)
-    let mut anchors: Vec<BeatAnchor> = Vec::new();
-    let mut holdouts: Vec<(u64, u64)> = Vec::new();
-    for (idx, &(tick, frame)) in pairs.iter().enumerate() {
-        let is_endpoint = idx == 0 || idx + 1 == pairs.len();
-        if is_endpoint || idx % 2 == 0 {
-            if anchors
-                .last()
-                .is_none_or(|prev| tick > prev.tick && frame > prev.frame)
-            {
-                anchors.push(BeatAnchor { tick, frame });
-            }
+    let observed = observed_onsets(notes);
+    let mut anchors = Vec::new();
+    let mut holdouts = Vec::new();
+    for (idx, &point) in observed.iter().enumerate() {
+        if idx % 2 == 0 || idx + 1 == observed.len() {
+            anchors.push(point);
         } else {
-            holdouts.push((tick, frame));
+            holdouts.push(point);
         }
     }
-
-    // Ensure at least 2 strictly increasing anchors using end of last note
-    if anchors.len() < 2 {
-        let last_tick = notes
-            .last()
-            .map(|n| n.onset_tick + n.duration_tick)
-            .unwrap_or(480)
-            .max(480);
-        let last_frame = raw
-            .last()
-            .map(|r| r.end_frame)
-            .unwrap_or(origin_frame + frames_per_beat.round() as u64)
-            .max(origin_frame + 1);
-        anchors = vec![
-            BeatAnchor {
-                tick: 0,
-                frame: origin_frame,
-            },
-            BeatAnchor {
-                tick: last_tick,
-                frame: last_frame,
-            },
-        ];
-    }
-
-    // Compute holdout residuals in milliseconds
-    let Ok(bm) = BeatMap::new(
-        "tmp".into(),
-        "tmp".into(),
-        "tmp".into(),
-        anchors.clone(),
-        Some(0.0),
-        0,
-    ) else {
+    let Some((end_tick, end_frame)) = notes
+        .last()
+        .and_then(|n| Some((n.end_tick()?, n.source_frame_range?.1)))
+    else {
         return (anchors, None);
     };
-
-    if holdouts.is_empty() {
-        // Sparse melody (< 3 notes): cannot prove holdout residual -> keep None (Unreliable until tapped)
-        return (anchors, None);
+    anchors.push(BeatAnchor {
+        tick: end_tick,
+        frame: end_frame,
+    });
+    let bar = meter.bar_ticks();
+    let padded_end = pickup_ticks.saturating_add(
+        end_tick
+            .saturating_sub(pickup_ticks)
+            .div_ceil(bar)
+            .max(1)
+            .saturating_mul(bar),
+    );
+    if padded_end > end_tick {
+        let Some(pad) = steady_tick_to_frame(padded_end - end_tick, bpm) else {
+            return (anchors, None);
+        };
+        anchors.push(BeatAnchor {
+            tick: padded_end,
+            frame: end_frame.saturating_add(pad),
+        });
     }
+    let residual = if valid_anchors(&observed) && observed[0].tick == 0 {
+        holdout_error_ms(&anchors, &holdouts)
+    } else {
+        None
+    };
+    (anchors, residual)
+}
 
-    let mut residuals_ms: Vec<f64> = holdouts
+/// Taps are wall-clock bar downbeats. Only their differences describe the
+/// recording. Preserve the original vocal offset and any pickup, and check
+/// the tapped timeline against all vocal onsets except the origin used to fit it.
+pub fn fit_tapped_anchors(
+    melody: &Melody,
+    taps_ms: &[u64],
+) -> Result<(Vec<BeatAnchor>, Option<f64>)> {
+    let invalid = || {
+        HumfolioError::new(
+            ErrorCode::InvalidBeatMap,
+            "Tap consecutive downbeats in increasing time order within the recording.",
+        )
+    };
+    if taps_ms.len() < 2 || taps_ms.windows(2).any(|pair| pair[0] >= pair[1]) {
+        return Err(invalid());
+    }
+    let observed = observed_onsets(melody.notes());
+    if !valid_anchors(&observed) || observed[0].tick != 0 {
+        return Err(HumfolioError::new(
+            ErrorCode::InvalidBeatMap,
+            "Missing or out-of-order vocal onsets. Use steady tempo.",
+        ));
+    }
+    let to_frames = |ms: u64| {
+        ms.checked_mul(SAMPLE_RATE / 1000)
+            .filter(|&f| f <= MAX_MAP_FRAME)
+            .ok_or_else(invalid)
+    };
+    let bar = melody.meter().bar_ticks();
+    let pickup = melody.pickup_ticks();
+    let mut anchors = Vec::with_capacity(taps_ms.len() + 1);
+    let mut first_downbeat = observed[0].frame;
+    if pickup > 0 {
+        anchors.push(observed[0]);
+        let first_bar_frames = to_frames(taps_ms[1] - taps_ms[0])?;
+        first_downbeat += first_bar_frames.checked_mul(pickup).ok_or_else(invalid)? / bar;
+    }
+    for (idx, &ms) in taps_ms.iter().enumerate() {
+        anchors.push(BeatAnchor {
+            tick: pickup + idx as u64 * bar,
+            frame: first_downbeat + to_frames(ms - taps_ms[0])?,
+        });
+    }
+    if !valid_anchors(&anchors) {
+        return Err(invalid());
+    }
+    let residual = if anchors.last().is_some_and(|a| a.tick >= melody.end_tick()) {
+        holdout_error_ms(&anchors, &observed[1..])
+    } else {
+        None
+    };
+    Ok((anchors, residual))
+}
+
+fn observed_onsets(notes: &[ScoreNote]) -> Vec<BeatAnchor> {
+    // A score split creates two ranges with the same source event. The split
+    // point is inferred from score duration and cannot serve as acoustic evidence.
+    let mut seen = std::collections::HashSet::new();
+    notes
         .iter()
-        .filter_map(|&(t, obs_f)| {
-            let pred_f = bm.frame_at(t)?;
-            Some((obs_f.abs_diff(pred_f) as f64) * 1000.0 / SAMPLE_RATE as f64)
+        .filter_map(|note| {
+            let (frame, _) = note.source_frame_range?;
+            if let Some(id) = note.source_event_ids.first().filter(|id| !id.is_empty()) {
+                if !seen.insert(id) {
+                    return None;
+                }
+            }
+            Some(BeatAnchor {
+                tick: note.onset_tick,
+                frame,
+            })
         })
-        .collect();
-    if residuals_ms.is_empty() {
-        return (anchors, None);
+        .collect()
+}
+
+fn holdout_error_ms(anchors: &[BeatAnchor], holdouts: &[BeatAnchor]) -> Option<f64> {
+    // A single verification point cannot distinguish local drift from a
+    // coincidental match. Never discard evidence outside the fitted domain.
+    if holdouts.len() < 2 || !valid_anchors(anchors) {
+        return None;
     }
-    residuals_ms.sort_by(f64::total_cmp);
-    let p95_idx = ((residuals_ms.len() as f64 * 0.95).ceil() as usize)
-        .saturating_sub(1)
-        .min(residuals_ms.len() - 1);
-    (anchors, Some(residuals_ms[p95_idx]))
+    let provisional = BeatMap::new(
+        String::new(),
+        String::new(),
+        String::new(),
+        anchors.to_vec(),
+        None,
+        0,
+    )
+    .ok()?;
+    let mut errors = Vec::with_capacity(holdouts.len());
+    for point in holdouts {
+        errors.push(point.frame.abs_diff(provisional.frame_at(point.tick)?));
+    }
+    errors.sort_unstable();
+    let p95 = (errors.len() * 95).div_ceil(100) - 1;
+    Some(errors[p95] as f64 * 1000.0 / SAMPLE_RATE as f64)
 }
 
 fn push_unique(v: &mut Vec<DoubtReason>, r: DoubtReason) {

@@ -178,7 +178,14 @@ impl AppController {
                 HumfolioError::new(ErrorCode::InvalidTransition, "no active arrangement")
             })?;
         let new_id = format!("arr_{}", Uuid::new_v4().simple());
-        let updated = set_bar_chord(mel, parent, bar_no, chord, new_id, 1)?;
+        let updated = set_bar_chord(
+            mel,
+            parent,
+            bar_no,
+            chord,
+            new_id,
+            crate::workflow::creation_time(),
+        )?;
         let (committed, _) = self.service.commit_arrangement_variant(
             &snap.project.project_id,
             updated,
@@ -225,7 +232,13 @@ impl AppController {
                 HumfolioError::new(ErrorCode::InvalidTransition, "active arrangement missing")
             })?;
         let new_id = format!("arr_{}", Uuid::new_v4().simple());
-        let rebuilt = rebuild_arrangement_tracks(mel, parent, specs, new_id, 1)?;
+        let rebuilt = rebuild_arrangement_tracks(
+            mel,
+            parent,
+            specs,
+            new_id,
+            crate::workflow::creation_time(),
+        )?;
         let (committed, _) = self.service.commit_arrangement_variant(
             &snap.project.project_id,
             rebuilt,

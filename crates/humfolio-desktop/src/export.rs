@@ -4,10 +4,7 @@
 
 use std::path::{Path, PathBuf};
 
-use humfolio_core::quantize::{build_beat_map_from_quantize, quantize_raw_notes, QuantizeOptions};
-use humfolio_core::{
-    BeatMap, ErrorCode, ExportFormat, ExportRecord, HumfolioError, RawNote, Result, SAMPLE_RATE,
-};
+use humfolio_core::{BeatMap, ErrorCode, ExportFormat, ExportRecord, HumfolioError, Result};
 use humfolio_score::{encode_wav_24bit_stereo, export_midi, export_musicxml, export_staff_pdf};
 use humfolio_synth::MixBusMode;
 use uuid::Uuid;
@@ -61,6 +58,15 @@ impl AppController {
             .active_arrangement_id
             .as_deref()
             .and_then(|aid| snap.arrangements.iter().find(|a| a.arrangement_id == aid));
+        let active = snap.active_beat_map();
+        if beat_map.is_some_and(|requested| Some(requested) != active) {
+            return Err(HumfolioError::new(
+                ErrorCode::InvalidBeatMap,
+                "BeatMap is stale or incomplete",
+            ));
+        }
+        let beat_map =
+            active.filter(|_| self.playback_mode == humfolio_core::PlaybackMode::FollowVocal);
         let map_id = beat_map.map(|b| b.map_id.as_str());
 
         let job = self.service.submit_export(
@@ -76,25 +82,37 @@ impl AppController {
         )?;
         self.service.mark_job_running(&job.job_id, 0.5)?;
 
-        let bytes = match format {
-            ExportFormat::Pdf => {
-                export_staff_pdf(mel, arr.map(|a| a.chords.as_slice()), &snap.project.title)?
-            }
-            ExportFormat::MusicXml => {
-                export_musicxml(mel, arr.map(|a| a.chords.as_slice()), &snap.project.title)?
-                    .into_bytes()
-            }
-            ExportFormat::Midi => export_midi(mel, arr, &snap.project.title)?,
-            ExportFormat::WavSong | ExportFormat::WavBacking | ExportFormat::WavMix => {
-                let a = arr.ok_or_else(|| {
-                    HumfolioError::new(ErrorCode::InvalidTransition, "arrangement required for WAV")
-                })?;
-                let bus = match format {
-                    ExportFormat::WavSong => MixBusMode::GuideAudition,
-                    ExportFormat::WavMix => MixBusMode::VocalMix,
-                    _ => MixBusMode::PureBacking,
-                };
-                encode_wav_24bit_stereo(&self.render_mix(mel, a, bus, beat_map)?)?
+        let rendered = (|| -> Result<Vec<u8>> {
+            Ok(match format {
+                ExportFormat::Pdf => {
+                    export_staff_pdf(mel, arr.map(|a| a.chords.as_slice()), &snap.project.title)?
+                }
+                ExportFormat::MusicXml => {
+                    export_musicxml(mel, arr.map(|a| a.chords.as_slice()), &snap.project.title)?
+                        .into_bytes()
+                }
+                ExportFormat::Midi => export_midi(mel, arr, &snap.project.title)?,
+                ExportFormat::WavSong | ExportFormat::WavBacking | ExportFormat::WavMix => {
+                    let a = arr.ok_or_else(|| {
+                        HumfolioError::new(
+                            ErrorCode::InvalidTransition,
+                            "arrangement required for WAV",
+                        )
+                    })?;
+                    let bus = match format {
+                        ExportFormat::WavSong => MixBusMode::GuideAudition,
+                        ExportFormat::WavMix => MixBusMode::VocalMix,
+                        _ => MixBusMode::PureBacking,
+                    };
+                    encode_wav_24bit_stereo(&self.render_mix(mel, a, bus, beat_map)?)?
+                }
+            })
+        })();
+        let bytes = match rendered {
+            Ok(bytes) => bytes,
+            Err(err) => {
+                self.service.fail_job(&job.job_id, err.code)?;
+                return Err(err);
             }
         };
 
@@ -107,72 +125,15 @@ impl AppController {
             map_id: map_id.map(str::to_string),
             format,
             output_path: output_path.to_string_lossy().to_string(),
-            created_at: 1,
+            created_at: crate::workflow::creation_time(),
         };
         self.service
             .complete_export_job(&job.job_id, record, &bytes)?;
         Ok(output_path.to_path_buf())
     }
 
-    /// Attach a reliable `BeatMap` directly onto the active locked melody.
+    /// Demo helper uses the same measured vocal timings and checks as the UI.
     pub fn build_demo_reliable_beat_map(&mut self) -> Result<BeatMap> {
-        let snap = self.current_snapshot()?;
-        let mel_id =
-            snap.project.active_melody_id.clone().ok_or_else(|| {
-                HumfolioError::new(ErrorCode::InvalidTransition, "no locked melody")
-            })?;
-        let mel = snap
-            .melodies
-            .iter()
-            .find(|m| m.melody_id() == mel_id)
-            .ok_or_else(|| {
-                HumfolioError::new(ErrorCode::InvalidTransition, "locked melody not found")
-            })?;
-        let raw: Vec<_> = mel
-            .notes()
-            .iter()
-            .map(|n| {
-                let s_f = n.onset_tick * SAMPLE_RATE * 60 / (480 * u64::from(mel.bpm()));
-                let e_f = (n.onset_tick + n.duration_tick) * SAMPLE_RATE * 60
-                    / (480 * u64::from(mel.bpm()));
-                RawNote {
-                    event_id: n.event_id.clone(),
-                    start_frame: s_f,
-                    end_frame: e_f,
-                    midi_pitch: n.pitch,
-                    continuous_pitch: f32::from(n.pitch),
-                    pitch_curve_ref: None,
-                    source: humfolio_core::NoteSource::Model,
-                    doubt_reasons: vec![],
-                }
-            })
-            .collect();
-        let q = quantize_raw_notes(
-            &snap.project.project_id,
-            "q_tmp",
-            "clip_demo",
-            &raw,
-            &QuantizeOptions {
-                override_bpm: Some(mel.bpm()),
-                override_meter: Some(mel.meter()),
-                ..Default::default()
-            },
-        )?;
-        let bm = build_beat_map_from_quantize(
-            format!("bm_{}", Uuid::new_v4().simple()),
-            snap.project.project_id.clone(),
-            mel.melody_id().to_string(),
-            &q,
-            1,
-        )?;
-        let (saved_bm, _) = self.service.update_beat_map(
-            &new_req(),
-            &snap.project.project_id,
-            snap.project.rev,
-            mel.melody_id(),
-            bm.anchors().to_vec(),
-            bm.residual_p95_ms,
-        )?;
-        Ok(saved_bm)
+        self.auto_align_beat_map_from_melody()
     }
 }

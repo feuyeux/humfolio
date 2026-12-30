@@ -66,7 +66,7 @@ pub fn render_arrangement_timeline_svg(
         let x1 = x_for_tick(slot.onset_tick + slot.duration_tick);
         let bw = (x1 - x0).max(1.0);
         let is_sel = slot.bar_index == selected_bar;
-        let is_pin = slot.fixed || pinned_bars.contains(&slot.bar_index);
+        let is_pin = pinned_bars.contains(&slot.bar_index);
         if is_sel {
             let _ = writeln!(
                 svg,

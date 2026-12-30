@@ -15,8 +15,45 @@ use std::time::{Duration, Instant};
 use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
 use cpal::{SampleFormat, Stream, StreamConfig};
 use humfolio_core::{ErrorCode, HumfolioError, Result, SAMPLE_RATE};
+use ringbuf::traits::Producer;
 
-use crate::{create_capture_ring, AudioDeviceInfo};
+use crate::{create_capture_ring, AudioCallbackMetrics, AudioDeviceInfo, RtCaptureNode};
+
+struct InputCallback {
+    node: RtCaptureNode,
+    channels: usize,
+    scratch: Vec<f32>,
+}
+
+impl InputCallback {
+    fn capture<T: Copy>(&mut self, input: &[T], convert: impl Fn(T) -> f32) {
+        let now = Instant::now();
+        let mut written = 0;
+        for chunk in input.chunks(self.scratch.len()) {
+            let buf = &mut self.scratch[..chunk.len()];
+            for (s, &value) in buf.iter_mut().zip(chunk) {
+                *s = convert(value);
+            }
+            written += self.node.producer.push_slice(buf);
+        }
+        if written < input.len() {
+            self.node
+                .telemetry
+                .add_dropped_capture(((input.len() - written) / self.channels) as u64);
+        }
+        self.node
+            .telemetry
+            .record_block(now.elapsed().as_nanos() as u64, input.len() / self.channels);
+    }
+}
+
+fn convert_frames(frames: u64, from: u64, to: u64) -> u64 {
+    (frames * to + from / 2) / from
+}
+
+fn capture_limit(downbeat: u64, rate: u64, channels: usize) -> usize {
+    (downbeat + 120 * rate) as usize * channels
+}
 
 /// Completed microphone capture normalized to `48 kHz` (`I-02`).
 #[derive(Clone, Debug)]
@@ -25,6 +62,8 @@ pub struct RecordedTake {
     pub channels: u16,
     pub native_sample_rate: u64,
     pub frame_count: u64,
+    /// First musical frame within the complete 48 kHz take, including optional pre-roll.
+    pub downbeat_frame: u64,
     pub peak_rms: f32,
     pub device_name: String,
     pub dropped_samples: u64,
@@ -46,6 +85,7 @@ pub struct AudioRecorder {
     live_rms_bits: Arc<AtomicU32>,
     max_rms_bits: Arc<AtomicU32>,
     captured_frames: Arc<AtomicU64>,
+    downbeat: Arc<AtomicU64>,
     live_peaks: Arc<Mutex<VecDeque<(f32, f32)>>>,
     captured: Arc<Mutex<Vec<f32>>>,
     device_name: String,
@@ -119,7 +159,7 @@ impl AudioRecorder {
 
         // Pre-allocate ~500 ms capture ring buffer (`02 §5.2`)
         let cap_samples = ((native_sr as usize * ch_usize) / 2).max(16_384);
-        let (mut rt_cap, mut consumer) = create_capture_ring(cap_samples);
+        let (rt_cap, mut consumer) = create_capture_ring(cap_samples);
         let dropped_counter = Arc::clone(consumer.telemetry());
 
         let stop_flag = Arc::new(AtomicBool::new(false));
@@ -139,7 +179,8 @@ impl AudioRecorder {
         let d_max_rms = Arc::clone(&max_rms_bits);
         let d_frames = Arc::clone(&captured_frames);
         let d_peaks = Arc::clone(&live_peaks);
-        let max_samples = native_sr as usize * ch_usize * 120; // 120 s hard cap (`01 R01`)
+        let downbeat = Arc::new(AtomicU64::new(0));
+        let d_downbeat = Arc::clone(&downbeat);
         let peak_bin_samples = ((native_sr as usize * ch_usize) / 12).max(ch_usize * 512);
 
         let drainer = thread::spawn(move || {
@@ -183,6 +224,8 @@ impl AudioRecorder {
                         }
                     }
                     if let Ok(mut guard) = d_buf.lock() {
+                        let max_samples =
+                            capture_limit(d_downbeat.load(Ordering::Relaxed), native_sr, ch_usize);
                         let rem = max_samples.saturating_sub(guard.len());
                         if rem > 0 {
                             guard.extend_from_slice(&local[..n.min(rem)]);
@@ -214,72 +257,38 @@ impl AudioRecorder {
             err_lost.store(true, Ordering::Relaxed);
         };
 
+        let mut callback = InputCallback {
+            node: rt_cap,
+            channels: ch_usize,
+            scratch: vec![0.; 1024 * ch_usize],
+        };
         let stream = match sample_fmt {
             SampleFormat::F32 => device.build_input_stream(
                 &config,
-                move |data: &[f32], _| {
-                    let _ = rt_cap.push_captured_block(data);
+                move |data: &[f32], _| callback.capture(data, |s| s),
+                err_cb,
+                None,
+            ),
+            SampleFormat::I16 => device.build_input_stream(
+                &config,
+                move |data: &[i16], _| callback.capture(data, |s| f32::from(s) / 32768.),
+                err_cb,
+                None,
+            ),
+            SampleFormat::I32 => device.build_input_stream(
+                &config,
+                move |data: &[i32], _| {
+                    callback.capture(data, |s| (f64::from(s) / 2_147_483_648.) as f32)
                 },
                 err_cb,
                 None,
             ),
-            SampleFormat::I16 => {
-                let mut scratch = vec![0.0f32; 8192];
-                device.build_input_stream(
-                    &config,
-                    move |data: &[i16], _| {
-                        let mut pos = 0;
-                        while pos < data.len() {
-                            let n = (data.len() - pos).min(scratch.len());
-                            for i in 0..n {
-                                scratch[i] = f32::from(data[pos + i]) / 32768.0;
-                            }
-                            let _ = rt_cap.push_captured_block(&scratch[..n]);
-                            pos += n;
-                        }
-                    },
-                    err_cb,
-                    None,
-                )
-            }
-            SampleFormat::I32 => {
-                let mut scratch = vec![0.0f32; 8192];
-                device.build_input_stream(
-                    &config,
-                    move |data: &[i32], _| {
-                        let mut pos = 0;
-                        while pos < data.len() {
-                            let n = (data.len() - pos).min(scratch.len());
-                            for i in 0..n {
-                                scratch[i] = (f64::from(data[pos + i]) / 2_147_483_648.0) as f32;
-                            }
-                            let _ = rt_cap.push_captured_block(&scratch[..n]);
-                            pos += n;
-                        }
-                    },
-                    err_cb,
-                    None,
-                )
-            }
-            SampleFormat::U16 => {
-                let mut scratch = vec![0.0f32; 8192];
-                device.build_input_stream(
-                    &config,
-                    move |data: &[u16], _| {
-                        let mut pos = 0;
-                        while pos < data.len() {
-                            let n = (data.len() - pos).min(scratch.len());
-                            for i in 0..n {
-                                scratch[i] = (f32::from(data[pos + i]) / 32767.5) - 1.0;
-                            }
-                            let _ = rt_cap.push_captured_block(&scratch[..n]);
-                            pos += n;
-                        }
-                    },
-                    err_cb,
-                    None,
-                )
-            }
+            SampleFormat::U16 => device.build_input_stream(
+                &config,
+                move |data: &[u16], _| callback.capture(data, |s| f32::from(s) / 32767.5 - 1.),
+                err_cb,
+                None,
+            ),
             other => {
                 stop_flag.store(true, Ordering::Relaxed);
                 return Err(HumfolioError::new(
@@ -310,6 +319,7 @@ impl AudioRecorder {
             live_rms_bits,
             max_rms_bits,
             captured_frames,
+            downbeat,
             live_peaks,
             captured,
             device_name,
@@ -350,13 +360,31 @@ impl AudioRecorder {
         self.stream_error.lock().ok().and_then(|g| g.clone())
     }
 
+    /// Mark playback start only once both devices are running. Samples already captured
+    /// during output setup stay available to recover a pickup, outside the default trim.
+    pub fn mark_count_in(&mut self, click_frames_48k: u64) {
+        let start = self.captured_frames.load(Ordering::Relaxed);
+        let duration = convert_frames(click_frames_48k, SAMPLE_RATE, self.native_sr);
+        self.downbeat.store(start + duration, Ordering::Relaxed);
+    }
+
+    pub fn count_in_remaining_sec(&self) -> f64 {
+        let frames = self.captured_frames.load(Ordering::Relaxed);
+        self.downbeat.load(Ordering::Relaxed).saturating_sub(frames) as f64 / self.native_sr as f64
+    }
+
     pub fn wall_elapsed_sec(&self) -> f64 {
-        self.started_at.elapsed().as_secs_f64()
+        let offset = self.downbeat.load(Ordering::Relaxed) as f64 / self.native_sr as f64;
+        (self.started_at.elapsed().as_secs_f64() - offset).max(0.)
     }
 
     pub fn captured_duration_sec(&self) -> f64 {
         let frames = self.captured_frames.load(Ordering::Relaxed);
-        frames as f64 / self.native_sr.max(1) as f64
+        frames.saturating_sub(self.downbeat.load(Ordering::Relaxed)) as f64 / self.native_sr as f64
+    }
+
+    pub fn metrics(&self) -> AudioCallbackMetrics {
+        self.dropped_counter.snapshot(0, self.native_sr)
     }
 
     /// Stop recording, drain tail buffers, immediately release OS input device, and normalize to `48 kHz` (`01 R01 / 02 §7.1`).
@@ -380,17 +408,31 @@ impl AudioRecorder {
             resample_linear_interleaved(&raw, ch, self.native_sr, SAMPLE_RATE)
         };
         let frame_count = (pcm_48k.len() / ch) as u64;
-        let peak_rms = f32::from_bits(self.max_rms_bits.load(Ordering::Relaxed));
-        let dropped_samples = self
-            .dropped_counter
-            .snapshot(256, self.native_sr)
-            .capture_dropped_frames;
+        let downbeat_frame = convert_frames(
+            self.downbeat.load(Ordering::Relaxed),
+            self.native_sr,
+            SAMPLE_RATE,
+        )
+        .min(frame_count);
+        let peak_rms = if downbeat_frame == 0 {
+            self.live_peak_rms()
+        } else {
+            // A click leaking into the microphone cannot make an otherwise silent take valid.
+            pcm_48k[downbeat_frame as usize * ch..]
+                .chunks(480 * ch)
+                .map(|samples| {
+                    (samples.iter().map(|s| s * s).sum::<f32>() / samples.len() as f32).sqrt()
+                })
+                .fold(0., f32::max)
+        };
+        let dropped_samples = self.metrics().capture_dropped_frames * ch as u64;
         let stream_error = self.stream_error.lock().ok().and_then(|g| g.clone());
         RecordedTake {
             pcm_48k,
             channels: self.channels.max(1),
             native_sample_rate: self.native_sr,
             frame_count,
+            downbeat_frame,
             peak_rms,
             device_name: self.device_name.clone(),
             dropped_samples,
@@ -435,4 +477,37 @@ fn resample_linear_interleaved(
         }
     }
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn cap_includes_the_complete_musical_duration_after_the_count_in() {
+        let native = 44_100;
+        let offset = 441 + convert_frames(96_000, SAMPLE_RATE, native);
+        let limit = capture_limit(offset, native, 2);
+        assert_eq!(limit, 2 * (441 + 122 * 44_100));
+        let complete_take = convert_frames((limit / 2) as u64, native, SAMPLE_RATE);
+        assert_eq!(
+            complete_take - convert_frames(offset, native, SAMPLE_RATE),
+            120 * SAMPLE_RATE
+        );
+    }
+
+    #[test]
+    fn input_counts_one_device_callback_even_when_converting_multiple_chunks() {
+        let (node, mut reader) = create_capture_ring(4096);
+        let mut callback = InputCallback {
+            node,
+            channels: 2,
+            scratch: vec![0.; 64],
+        };
+        callback.capture(&[1_i16; 256], f32::from);
+        let metrics = reader.telemetry().snapshot(0, SAMPLE_RATE);
+        assert_eq!(metrics.callbacks_executed, 1);
+        assert!((metrics.block_budget_us - 666.667).abs() < 0.001);
+        assert_eq!(reader.drain_into(&mut Vec::new()), 256);
+    }
 }

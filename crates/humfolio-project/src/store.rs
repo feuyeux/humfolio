@@ -50,6 +50,23 @@ pub struct ProjectSnapshot {
     pub idempotency: Vec<IdempotencyEntry>,
 }
 
+impl ProjectSnapshot {
+    /// Both preview and export use the exact same selection, including after restart.
+    pub fn active_beat_map(&self) -> Option<&BeatMap> {
+        let mid = self.project.active_melody_id.as_deref()?;
+        let id = self.project.selected_beat_maps.get(mid)?;
+        let mel = self.melodies.iter().find(|m| m.melody_id() == mid)?;
+        let arr = self
+            .project
+            .active_arrangement_id
+            .as_ref()
+            .and_then(|aid| self.arrangements.iter().find(|a| &a.arrangement_id == aid));
+        self.beat_maps
+            .iter()
+            .find(|b| &b.map_id == id && humfolio_core::quantize::covers_follow_vocal(b, mel, arr))
+    }
+}
+
 /// Catalog `redb` handle tracking saved projects and deletion tombstones (`I-07`).
 #[derive(Debug)]
 pub struct CatalogDb {
@@ -127,6 +144,14 @@ impl CatalogDb {
 
 /// Commit a full `ProjectSnapshot` atomically into `<project_id>/index.redb` (`I-07`).
 pub fn write_project_snapshot(db_path: &Path, snap: &ProjectSnapshot) -> Result<()> {
+    write_snapshot_before_commit(db_path, snap, || Ok(()))
+}
+
+pub(crate) fn write_snapshot_before_commit(
+    db_path: &Path,
+    snap: &ProjectSnapshot,
+    publish: impl FnOnce() -> Result<()>,
+) -> Result<()> {
     let db = Database::create(db_path).map_err(map_redb_err)?;
     let tx = db.begin_write().map_err(map_redb_err)?;
     {
@@ -148,6 +173,7 @@ pub fn write_project_snapshot(db_path: &Path, snap: &ProjectSnapshot) -> Result<
         replace_table(&tx, JOBS, &snap.jobs, |x| &x.job_id)?;
         replace_table(&tx, IDEMPOTENCY, &snap.idempotency, |x| &x.request_id)?;
     }
+    publish()?;
     tx.commit().map_err(map_redb_err)?;
     Ok(())
 }
@@ -191,8 +217,8 @@ fn replace_table<T: Serialize>(
     let existing: Vec<String> = tbl
         .iter()
         .map_err(map_redb_err)?
-        .filter_map(|r| r.ok().map(|(k, _)| k.value().to_string()))
-        .collect();
+        .map(|r| r.map(|(k, _)| k.value().to_string()).map_err(map_redb_err))
+        .collect::<Result<_>>()?;
     for k in existing {
         tbl.remove(k.as_str()).map_err(map_redb_err)?;
     }

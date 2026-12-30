@@ -19,6 +19,7 @@ use std::io::Cursor;
 use std::path::Path;
 use std::sync::Arc;
 
+use humfolio_core::quantize::covers_follow_vocal;
 use humfolio_core::{
     steady_tick_to_frame, Arrangement, ArrangementTrack, BeatMap, ErrorCode, HumfolioError,
     LeadTimbre, Melody, PlaybackMode, Result, TrackRole, SAMPLE_RATE,
@@ -210,46 +211,46 @@ pub fn render_arrangement_offline_with_lead(
         ));
     }
 
-    // Hard I-04 guard: VocalMix requires FollowVocal + reliable BeatMap belonging to melody
-    if bus == MixBusMode::VocalMix {
-        if mode != PlaybackMode::FollowVocal {
-            return Err(HumfolioError::new(
-                ErrorCode::InvalidBeatMap,
-                "VocalMix requires FollowVocal playback mode",
-            ));
-        }
-        let ok = beat_map.is_some_and(|bm| bm.is_reliable_for(melody.melody_id()));
-        if !ok {
-            return Err(HumfolioError::new(
-                ErrorCode::InvalidBeatMap,
-                "VocalMix disabled because BeatMap is missing or unreliable",
-            ));
-        }
+    if bus == MixBusMode::VocalMix && mode != PlaybackMode::FollowVocal {
+        return Err(HumfolioError::new(
+            ErrorCode::InvalidBeatMap,
+            "VocalMix requires FollowVocal playback mode",
+        ));
+    }
+    // Choose one clock for the whole render. Switching to absolute steady time
+    // at a missing anchor can place note-off before note-on.
+    if mode == PlaybackMode::FollowVocal
+        && !beat_map.is_some_and(|map| covers_follow_vocal(map, melody, Some(arrangement)))
+    {
+        return Err(HumfolioError::new(
+            ErrorCode::InvalidBeatMap,
+            "FollowVocal needs a reliable map covering every note. Realign or use steady tempo.",
+        ));
     }
 
     let bpm = steady_bpm_override.unwrap_or(melody.bpm());
-    let tick_to_frame = |tick: u64| -> u64 {
-        match (mode, beat_map) {
-            (PlaybackMode::FollowVocal, Some(bm)) if bm.is_reliable_for(melody.melody_id()) => {
-                if let Some(f) = bm.frame_at(tick) {
-                    f
-                } else {
-                    steady_tick_to_frame(tick, bpm).unwrap_or(0)
-                }
-            }
-            _ => steady_tick_to_frame(tick, bpm).unwrap_or(0),
-        }
+    let tick_to_frame = |tick: u64| -> Result<usize> {
+        let frame = match mode {
+            PlaybackMode::FollowVocal => beat_map.and_then(|map| map.frame_at(tick)),
+            PlaybackMode::SteadyTempo => steady_tick_to_frame(tick, bpm),
+        };
+        frame.and_then(|f| usize::try_from(f).ok()).ok_or_else(|| {
+            HumfolioError::new(
+                ErrorCode::InvalidBeatMap,
+                "event outside the playback clock",
+            )
+        })
     };
 
     // Determine total render length with 1.0 s natural release tail (`02 §7.5`)
     let tail_frames = SAMPLE_RATE as usize;
-    let mut max_end_frame = tick_to_frame(melody.end_tick()) as usize;
+    let mut max_end_frame = tick_to_frame(melody.end_tick())?;
     for tr in &arrangement.tracks {
         if tr.muted {
             continue;
         }
         for ev in &tr.events {
-            let end_f = tick_to_frame(ev.onset_tick + ev.duration_tick) as usize;
+            let end_f = tick_to_frame(ev.onset_tick + ev.duration_tick)?;
             max_end_frame = max_end_frame.max(end_f);
         }
     }
@@ -273,7 +274,7 @@ pub fn render_arrangement_offline_with_lead(
         if let Some(bank) = sf2 {
             render_track_rustysynth(tr, bank, &tick_to_frame, &mut stereo, None)?;
         } else {
-            render_track_builtin(tr, &tick_to_frame, &mut stereo, None);
+            render_track_builtin(tr, &tick_to_frame, &mut stereo, None)?;
         }
     }
 
@@ -307,7 +308,7 @@ pub fn render_arrangement_offline_with_lead(
                 Some(lead_timbre),
             )?;
         } else {
-            render_track_builtin(&guide_track, &tick_to_frame, &mut stereo, Some(lead_timbre));
+            render_track_builtin(&guide_track, &tick_to_frame, &mut stereo, Some(lead_timbre))?;
         }
     }
 
@@ -366,7 +367,7 @@ pub fn render_arrangement_offline_with_lead(
 fn render_track_rustysynth(
     track: &ArrangementTrack,
     bank: &Sf2Bank,
-    tick_to_frame: &impl Fn(u64) -> u64,
+    tick_to_frame: &impl Fn(u64) -> Result<usize>,
     stereo: &mut [f32],
     lead_timbre: Option<LeadTimbre>,
 ) -> Result<()> {
@@ -393,8 +394,8 @@ fn render_track_rustysynth(
     // Schedule sorted NoteOn/NoteOff frame events
     let mut msgs: Vec<(usize, bool, i32, i32)> = Vec::with_capacity(track.events.len() * 2);
     for ev in &track.events {
-        let on_f = tick_to_frame(ev.onset_tick) as usize;
-        let off_f = tick_to_frame(ev.onset_tick + ev.duration_tick) as usize;
+        let on_f = tick_to_frame(ev.onset_tick)?;
+        let off_f = tick_to_frame(ev.onset_tick + ev.duration_tick)?;
         msgs.push((on_f, true, i32::from(ev.pitch), i32::from(ev.velocity)));
         msgs.push((off_f, false, i32::from(ev.pitch), 0));
     }
@@ -431,10 +432,10 @@ fn render_track_rustysynth(
 /// Built-in harmonic acoustic & electronic synthesizer (clean offline fallback with zero external SF2 licensing risk).
 fn render_track_builtin(
     track: &ArrangementTrack,
-    tick_to_frame: &impl Fn(u64) -> u64,
+    tick_to_frame: &impl Fn(u64) -> Result<usize>,
     stereo: &mut [f32],
     lead_timbre: Option<LeadTimbre>,
-) {
+) -> Result<()> {
     let total_frames = stereo.len() / 2;
     let gain = 10.0f32.powf(track.gain_db / 20.0) * 0.22;
     let pan = role_pan(track.role);
@@ -446,7 +447,7 @@ fn render_track_builtin(
     let drum_kit = track.effective_timbre();
 
     for ev in &track.events {
-        let start = tick_to_frame(ev.onset_tick) as usize;
+        let start = tick_to_frame(ev.onset_tick)?;
         if start >= total_frames {
             continue;
         }
@@ -458,7 +459,8 @@ fn render_track_builtin(
             continue;
         }
 
-        let end = (tick_to_frame(ev.onset_tick + ev.duration_tick) as usize).min(total_frames);
+        let end = tick_to_frame(ev.onset_tick + ev.duration_tick)?.min(total_frames);
         render_pitched_note(voice, ev.pitch, start, end, amp, pan, stereo);
     }
+    Ok(())
 }

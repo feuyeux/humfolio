@@ -10,7 +10,7 @@
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use dioxus::prelude::*;
-use humfolio_core::{Locale, Meter};
+use humfolio_core::{Locale, Meter, MAX_CLIP_FRAMES, MIN_CLIP_FRAMES, SAMPLE_RATE};
 use humfolio_desktop::{AppController, RecordingFeedback, StepPage};
 use humfolio_infer::TranscriptionSensitivity;
 
@@ -29,7 +29,11 @@ pub fn render_record_step(
     let cur_meter = ui.meter;
     let selected_dev = ui.selected_input_device.clone().unwrap_or_default();
     let length = ui.trim_e - ui.trim_s;
-    let valid = (5.0..=120.0).contains(&length);
+    // Use the same frame rounding as analysis for offsets that are fractional seconds.
+    let selected_frames =
+        (ui.trim_e * SAMPLE_RATE as f64).round() - (ui.trim_s * SAMPLE_RATE as f64).round();
+    let valid = (MIN_CLIP_FRAMES as f64..=MAX_CLIP_FRAMES as f64).contains(&selected_frames);
+    let count_in = ctrl.read().count_in_remaining_sec();
     let wave = if live {
         &ui.rec_live_peaks
     } else {
@@ -65,6 +69,8 @@ pub fn render_record_step(
                         if let Some(ref error) = ui.rec_stream_error { " {error}" }
                     } else if missing {
                         {microphone_help(locale)}
+                    } else if count_in > 0. {
+                        if is_zh {"预备拍，{count_in:.1} 秒后开始"} else {"Count-in · start in {count_in:.1} s"}
                     } else if ui.rec_wall_sec > 1.5 && ui.rec_peak_rms < 0.003 {
                         if is_zh {"声音很轻，请靠近麦克风。"} else {"Input is very quiet. Move closer to the microphone."}
                     } else if remaining > 0. {
@@ -193,7 +199,7 @@ pub fn render_record_step(
                                 }
                             }
                         }
-                        if length > 120.0 {
+                        if selected_frames > MAX_CLIP_FRAMES as f64 {
                             button { onclick: move |_| ctrl.write().clamp_selection_to_120s(), if is_zh {"从起点保留 120 秒"} else {"Keep first 120 seconds"} }
                         }
                     }

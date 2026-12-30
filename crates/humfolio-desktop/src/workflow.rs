@@ -27,6 +27,12 @@ use uuid::Uuid;
 use crate::arrange_ops::arrangement_is_distinct;
 use crate::state::{AppController, StepPage};
 
+pub(crate) fn creation_time() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs())
+}
+
 impl AppController {
     /// Commit a new source only after capture or decoding has succeeded.
     pub(crate) fn detach_project(&mut self) {
@@ -547,7 +553,7 @@ impl AppController {
                 fixed_bars,
                 target_bars,
                 parent,
-                created_at: 1,
+                created_at: creation_time(),
             },
             &opts,
         )?;
@@ -695,6 +701,12 @@ impl AppController {
 
     /// Re-arrange only `target_bar` while preserving `pinned_bars` and all exterior bars (`01 R08 / T-S01`).
     pub fn rearrange_single_bar(&mut self, target_bar: u32, seed: u64) -> Result<Arrangement> {
+        if self.pinned_bars.contains(&target_bar) {
+            return Err(HumfolioError::new(
+                ErrorCode::InvalidTransition,
+                "unpin the bar before rearranging",
+            ));
+        }
         self.stop_audio();
         let snap = self.current_snapshot()?;
         let pid = snap.project.project_id.clone();
@@ -784,7 +796,8 @@ impl AppController {
                 HumfolioError::new(ErrorCode::InvalidTransition, "no active arrangement")
             })?;
         let new_id = format!("arr_{}", Uuid::new_v4().simple());
-        let swapped = swap_bar_chord_with_alternative(mel, parent, bar_no, new_id, 1)?;
+        let swapped =
+            swap_bar_chord_with_alternative(mel, parent, bar_no, new_id, creation_time())?;
         let (committed, _) = self
             .service
             .commit_arrangement_variant(&pid, swapped, mel.notes())?;
@@ -792,13 +805,13 @@ impl AppController {
     }
 
     /// Toggle whether `bar_no` is pinned (`fixedBars`) during subsequent local re-arrangement.
-    pub fn toggle_pin_bar(&mut self, bar_no: u32) {
-        if let Some(pos) = self.pinned_bars.iter().position(|&b| b == bar_no) {
-            self.pinned_bars.remove(pos);
-        } else {
-            self.pinned_bars.push(bar_no);
-            self.pinned_bars.sort_unstable();
-        }
+    pub fn toggle_pin_bar(&mut self, bar_no: u32) -> Result<()> {
+        let pid = self
+            .active_project_id
+            .as_deref()
+            .ok_or_else(|| HumfolioError::new(ErrorCode::InvalidTransition, "no active project"))?;
+        self.pinned_bars = self.service.toggle_bar_pin(pid, bar_no)?;
+        Ok(())
     }
 
     /// Toggle mute on a backing track inside the active arrangement (`I-01 / I-05`).

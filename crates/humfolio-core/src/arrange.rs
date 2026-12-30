@@ -276,7 +276,7 @@ pub fn generate_arrangement_with_options(
 
         if (is_fixed || is_frozen) && parent_chords.contains_key(&bar_1) {
             let mut slot = parent_chords[&bar_1].clone();
-            slot.fixed = is_fixed || slot.fixed;
+            slot.fixed = is_fixed;
             chords.push(slot);
             continue;
         }
@@ -389,7 +389,7 @@ pub fn set_bar_chord(
             format!("bar {bar_index} not found in arrangement"),
         ));
     };
-    if parent.chords[slot_pos].fixed {
+    if parent.fixed_bars.contains(&bar_index) {
         return Err(HumfolioError::new(
             ErrorCode::InvalidTransition,
             format!("bar {bar_index} is pinned; unpin before switching chord"),

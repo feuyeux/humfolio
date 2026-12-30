@@ -73,6 +73,18 @@ fn App() -> Element {
             .unwrap_or_else(|error| fail_startup(&format!("Cannot initialize Humfolio: {error}")));
         c
     });
+    // Some native event loops terminate the process without dropping the root.
+    let window_id = dioxus::desktop::use_window().window.id();
+    dioxus::desktop::use_wry_event_handler(move |event, _| {
+        use dioxus::desktop::tao::event::{Event, WindowEvent};
+        if matches!(event, Event::LoopDestroyed)
+            || matches!(event, Event::WindowEvent { window_id: id, event: WindowEvent::CloseRequested, .. } if *id == window_id)
+        {
+            if let Err(err) = ctrl.write().service_mut().close_temp_session() {
+                eprintln!("Temporary session cleanup failed: {err}");
+            }
+        }
+    });
     let logo_uri = use_hook(topbar_logo_data_uri);
     let mut status_msg = use_signal(String::new);
     let mut live_tick = use_signal(|| 0u64);
@@ -177,11 +189,7 @@ fn App() -> Element {
             .as_ref()
             .and_then(|s| s.project.active_arrangement_id.clone());
 
-        let has_reliable_beat_map = snap.as_ref().is_some_and(|s| {
-            active_melody_id
-                .as_deref()
-                .is_some_and(|mid| s.beat_maps.iter().any(|b| b.is_reliable_for(mid)))
-        });
+        let has_reliable_beat_map = snap.as_ref().is_some_and(|s| s.active_beat_map().is_some());
         let peaks = c
             .active_waveform
             .as_ref()
@@ -427,6 +435,7 @@ fn App() -> Element {
                 }
             }
             main { class: "content",
+                if !*show_diag.read() { {views::preference_warning(ctrl, active_locale)} }
                 if !status_msg.read().is_empty() {
                     div { class: "status", role: "status",
                         span { "{status_msg}" }

@@ -53,6 +53,7 @@ pub struct JobEvent {
     pub result: Option<serde_json::Value>,
 }
 
+#[derive(Clone)]
 pub(crate) struct LiveProject {
     pub(crate) session_id: String,
     pub(crate) project: Project,
@@ -119,11 +120,21 @@ pub struct ProjectService {
     write_fault: WriteFault,
 }
 
+impl Drop for ProjectService {
+    fn drop(&mut self) {
+        if let Err(err) = self.close_temp_session() {
+            eprintln!("Temporary session cleanup failed: {err}");
+        }
+    }
+}
+
 impl ProjectService {
     pub fn open(data_dir: DataDir) -> Result<(Self, SweepReport)> {
         let session_id = format!("sess_{}", Uuid::new_v4().simple());
-        let sweep = data_dir.startup_sweep(Some(&session_id))?;
+        // The catalog lock is also the exclusive lease on this data directory.
+        // A rejected second launch must never sweep a live session.
         let catalog = CatalogDb::open(&data_dir.catalog_db_path())?;
+        let sweep = data_dir.startup_sweep(Some(&session_id))?;
         Ok((
             Self {
                 data_dir,
@@ -196,6 +207,8 @@ impl ProjectService {
             active_draft_id: None,
             active_melody_id: None,
             active_arrangement_id: None,
+            selected_arrangements: Default::default(),
+            selected_beat_maps: Default::default(),
             created_at: now,
             updated_at: now,
         };
@@ -240,7 +253,19 @@ impl ProjectService {
         pcm_bytes: &[u8],
     ) -> Result<(SourceClip, u64)> {
         self.ensure_not_tombstoned(project_id)?;
-        clip.validate()?;
+        verify_clip_pcm(&clip, pcm_bytes)?;
+        if clip.project_id != project_id
+            || clip.clip_id.is_empty()
+            || !clip
+                .clip_id
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-'))
+        {
+            return Err(HumfolioError::new(
+                ErrorCode::InvalidTransition,
+                "invalid project clip identity",
+            ));
+        }
         let payload_hash = hash_json(&serde_json::json!({
             "clipId": clip.clip_id,
             "offset": clip.source_offset_frames,
@@ -269,6 +294,12 @@ impl ProjectService {
                 "CommitClip",
             )?;
             ensure_rev(lp.project.rev, base_rev)?;
+            if lp.clips.contains_key(&clip.clip_id) {
+                return Err(HumfolioError::new(
+                    ErrorCode::RequestConflict,
+                    "clip identifiers are immutable",
+                ));
+            }
             (lp.project.saved, lp.session_id.clone())
         };
 
@@ -285,26 +316,26 @@ impl ProjectService {
         };
         atomic_write_bytes(&clip_path, pcm_bytes, self.write_fault)?;
 
-        let lp = self.get_live_mut(project_id)?;
-        lp.project.status = ProjectStatus::HasClip;
-        lp.project.active_clip_id = Some(clip.clip_id.clone());
-        lp.project.rev += 1;
-        lp.project.updated_at = now_secs();
-        let new_rev = lp.project.rev;
-        lp.clips.insert(clip.clip_id.clone(), clip.clone());
-        let resp = (clip, new_rev);
-        lp.idempotency.insert(
-            request_id.to_string(),
-            IdempotencyEntry {
-                request_id: request_id.to_string(),
-                operation: "CommitClip".into(),
-                payload_hash,
-                response_json: serde_json::to_value(&resp).unwrap_or_default(),
-                created_at: now_secs(),
-            },
-        );
-        self.persist_if_saved(project_id)?;
-        Ok(resp)
+        self.update_project(project_id, |lp| {
+            lp.project.status = ProjectStatus::HasClip;
+            lp.project.active_clip_id = Some(clip.clip_id.clone());
+            lp.project.rev += 1;
+            lp.project.updated_at = now_secs();
+            let new_rev = lp.project.rev;
+            lp.clips.insert(clip.clip_id.clone(), clip.clone());
+            let resp = (clip, new_rev);
+            lp.idempotency.insert(
+                request_id.to_string(),
+                IdempotencyEntry {
+                    request_id: request_id.to_string(),
+                    operation: "CommitClip".into(),
+                    payload_hash,
+                    response_json: serde_json::to_value(&resp).unwrap_or_default(),
+                    created_at: now_secs(),
+                },
+            );
+            Ok(resp)
+        })
     }
 
     /// `Analyze`: submits idempotent async analysis job (`T-A01 / T-A02`).
@@ -335,75 +366,76 @@ impl ProjectService {
             return Ok(job);
         }
 
-        let lp = self.get_live_mut(project_id)?;
-        ensure_state_allows(
-            lp.project.status,
-            &[
-                ProjectStatus::HasClip,
-                ProjectStatus::Drafted,
-                ProjectStatus::Locked,
-            ],
-            "Analyze",
-        )?;
-        ensure_rev(lp.project.rev, base_rev)?;
-        if !lp.clips.contains_key(clip_id) {
-            return Err(HumfolioError::new(
-                ErrorCode::InvalidTransition,
-                format!("clip '{clip_id}' not found in project '{project_id}'"),
-            ));
-        }
+        let job = self.update_project(project_id, |lp| {
+            ensure_state_allows(
+                lp.project.status,
+                &[
+                    ProjectStatus::HasClip,
+                    ProjectStatus::Drafted,
+                    ProjectStatus::Locked,
+                ],
+                "Analyze",
+            )?;
+            ensure_rev(lp.project.rev, base_rev)?;
+            if !lp.clips.contains_key(clip_id) {
+                return Err(HumfolioError::new(
+                    ErrorCode::InvalidTransition,
+                    format!("clip '{clip_id}' not found in project '{project_id}'"),
+                ));
+            }
 
-        let job = JobRecord {
-            job_id: format!("job_{}", Uuid::new_v4().simple()),
-            project_id: project_id.to_string(),
-            request_id: request_id.to_string(),
-            kind: JobKind::Analyze,
-            base_rev,
-            payload_hash: payload_hash.clone(),
-            state: JobState::Queued,
-            progress: 0.0,
-            error_code: None,
-            result_json: None,
-            updated_at: now_secs(),
-        };
-        lp.jobs.insert(job.job_id.clone(), job.clone());
-        lp.idempotency.insert(
-            request_id.to_string(),
-            IdempotencyEntry {
+            let job = JobRecord {
+                job_id: format!("job_{}", Uuid::new_v4().simple()),
+                project_id: project_id.to_string(),
                 request_id: request_id.to_string(),
-                operation: "Analyze".into(),
-                payload_hash,
-                response_json: serde_json::to_value(&job).unwrap_or_default(),
-                created_at: now_secs(),
-            },
-        );
+                kind: JobKind::Analyze,
+                base_rev,
+                payload_hash: payload_hash.clone(),
+                state: JobState::Queued,
+                progress: 0.0,
+                error_code: None,
+                result_json: None,
+                updated_at: now_secs(),
+            };
+            lp.jobs.insert(job.job_id.clone(), job.clone());
+            lp.idempotency.insert(
+                request_id.to_string(),
+                IdempotencyEntry {
+                    request_id: request_id.to_string(),
+                    operation: "Analyze".into(),
+                    payload_hash,
+                    response_json: serde_json::to_value(&job).unwrap_or_default(),
+                    created_at: now_secs(),
+                },
+            );
+            Ok(job)
+        })?;
         self.job_owner
             .insert(job.job_id.clone(), project_id.to_string());
-        self.persist_if_saved(project_id)?;
         Ok(job)
     }
 
     /// Move a queued job to `Running`.
     pub fn mark_job_running(&mut self, job_id: &str, progress: f32) -> Result<JobRecord> {
         let project_id = self.owner_of_job(job_id)?;
-        self.ensure_not_tombstoned(&project_id)?;
-        let lp = self.get_live_mut(&project_id)?;
-        let job = lp.jobs.get_mut(job_id).ok_or_else(|| {
-            HumfolioError::new(
-                ErrorCode::InvalidTransition,
-                format!("unknown job '{job_id}'"),
-            )
-        })?;
-        if job.state != JobState::Queued && job.state != JobState::Running {
-            return Err(HumfolioError::new(
-                ErrorCode::InvalidTransition,
-                format!("cannot run job in state {:?}", job.state),
-            ));
-        }
-        job.state = JobState::Running;
-        job.progress = progress.clamp(0.0, 1.0);
-        job.updated_at = now_secs();
-        Ok(job.clone())
+        self.update_project(&project_id, |lp| {
+            let job = lp.jobs.get_mut(job_id).ok_or_else(|| {
+                HumfolioError::new(
+                    ErrorCode::InvalidTransition,
+                    format!("unknown job '{job_id}'"),
+                )
+            })?;
+            if job.state != JobState::Queued && job.state != JobState::Running {
+                return Err(HumfolioError::new(
+                    ErrorCode::InvalidTransition,
+                    format!("cannot run job in state {:?}", job.state),
+                ));
+            }
+            job.state = JobState::Running;
+            job.progress = progress.clamp(0.0, 1.0);
+            job.updated_at = now_secs();
+            Ok(job.clone())
+        })
     }
 
     /// Complete an `Analyze` job (`Validating -> Succeeded | Failed`).
@@ -418,91 +450,97 @@ impl ProjectService {
                 "project deleted; late analysis discarded",
             ));
         }
-        let lp = self.get_live_mut(&project_id)?;
-        let job = lp.jobs.get_mut(job_id).ok_or_else(|| {
-            HumfolioError::new(
-                ErrorCode::InvalidTransition,
-                format!("unknown job '{job_id}'"),
-            )
-        })?;
-        if job.state == JobState::Cancelled {
-            return Ok(JobEvent {
-                project_id,
+        self.update_project(&project_id, |lp| {
+            let job = lp.jobs.get_mut(job_id).ok_or_else(|| {
+                HumfolioError::new(
+                    ErrorCode::InvalidTransition,
+                    format!("unknown job '{job_id}'"),
+                )
+            })?;
+            if job.kind != JobKind::Analyze {
+                return Err(HumfolioError::new(
+                    ErrorCode::InvalidTransition,
+                    "invalid analysis job",
+                ));
+            }
+            if job.state == JobState::Cancelled {
+                return Ok(JobEvent {
+                    project_id: project_id.clone(),
+                    job_id: job.job_id.clone(),
+                    request_id: job.request_id.clone(),
+                    state: JobState::Cancelled,
+                    base_rev: job.base_rev,
+                    rev: lp.project.rev,
+                    error_code: None,
+                    result: None,
+                });
+            }
+            if job.state.is_terminal() {
+                return Err(HumfolioError::new(
+                    ErrorCode::InvalidTransition,
+                    "job already reached terminal state",
+                ));
+            }
+            job.state = JobState::Validating;
+
+            if lp.project.status == ProjectStatus::Deleting
+                || lp.project.status == ProjectStatus::Deleted
+            {
+                job.state = JobState::Failed;
+                job.error_code = Some(ErrorCode::InvalidTransition);
+                job.updated_at = now_secs();
+                return Err(HumfolioError::new(
+                    ErrorCode::InvalidTransition,
+                    "project deleting; analysis discarded",
+                ));
+            }
+
+            // Stale-rev guard (`I-06 / T-A02`): NEVER overwrite newer edits!
+            if lp.project.rev != job.base_rev {
+                let base_rev = job.base_rev;
+                let req_id = job.request_id.clone();
+                job.state = JobState::Failed;
+                job.error_code = Some(ErrorCode::StaleRev);
+                job.updated_at = now_secs();
+                lp.stale_candidates.push(draft);
+                return Ok(JobEvent {
+                    project_id: project_id.clone(),
+                    job_id: job_id.to_string(),
+                    request_id: req_id,
+                    state: JobState::Failed,
+                    base_rev,
+                    rev: lp.project.rev,
+                    error_code: Some(ErrorCode::StaleRev),
+                    result: None,
+                });
+            }
+
+            let draft_id = draft.draft_id.clone();
+            lp.editors.insert(draft_id.clone(), DraftEditor::new(draft));
+            lp.project.status = ProjectStatus::Drafted;
+            lp.project.active_draft_id = Some(draft_id.clone());
+            lp.project.rev += 1;
+            lp.project.updated_at = now_secs();
+            let new_rev = lp.project.rev;
+
+            let result_val = serde_json::json!({ "draftId": draft_id });
+            let job = lp.job_mut(job_id)?;
+            job.state = JobState::Succeeded;
+            job.progress = 1.0;
+            job.result_json = Some(result_val.clone());
+            job.updated_at = now_secs();
+            let event = JobEvent {
+                project_id: project_id.clone(),
                 job_id: job.job_id.clone(),
                 request_id: job.request_id.clone(),
-                state: JobState::Cancelled,
+                state: JobState::Succeeded,
                 base_rev: job.base_rev,
-                rev: lp.project.rev,
+                rev: new_rev,
                 error_code: None,
-                result: None,
-            });
-        }
-        if job.state.is_terminal() {
-            return Err(HumfolioError::new(
-                ErrorCode::InvalidTransition,
-                "job already reached terminal state",
-            ));
-        }
-        job.state = JobState::Validating;
-
-        if lp.project.status == ProjectStatus::Deleting
-            || lp.project.status == ProjectStatus::Deleted
-        {
-            job.state = JobState::Failed;
-            job.error_code = Some(ErrorCode::InvalidTransition);
-            job.updated_at = now_secs();
-            return Err(HumfolioError::new(
-                ErrorCode::InvalidTransition,
-                "project deleting; analysis discarded",
-            ));
-        }
-
-        // Stale-rev guard (`I-06 / T-A02`): NEVER overwrite newer edits!
-        if lp.project.rev != job.base_rev {
-            let base_rev = job.base_rev;
-            let req_id = job.request_id.clone();
-            job.state = JobState::Failed;
-            job.error_code = Some(ErrorCode::StaleRev);
-            job.updated_at = now_secs();
-            lp.stale_candidates.push(draft);
-            return Ok(JobEvent {
-                project_id,
-                job_id: job_id.to_string(),
-                request_id: req_id,
-                state: JobState::Failed,
-                base_rev,
-                rev: lp.project.rev,
-                error_code: Some(ErrorCode::StaleRev),
-                result: None,
-            });
-        }
-
-        let draft_id = draft.draft_id.clone();
-        lp.editors.insert(draft_id.clone(), DraftEditor::new(draft));
-        lp.project.status = ProjectStatus::Drafted;
-        lp.project.active_draft_id = Some(draft_id.clone());
-        lp.project.rev += 1;
-        lp.project.updated_at = now_secs();
-        let new_rev = lp.project.rev;
-
-        let result_val = serde_json::json!({ "draftId": draft_id });
-        let job = lp.job_mut(job_id)?;
-        job.state = JobState::Succeeded;
-        job.progress = 1.0;
-        job.result_json = Some(result_val.clone());
-        job.updated_at = now_secs();
-        let event = JobEvent {
-            project_id: project_id.clone(),
-            job_id: job.job_id.clone(),
-            request_id: job.request_id.clone(),
-            state: JobState::Succeeded,
-            base_rev: job.base_rev,
-            rev: new_rev,
-            error_code: None,
-            result: Some(result_val),
-        };
-        self.persist_if_saved(&project_id)?;
-        Ok(event)
+                result: Some(result_val),
+            };
+            Ok(event)
+        })
     }
 
     /// `ApplyEdits`: applies normative `EditOp` atomically with `baseRev` & idempotency checks (`02 §8.4`).
@@ -528,32 +566,32 @@ impl ProjectService {
             return Ok(out);
         }
 
-        let lp = self.get_live_mut(project_id)?;
-        ensure_state_allows(lp.project.status, &[ProjectStatus::Drafted], "ApplyEdits")?;
-        ensure_rev(lp.project.rev, base_rev)?;
-        let editor = lp.editors.get_mut(draft_id).ok_or_else(|| {
-            HumfolioError::new(
-                ErrorCode::InvalidTransition,
-                format!("draft '{draft_id}' not found"),
-            )
-        })?;
-        let edit_res = editor.apply(op)?;
-        lp.project.rev += 1;
-        lp.project.updated_at = now_secs();
-        let new_rev = lp.project.rev;
-        let out = (edit_res, new_rev);
-        lp.idempotency.insert(
-            request_id.to_string(),
-            IdempotencyEntry {
-                request_id: request_id.to_string(),
-                operation: "ApplyEdits".into(),
-                payload_hash,
-                response_json: serde_json::to_value(&out).unwrap_or_default(),
-                created_at: now_secs(),
-            },
-        );
-        self.persist_if_saved(project_id)?;
-        Ok(out)
+        self.update_project(project_id, |lp| {
+            ensure_state_allows(lp.project.status, &[ProjectStatus::Drafted], "ApplyEdits")?;
+            ensure_rev(lp.project.rev, base_rev)?;
+            let editor = lp.editors.get_mut(draft_id).ok_or_else(|| {
+                HumfolioError::new(
+                    ErrorCode::InvalidTransition,
+                    format!("draft '{draft_id}' not found"),
+                )
+            })?;
+            let edit_res = editor.apply(op)?;
+            lp.project.rev += 1;
+            lp.project.updated_at = now_secs();
+            let new_rev = lp.project.rev;
+            let out = (edit_res, new_rev);
+            lp.idempotency.insert(
+                request_id.to_string(),
+                IdempotencyEntry {
+                    request_id: request_id.to_string(),
+                    operation: "ApplyEdits".into(),
+                    payload_hash,
+                    response_json: serde_json::to_value(&out).unwrap_or_default(),
+                    created_at: now_secs(),
+                },
+            );
+            Ok(out)
+        })
     }
 
     /// `LockMelody`: freezes validated `Draft` into immutable `Melody(vN)` (`01 R07 / I-01 / T-A06`).
@@ -578,44 +616,44 @@ impl ProjectService {
             return Ok(out);
         }
 
-        let lp = self.get_live_mut(project_id)?;
-        ensure_state_allows(lp.project.status, &[ProjectStatus::Drafted], "LockMelody")?;
-        ensure_rev(lp.project.rev, base_rev)?;
-        let draft = lp
-            .editors
-            .get(draft_id)
-            .ok_or_else(|| {
-                HumfolioError::new(
-                    ErrorCode::InvalidTransition,
-                    format!("draft '{draft_id}' not found"),
-                )
-            })?
-            .draft()
-            .clone();
-        let ver = lp.next_melody_version;
-        let melody_id = format!("mel_{}", Uuid::new_v4().simple());
-        let melody = Melody::lock_from_draft(&draft, melody_id.clone(), ver, now_secs())?;
-        lp.next_melody_version += 1;
-        lp.melodies.insert(melody_id.clone(), melody.clone());
-        lp.project.status = ProjectStatus::Locked;
-        lp.project.active_melody_id = Some(melody_id);
-        lp.project.active_arrangement_id = None;
-        lp.project.rev += 1;
-        lp.project.updated_at = now_secs();
-        let new_rev = lp.project.rev;
-        let out = (melody, new_rev);
-        lp.idempotency.insert(
-            request_id.to_string(),
-            IdempotencyEntry {
-                request_id: request_id.to_string(),
-                operation: "LockMelody".into(),
-                payload_hash,
-                response_json: serde_json::to_value(&out).unwrap_or_default(),
-                created_at: now_secs(),
-            },
-        );
-        self.persist_if_saved(project_id)?;
-        Ok(out)
+        self.update_project(project_id, |lp| {
+            ensure_state_allows(lp.project.status, &[ProjectStatus::Drafted], "LockMelody")?;
+            ensure_rev(lp.project.rev, base_rev)?;
+            let draft = lp
+                .editors
+                .get(draft_id)
+                .ok_or_else(|| {
+                    HumfolioError::new(
+                        ErrorCode::InvalidTransition,
+                        format!("draft '{draft_id}' not found"),
+                    )
+                })?
+                .draft()
+                .clone();
+            let ver = lp.next_melody_version;
+            let melody_id = format!("mel_{}", Uuid::new_v4().simple());
+            let melody = Melody::lock_from_draft(&draft, melody_id.clone(), ver, now_secs())?;
+            lp.next_melody_version += 1;
+            lp.melodies.insert(melody_id.clone(), melody.clone());
+            lp.project.status = ProjectStatus::Locked;
+            lp.project.active_melody_id = Some(melody_id);
+            lp.project.active_arrangement_id = None;
+            lp.project.rev += 1;
+            lp.project.updated_at = now_secs();
+            let new_rev = lp.project.rev;
+            let out = (melody, new_rev);
+            lp.idempotency.insert(
+                request_id.to_string(),
+                IdempotencyEntry {
+                    request_id: request_id.to_string(),
+                    operation: "LockMelody".into(),
+                    payload_hash,
+                    response_json: serde_json::to_value(&out).unwrap_or_default(),
+                    created_at: now_secs(),
+                },
+            );
+            Ok(out)
+        })
     }
 
     /// `ForkDraft`: creates a new editable `Draft` from a locked `Melody` without mutating it (`I-01`).
@@ -640,45 +678,45 @@ impl ProjectService {
             return Ok(out);
         }
 
-        let lp = self.get_live_mut(project_id)?;
-        ensure_state_allows(lp.project.status, &[ProjectStatus::Locked], "ForkDraft")?;
-        ensure_rev(lp.project.rev, base_rev)?;
-        let melody = lp.melodies.get(melody_id).ok_or_else(|| {
-            HumfolioError::new(
-                ErrorCode::InvalidTransition,
-                format!("melody '{melody_id}' not found"),
-            )
-        })?;
-        let clip_id = lp
-            .project
-            .active_clip_id
-            .clone()
-            .unwrap_or_else(|| "clip_unknown".into());
-        let new_draft_id = format!("dft_{}", Uuid::new_v4().simple());
-        let editor = DraftEditor::fork_from_melody(melody, new_draft_id.clone(), clip_id);
-        let draft = editor.draft().clone();
-        lp.editors.insert(new_draft_id.clone(), editor);
-        lp.project.status = ProjectStatus::Drafted;
-        lp.project.active_draft_id = Some(new_draft_id);
-        // History stays available, but a draft has no playable locked mix yet.
-        lp.project.active_melody_id = None;
-        lp.project.active_arrangement_id = None;
-        lp.project.rev += 1;
-        lp.project.updated_at = now_secs();
-        let new_rev = lp.project.rev;
-        let out = (draft, new_rev);
-        lp.idempotency.insert(
-            request_id.to_string(),
-            IdempotencyEntry {
-                request_id: request_id.to_string(),
-                operation: "ForkDraft".into(),
-                payload_hash,
-                response_json: serde_json::to_value(&out).unwrap_or_default(),
-                created_at: now_secs(),
-            },
-        );
-        self.persist_if_saved(project_id)?;
-        Ok(out)
+        self.update_project(project_id, |lp| {
+            ensure_state_allows(lp.project.status, &[ProjectStatus::Locked], "ForkDraft")?;
+            ensure_rev(lp.project.rev, base_rev)?;
+            let melody = lp.melodies.get(melody_id).ok_or_else(|| {
+                HumfolioError::new(
+                    ErrorCode::InvalidTransition,
+                    format!("melody '{melody_id}' not found"),
+                )
+            })?;
+            let clip_id = lp
+                .project
+                .active_clip_id
+                .clone()
+                .unwrap_or_else(|| "clip_unknown".into());
+            let new_draft_id = format!("dft_{}", Uuid::new_v4().simple());
+            let editor = DraftEditor::fork_from_melody(melody, new_draft_id.clone(), clip_id);
+            let draft = editor.draft().clone();
+            lp.editors.insert(new_draft_id.clone(), editor);
+            lp.project.status = ProjectStatus::Drafted;
+            lp.project.active_draft_id = Some(new_draft_id);
+            // History stays available, but a draft has no playable locked mix yet.
+            lp.project.active_melody_id = None;
+            lp.project.active_arrangement_id = None;
+            lp.project.rev += 1;
+            lp.project.updated_at = now_secs();
+            let new_rev = lp.project.rev;
+            let out = (draft, new_rev);
+            lp.idempotency.insert(
+                request_id.to_string(),
+                IdempotencyEntry {
+                    request_id: request_id.to_string(),
+                    operation: "ForkDraft".into(),
+                    payload_hash,
+                    response_json: serde_json::to_value(&out).unwrap_or_default(),
+                    created_at: now_secs(),
+                },
+            );
+            Ok(out)
+        })
     }
 
     /// `UpdateBeatMap`: updates timing mapping for a locked `Melody` without altering melody notes (`01 §4`).
@@ -709,41 +747,44 @@ impl ProjectService {
             return Ok(out);
         }
 
-        let lp = self.get_live_mut(project_id)?;
-        ensure_state_allows(lp.project.status, &[ProjectStatus::Locked], "UpdateBeatMap")?;
-        ensure_rev(lp.project.rev, base_rev)?;
-        if !lp.melodies.contains_key(melody_id) {
-            return Err(HumfolioError::new(
-                ErrorCode::InvalidTransition,
-                format!("melody '{melody_id}' not found"),
-            ));
-        }
-        let map_id = format!("bm_{}", Uuid::new_v4().simple());
-        let bm = BeatMap::new(
-            map_id.clone(),
-            project_id.to_string(),
-            melody_id.to_string(),
-            anchors,
-            residual_p95_ms,
-            now_secs(),
-        )?;
-        lp.beat_maps.insert(map_id, bm.clone());
-        lp.project.rev += 1;
-        lp.project.updated_at = now_secs();
-        let new_rev = lp.project.rev;
-        let out = (bm, new_rev);
-        lp.idempotency.insert(
-            request_id.to_string(),
-            IdempotencyEntry {
-                request_id: request_id.to_string(),
-                operation: "UpdateBeatMap".into(),
-                payload_hash,
-                response_json: serde_json::to_value(&out).unwrap_or_default(),
-                created_at: now_secs(),
-            },
-        );
-        self.persist_if_saved(project_id)?;
-        Ok(out)
+        self.update_project(project_id, |lp| {
+            ensure_state_allows(lp.project.status, &[ProjectStatus::Locked], "UpdateBeatMap")?;
+            ensure_rev(lp.project.rev, base_rev)?;
+            if !lp.melodies.contains_key(melody_id) {
+                return Err(HumfolioError::new(
+                    ErrorCode::InvalidTransition,
+                    format!("melody '{melody_id}' not found"),
+                ));
+            }
+            let map_id = format!("bm_{}", Uuid::new_v4().simple());
+            let bm = BeatMap::new(
+                map_id.clone(),
+                project_id.to_string(),
+                melody_id.to_string(),
+                anchors,
+                residual_p95_ms,
+                now_secs(),
+            )?;
+            lp.project
+                .selected_beat_maps
+                .insert(melody_id.to_owned(), map_id.clone());
+            lp.beat_maps.insert(map_id, bm.clone());
+            lp.project.rev += 1;
+            lp.project.updated_at = now_secs();
+            let new_rev = lp.project.rev;
+            let out = (bm, new_rev);
+            lp.idempotency.insert(
+                request_id.to_string(),
+                IdempotencyEntry {
+                    request_id: request_id.to_string(),
+                    operation: "UpdateBeatMap".into(),
+                    payload_hash,
+                    response_json: serde_json::to_value(&out).unwrap_or_default(),
+                    created_at: now_secs(),
+                },
+            );
+            Ok(out)
+        })
     }
 
     /// `Arrange`: submits an idempotent async arrangement job (`02 §8.4`).
@@ -762,50 +803,51 @@ impl ProjectService {
             return Ok(job);
         }
 
-        let lp = self.get_live_mut(project_id)?;
-        ensure_state_allows(lp.project.status, &[ProjectStatus::Locked], "Arrange")?;
-        ensure_rev(lp.project.rev, req.base_rev)?;
-        if !lp.melodies.contains_key(&req.melody_id) {
-            return Err(HumfolioError::new(
-                ErrorCode::InvalidTransition,
-                format!("melody '{}' not found", req.melody_id),
-            ));
-        }
-        if let Some(ref parent_id) = req.parent_arrangement_id {
-            if !lp.arrangements.contains_key(parent_id) {
+        let job = self.update_project(project_id, |lp| {
+            ensure_state_allows(lp.project.status, &[ProjectStatus::Locked], "Arrange")?;
+            ensure_rev(lp.project.rev, req.base_rev)?;
+            if !lp.melodies.contains_key(&req.melody_id) {
                 return Err(HumfolioError::new(
                     ErrorCode::InvalidTransition,
-                    format!("parentArrangementId '{parent_id}' not found"),
+                    format!("melody '{}' not found", req.melody_id),
                 ));
             }
-        }
-        let job = JobRecord {
-            job_id: format!("job_{}", Uuid::new_v4().simple()),
-            project_id: project_id.to_string(),
-            request_id: req.request_id.clone(),
-            kind: JobKind::Arrange,
-            base_rev: req.base_rev,
-            payload_hash: payload_hash.clone(),
-            state: JobState::Queued,
-            progress: 0.0,
-            error_code: None,
-            result_json: None,
-            updated_at: now_secs(),
-        };
-        lp.jobs.insert(job.job_id.clone(), job.clone());
-        lp.idempotency.insert(
-            req.request_id,
-            IdempotencyEntry {
-                request_id: job.request_id.clone(),
-                operation: "Arrange".into(),
-                payload_hash,
-                response_json: serde_json::to_value(&job).unwrap_or_default(),
-                created_at: now_secs(),
-            },
-        );
+            if let Some(ref parent_id) = req.parent_arrangement_id {
+                if !lp.arrangements.contains_key(parent_id) {
+                    return Err(HumfolioError::new(
+                        ErrorCode::InvalidTransition,
+                        format!("parentArrangementId '{parent_id}' not found"),
+                    ));
+                }
+            }
+            let job = JobRecord {
+                job_id: format!("job_{}", Uuid::new_v4().simple()),
+                project_id: project_id.to_string(),
+                request_id: req.request_id.clone(),
+                kind: JobKind::Arrange,
+                base_rev: req.base_rev,
+                payload_hash: payload_hash.clone(),
+                state: JobState::Queued,
+                progress: 0.0,
+                error_code: None,
+                result_json: None,
+                updated_at: now_secs(),
+            };
+            lp.jobs.insert(job.job_id.clone(), job.clone());
+            lp.idempotency.insert(
+                req.request_id,
+                IdempotencyEntry {
+                    request_id: job.request_id.clone(),
+                    operation: "Arrange".into(),
+                    payload_hash,
+                    response_json: serde_json::to_value(&job).unwrap_or_default(),
+                    created_at: now_secs(),
+                },
+            );
+            Ok(job)
+        })?;
         self.job_owner
             .insert(job.job_id.clone(), project_id.to_string());
-        self.persist_if_saved(project_id)?;
         Ok(job)
     }
 
@@ -823,77 +865,88 @@ impl ProjectService {
                 "project deleted; late arrangement discarded",
             ));
         }
-        let lp = self.get_live_mut(&project_id)?;
-        let (base_rev, request_id, state) = {
-            let j = lp.jobs.get(job_id).ok_or_else(|| {
-                HumfolioError::new(
-                    ErrorCode::InvalidTransition,
-                    format!("unknown job '{job_id}'"),
-                )
+        self.update_project(&project_id, |lp| {
+            let (base_rev, request_id, state) = {
+                let j = lp.jobs.get(job_id).ok_or_else(|| {
+                    HumfolioError::new(
+                        ErrorCode::InvalidTransition,
+                        format!("unknown job '{job_id}'"),
+                    )
+                })?;
+                if j.kind != JobKind::Arrange
+                    || matches!(j.state, JobState::Succeeded | JobState::Failed)
+                {
+                    return Err(HumfolioError::new(
+                        ErrorCode::InvalidTransition,
+                        "invalid arrangement job",
+                    ));
+                }
+                (j.base_rev, j.request_id.clone(), j.state)
+            };
+            if state == JobState::Cancelled {
+                return Ok(Ok(JobEvent {
+                    project_id: project_id.clone(),
+                    job_id: job_id.to_string(),
+                    request_id,
+                    state: JobState::Cancelled,
+                    base_rev,
+                    rev: lp.project.rev,
+                    error_code: None,
+                    result: None,
+                }));
+            }
+            if lp.project.rev != base_rev {
+                let j = lp.job_mut(job_id)?;
+                j.state = JobState::Failed;
+                j.error_code = Some(ErrorCode::StaleRev);
+                j.updated_at = now_secs();
+                return Ok(Err(HumfolioError::stale_rev(base_rev, lp.project.rev)));
+            }
+            let melody = lp.melodies.get(&arrangement.melody_id).ok_or_else(|| {
+                HumfolioError::new(ErrorCode::InvalidTransition, "arrangement melody missing")
             })?;
-            (j.base_rev, j.request_id.clone(), j.state)
-        };
-        if state == JobState::Cancelled {
-            return Ok(JobEvent {
-                project_id,
+            // Hard invariant I-01 guard
+            if let Err(err) = melody.verify_unchanged(verified_melody_notes) {
+                let j = lp.job_mut(job_id)?;
+                j.state = JobState::Failed;
+                j.error_code = Some(ErrorCode::MelodyChanged);
+                j.updated_at = now_secs();
+                return Ok(Err(err));
+            }
+
+            let arr_id = arrangement.arrangement_id.clone();
+            let mel_id = arrangement.melody_id.clone();
+            let style = arrangement.style;
+            lp.arrangements.insert(arr_id.clone(), arrangement);
+            lp.project
+                .selected_arrangements
+                .insert(mel_id.clone(), arr_id.clone());
+            lp.project.active_arrangement_id = Some(arr_id.clone());
+            lp.project.rev += 1;
+            lp.project.updated_at = now_secs();
+            let new_rev = lp.project.rev;
+
+            let res = serde_json::json!({
+                "melodyId": mel_id,
+                "arrangementId": arr_id,
+                "style": style,
+            });
+            let j = lp.job_mut(job_id)?;
+            j.state = JobState::Succeeded;
+            j.progress = 1.0;
+            j.result_json = Some(res.clone());
+            j.updated_at = now_secs();
+            Ok(Ok(JobEvent {
+                project_id: project_id.clone(),
                 job_id: job_id.to_string(),
                 request_id,
-                state: JobState::Cancelled,
+                state: JobState::Succeeded,
                 base_rev,
-                rev: lp.project.rev,
+                rev: new_rev,
                 error_code: None,
-                result: None,
-            });
-        }
-        if lp.project.rev != base_rev {
-            let j = lp.job_mut(job_id)?;
-            j.state = JobState::Failed;
-            j.error_code = Some(ErrorCode::StaleRev);
-            j.updated_at = now_secs();
-            return Err(HumfolioError::stale_rev(base_rev, lp.project.rev));
-        }
-        let melody = lp.melodies.get(&arrangement.melody_id).ok_or_else(|| {
-            HumfolioError::new(ErrorCode::InvalidTransition, "arrangement melody missing")
-        })?;
-        // Hard invariant I-01 guard
-        if let Err(err) = melody.verify_unchanged(verified_melody_notes) {
-            let j = lp.job_mut(job_id)?;
-            j.state = JobState::Failed;
-            j.error_code = Some(ErrorCode::MelodyChanged);
-            j.updated_at = now_secs();
-            return Err(err);
-        }
-
-        let arr_id = arrangement.arrangement_id.clone();
-        let mel_id = arrangement.melody_id.clone();
-        let style = arrangement.style;
-        lp.arrangements.insert(arr_id.clone(), arrangement);
-        lp.project.active_arrangement_id = Some(arr_id.clone());
-        lp.project.rev += 1;
-        lp.project.updated_at = now_secs();
-        let new_rev = lp.project.rev;
-
-        let res = serde_json::json!({
-            "melodyId": mel_id,
-            "arrangementId": arr_id,
-            "style": style,
-        });
-        let j = lp.job_mut(job_id)?;
-        j.state = JobState::Succeeded;
-        j.progress = 1.0;
-        j.result_json = Some(res.clone());
-        j.updated_at = now_secs();
-        self.persist_if_saved(&project_id)?;
-        Ok(JobEvent {
-            project_id,
-            job_id: job_id.to_string(),
-            request_id,
-            state: JobState::Succeeded,
-            base_rev,
-            rev: new_rev,
-            error_code: None,
-            result: Some(res),
-        })
+                result: Some(res),
+            }))
+        })?
     }
 
     /// `Export`: submits export job with upfront I-04 (`WavMix`) and I-05 (`WavBacking`) checks.
@@ -914,14 +967,8 @@ impl ProjectService {
         target_path: &Path,
     ) -> Result<JobRecord> {
         self.ensure_not_tombstoned(project_id)?;
-        let payload_hash = hash_json(&serde_json::json!({
-            "melodyId": melody_id,
-            "arrangementId": arrangement_id,
-            "mode": mode,
-            "mapId": map_id,
-            "format": format,
-            "targetPath": target_path,
-        }));
+        let payload_hash =
+            export_hash(melody_id, arrangement_id, mode, map_id, format, target_path);
         if let Some(cached) =
             self.check_idempotency(project_id, request_id, "Export", &payload_hash)?
         {
@@ -934,77 +981,91 @@ impl ProjectService {
             return Ok(job);
         }
 
-        let lp = self.get_live_mut(project_id)?;
-        ensure_state_allows(lp.project.status, &[ProjectStatus::Locked], "Export")?;
-        ensure_rev(lp.project.rev, base_rev)?;
-        if !lp.melodies.contains_key(melody_id) {
-            return Err(HumfolioError::new(
-                ErrorCode::InvalidTransition,
-                format!("melody '{melody_id}' not found"),
-            ));
-        }
+        let job = self.update_project(project_id, |lp| {
+            ensure_state_allows(lp.project.status, &[ProjectStatus::Locked], "Export")?;
+            ensure_rev(lp.project.rev, base_rev)?;
+            if !lp.melodies.contains_key(melody_id) {
+                return Err(HumfolioError::new(
+                    ErrorCode::InvalidTransition,
+                    format!("melody '{melody_id}' not found"),
+                ));
+            }
 
-        // I-04: Vocal mix WAV requires FollowVocal mode + reliable BeatMap belonging to melodyId
-        if format == ExportFormat::WavMix {
-            if mode != PlaybackMode::FollowVocal {
-                return Err(HumfolioError::new(
-                    ErrorCode::InvalidBeatMap,
-                    "WavMix export requires FollowVocal mode with a reliable BeatMap",
-                ));
+            // I-04: Vocal mix WAV requires FollowVocal mode + reliable BeatMap belonging to melodyId
+            if format == ExportFormat::WavMix {
+                if mode != PlaybackMode::FollowVocal {
+                    return Err(HumfolioError::new(
+                        ErrorCode::InvalidBeatMap,
+                        "WavMix export requires FollowVocal mode with a reliable BeatMap",
+                    ));
+                }
+                let bm_ok = map_id
+                    .filter(|id| {
+                        lp.project
+                            .selected_beat_maps
+                            .get(melody_id)
+                            .is_some_and(|chosen| chosen == id)
+                    })
+                    .and_then(|id| lp.beat_maps.get(id))
+                    .zip(lp.melodies.get(melody_id))
+                    .is_some_and(|(bm, mel)| {
+                        humfolio_core::quantize::covers_follow_vocal(
+                            bm,
+                            mel,
+                            arrangement_id.and_then(|id| lp.arrangements.get(id)),
+                        )
+                    });
+                if !bm_ok {
+                    return Err(HumfolioError::new(
+                        ErrorCode::InvalidBeatMap,
+                        "WavMix disabled: missing or unreliable BeatMap",
+                    ));
+                }
             }
-            let bm_ok = map_id
-                .and_then(|id| lp.beat_maps.get(id))
-                .is_some_and(|bm| bm.is_reliable_for(melody_id));
-            if !bm_ok {
-                return Err(HumfolioError::new(
-                    ErrorCode::InvalidBeatMap,
-                    "WavMix disabled: missing or unreliable BeatMap",
-                ));
+            // I-05: Backing WAV requires at least one unmuted backing track
+            if matches!(
+                format,
+                ExportFormat::WavSong | ExportFormat::WavBacking | ExportFormat::WavMix
+            ) {
+                let arr_ok = arrangement_id
+                    .and_then(|id| lp.arrangements.get(id))
+                    .is_some_and(|a| a.melody_id == melody_id && a.has_active_backing_track());
+                if !arr_ok {
+                    return Err(HumfolioError::new(
+                        ErrorCode::AudioAllMuted,
+                        "all backing tracks are muted or empty",
+                    ));
+                }
             }
-        }
-        // I-05: Backing WAV requires at least one unmuted backing track
-        if matches!(
-            format,
-            ExportFormat::WavSong | ExportFormat::WavBacking | ExportFormat::WavMix
-        ) {
-            let arr_ok = arrangement_id
-                .and_then(|id| lp.arrangements.get(id))
-                .is_some_and(|a| a.melody_id == melody_id && a.has_active_backing_track());
-            if !arr_ok {
-                return Err(HumfolioError::new(
-                    ErrorCode::AudioAllMuted,
-                    "all backing tracks are muted or empty",
-                ));
-            }
-        }
 
-        let job = JobRecord {
-            job_id: format!("job_{}", Uuid::new_v4().simple()),
-            project_id: project_id.to_string(),
-            request_id: request_id.to_string(),
-            kind: JobKind::Export,
-            base_rev,
-            payload_hash: payload_hash.clone(),
-            state: JobState::Queued,
-            progress: 0.0,
-            error_code: None,
-            result_json: None,
-            updated_at: now_secs(),
-        };
-        lp.jobs.insert(job.job_id.clone(), job.clone());
-        lp.idempotency.insert(
-            request_id.to_string(),
-            IdempotencyEntry {
+            let job = JobRecord {
+                job_id: format!("job_{}", Uuid::new_v4().simple()),
+                project_id: project_id.to_string(),
                 request_id: request_id.to_string(),
-                operation: "Export".into(),
-                payload_hash,
-                response_json: serde_json::to_value(&job).unwrap_or_default(),
-                created_at: now_secs(),
-            },
-        );
+                kind: JobKind::Export,
+                base_rev,
+                payload_hash: payload_hash.clone(),
+                state: JobState::Queued,
+                progress: 0.0,
+                error_code: None,
+                result_json: None,
+                updated_at: now_secs(),
+            };
+            lp.jobs.insert(job.job_id.clone(), job.clone());
+            lp.idempotency.insert(
+                request_id.to_string(),
+                IdempotencyEntry {
+                    request_id: request_id.to_string(),
+                    operation: "Export".into(),
+                    payload_hash,
+                    response_json: serde_json::to_value(&job).unwrap_or_default(),
+                    created_at: now_secs(),
+                },
+            );
+            Ok(job)
+        })?;
         self.job_owner
             .insert(job.job_id.clone(), project_id.to_string());
-        self.persist_if_saved(project_id)?;
         Ok(job)
     }
 
@@ -1022,70 +1083,82 @@ impl ProjectService {
                 "project deleted; late export discarded without resurrecting project",
             ));
         }
-        let (base_rev, request_id, state) = {
-            let lp = self.get_live_mut(&project_id)?;
-            let j = lp.jobs.get(job_id).ok_or_else(|| {
-                HumfolioError::new(
-                    ErrorCode::InvalidTransition,
-                    format!("unknown job '{job_id}'"),
-                )
-            })?;
-            (j.base_rev, j.request_id.clone(), j.state)
-        };
-        if state == JobState::Cancelled {
-            let rev = self.get_live_mut(&project_id)?.project.rev;
+        let job = self.query_job(job_id)?;
+        if job.kind != JobKind::Export {
+            return Err(HumfolioError::new(
+                ErrorCode::InvalidTransition,
+                "not an export job",
+            ));
+        }
+        let lp = self.get_live_mut(&project_id)?;
+        if job.state.is_terminal() {
+            let committed = job.state == JobState::Succeeded;
             return Ok(JobEvent {
                 project_id,
-                job_id: job_id.to_string(),
-                request_id,
-                state: JobState::Cancelled,
-                base_rev,
-                rev,
-                error_code: None,
-                result: None,
+                job_id: job.job_id,
+                request_id: job.request_id,
+                state: job.state,
+                base_rev: job.base_rev,
+                rev: if committed {
+                    job.base_rev + 1
+                } else {
+                    lp.project.rev
+                },
+                error_code: job.error_code,
+                result: job.result_json,
             });
         }
-
-        // Write atomically via `.tmp -> fsync -> rename` (on failure, existing file untouched)
-        if let Err(err) = atomic_write_bytes(
-            Path::new(&record.output_path),
-            output_bytes,
-            self.write_fault,
-        ) {
-            let lp = self.get_live_mut(&project_id)?;
-            if let Some(j) = lp.jobs.get_mut(job_id) {
-                j.state = JobState::Failed;
-                j.error_code = Some(ErrorCode::ExportFailed);
-                j.updated_at = now_secs();
-            }
-            return Err(HumfolioError::new(ErrorCode::ExportFailed, err.message));
+        if job.base_rev != lp.project.rev {
+            let err = HumfolioError::stale_rev(job.base_rev, lp.project.rev);
+            self.fail_job(job_id, ErrorCode::StaleRev)?;
+            return Err(err);
         }
-
-        let lp = self.get_live_mut(&project_id)?;
-        let export_id = record.export_id.clone();
-        let output_path = record.output_path.clone();
-        lp.exports.insert(export_id.clone(), record);
-        lp.project.rev += 1;
-        lp.project.updated_at = now_secs();
-        let new_rev = lp.project.rev;
-        let res = serde_json::json!({ "exportId": export_id, "outputPath": output_path });
-        if let Some(j) = lp.jobs.get_mut(job_id) {
+        let target = PathBuf::from(&record.output_path);
+        if record.project_id != project_id
+            || lp.exports.contains_key(&record.export_id)
+            || export_hash(
+                &record.melody_id,
+                record.arrangement_id.as_deref(),
+                record.mode,
+                record.map_id.as_deref(),
+                record.format,
+                &target,
+            ) != job.payload_hash
+        {
+            return Err(HumfolioError::new(
+                ErrorCode::RequestConflict,
+                "export does not match its submitted request",
+            ));
+        }
+        let outcome = self.update_with_artifact(&project_id, Some((&target, output_bytes)), |lp| {
+            let res = serde_json::json!({
+                "exportId": record.export_id,
+                "outputPath": record.output_path,
+            });
+            lp.exports.insert(record.export_id.clone(), record);
+            lp.project.rev += 1;
+            lp.project.updated_at = now_secs();
+            let new_rev = lp.project.rev;
+            let j = lp.job_mut(job_id)?;
             j.state = JobState::Succeeded;
             j.progress = 1.0;
             j.result_json = Some(res.clone());
             j.updated_at = now_secs();
+            Ok(JobEvent {
+                project_id: project_id.clone(),
+                job_id: job.job_id,
+                request_id: job.request_id,
+                state: JobState::Succeeded,
+                base_rev: job.base_rev,
+                rev: new_rev,
+                error_code: None,
+                result: Some(res),
+            })
+        });
+        if let Err(err) = &outcome {
+            self.fail_job(job_id, err.code)?;
         }
-        self.persist_if_saved(&project_id)?;
-        Ok(JobEvent {
-            project_id,
-            job_id: job_id.to_string(),
-            request_id,
-            state: JobState::Succeeded,
-            base_rev,
-            rev: new_rev,
-            error_code: None,
-            result: Some(res),
-        })
+        outcome
     }
 
     /// `QueryJob`: inspect job state.
@@ -1103,27 +1176,41 @@ impl ProjectService {
             .ok_or_else(|| HumfolioError::new(ErrorCode::InvalidTransition, "job not found"))
     }
 
+    /// End a failed worker job without overwriting an earlier terminal decision.
+    pub fn fail_job(&mut self, job_id: &str, code: ErrorCode) -> Result<JobRecord> {
+        let project_id = self.owner_of_job(job_id)?;
+        self.update_project(&project_id, |lp| {
+            let job = lp.job_mut(job_id)?;
+            if !job.state.is_terminal() {
+                job.state = JobState::Failed;
+                job.error_code = Some(code);
+                job.updated_at = now_secs();
+            }
+            Ok(job.clone())
+        })
+    }
+
     /// `CancelJob`: cancels queued/running job; if already succeeded, returns existing completed result (`02 §8.4`).
     pub fn cancel_job(&mut self, job_id: &str) -> Result<JobRecord> {
         let project_id = self.owner_of_job(job_id)?;
-        let lp = self.get_live_mut(&project_id)?;
-        let job = lp.jobs.get_mut(job_id).ok_or_else(|| {
-            HumfolioError::new(
-                ErrorCode::InvalidTransition,
-                format!("unknown job '{job_id}'"),
-            )
-        })?;
-        if job.state == JobState::Succeeded {
-            // Committed before cancel arrived: return already-completed job (`02 §8.4`).
-            return Ok(job.clone());
-        }
-        if job.state.is_cancellable() {
-            job.state = JobState::Cancelled;
-            job.updated_at = now_secs();
-        }
-        let out = job.clone();
-        self.persist_if_saved(&project_id)?;
-        Ok(out)
+        self.update_project(&project_id, |lp| {
+            let job = lp.jobs.get_mut(job_id).ok_or_else(|| {
+                HumfolioError::new(
+                    ErrorCode::InvalidTransition,
+                    format!("unknown job '{job_id}'"),
+                )
+            })?;
+            if job.state == JobState::Succeeded {
+                // Committed before cancel arrived: return already-completed job (`02 §8.4`).
+                return Ok(job.clone());
+            }
+            if job.state.is_cancellable() {
+                job.state = JobState::Cancelled;
+                job.updated_at = now_secs();
+            }
+            let out = job.clone();
+            Ok(out)
+        })
     }
 
     /// `SaveProject`: atomically commits project to `<data_dir>/projects/<project_id>/index.redb` (`I-07 / T-A03`).
@@ -1153,6 +1240,9 @@ impl ProjectService {
                 "SaveProject",
             )?;
             let mut snap = lp.to_snapshot();
+            if !lp.project.saved {
+                snap.idempotency = lp.idempotency.values().cloned().collect();
+            }
             snap.project.title = trimmed.to_string();
             snap.project.saved = true;
             snap.project.updated_at = now_secs();
@@ -1164,25 +1254,25 @@ impl ProjectService {
             .join(project_id)
             .join("clips");
 
-        // 1. Copy any unsaved clip blobs into `projects/<project_id>/clips/` atomically
-        if !was_saved && tmp_clips_dir.exists() {
-            if let Ok(entries) = fs::read_dir(&tmp_clips_dir) {
-                for entry in entries.flatten() {
-                    let src = entry.path();
-                    if src.is_file() {
-                        let data = fs::read(&src).map_err(|e| {
-                            HumfolioError::new(
-                                ErrorCode::StorageFull,
-                                format!("read clip failed: {e}"),
-                            )
-                        })?;
-                        let dst = self
-                            .data_dir
-                            .project_clips_dir(project_id)
-                            .join(entry.file_name());
-                        atomic_write_bytes(&dst, &data, self.write_fault)?;
-                    }
-                }
+        // Validate the indexed set, including missing files. Never copy unrelated
+        // files (including abandoned partial writes) into a permanent project.
+        let saved_clips_dir = self.data_dir.project_clips_dir(project_id);
+        for clip in &snap.clips {
+            let file_name = format!("{}.f32.pcm", clip.clip_id);
+            let source = if was_saved {
+                &saved_clips_dir
+            } else {
+                &tmp_clips_dir
+            };
+            let data = fs::read(source.join(&file_name)).map_err(|e| {
+                HumfolioError::new(
+                    ErrorCode::StorageFull,
+                    format!("cannot read project clip: {e}"),
+                )
+            })?;
+            verify_clip_pcm(clip, &data)?;
+            if !was_saved {
+                atomic_write_bytes(&saved_clips_dir.join(file_name), &data, self.write_fault)?;
             }
         }
 
@@ -1223,7 +1313,30 @@ impl ProjectService {
     pub fn open_project(&mut self, project_id: &str) -> Result<ProjectSnapshot> {
         self.ensure_not_tombstoned(project_id)?;
         let db_path = self.data_dir.project_db_path(project_id);
-        let snap = read_project_snapshot(&db_path)?;
+        let mut snap = read_project_snapshot(&db_path)?;
+        // Preserve the active version of legacy projects before the first switch.
+        if let (Some(mid), Some(aid)) = (
+            &snap.project.active_melody_id,
+            &snap.project.active_arrangement_id,
+        ) {
+            snap.project
+                .selected_arrangements
+                .insert(mid.clone(), aid.clone());
+        }
+        for map in &snap.beat_maps {
+            if !snap.project.selected_beat_maps.contains_key(&map.melody_id) {
+                let latest = snap
+                    .beat_maps
+                    .iter()
+                    .filter(|b| b.melody_id == map.melody_id)
+                    .max_by_key(|b| (b.created_at, &b.map_id));
+                if let Some(latest) = latest {
+                    snap.project
+                        .selected_beat_maps
+                        .insert(map.melody_id.clone(), latest.map_id.clone());
+                }
+            }
+        }
         let next_ver = snap
             .melodies
             .iter()
@@ -1374,17 +1487,57 @@ impl ProjectService {
             .unwrap_or_default()
     }
 
-    pub(crate) fn persist_if_saved(&self, project_id: &str) -> Result<()> {
-        let Some(lp) = self.live.get(project_id) else {
-            return Ok(());
-        };
-        if !lp.project.saved {
-            return Ok(());
+    /// Publish edits (including undo history and request replies) only after the
+    /// authoritative project index commits. Temporary projects have no disk index.
+    pub(crate) fn update_project<T>(
+        &mut self,
+        project_id: &str,
+        change: impl FnOnce(&mut LiveProject) -> Result<T>,
+    ) -> Result<T> {
+        self.update_with_artifact(project_id, None, change)
+    }
+
+    fn update_with_artifact<T>(
+        &mut self,
+        project_id: &str,
+        artifact: Option<(&Path, &[u8])>,
+        change: impl FnOnce(&mut LiveProject) -> Result<T>,
+    ) -> Result<T> {
+        self.ensure_not_tombstoned(project_id)?;
+        let current = self.live.get_mut(project_id).ok_or_else(|| {
+            HumfolioError::new(ErrorCode::InvalidTransition, "project not loaded")
+        })?;
+        if !current.project.saved && artifact.is_none() {
+            return change(current);
         }
-        let snap = lp.to_snapshot();
-        write_project_snapshot(&self.data_dir.project_db_path(project_id), &snap)?;
-        self.catalog.upsert_project(&snap.project)?;
-        Ok(())
+        let mut staged = current.clone();
+        let result = change(&mut staged)?;
+        let publish = || {
+            if let Some((path, bytes)) = artifact {
+                atomic_write_bytes(path, bytes, self.write_fault)
+                    .map_err(|e| HumfolioError::new(ErrorCode::ExportFailed, e.message))?;
+            }
+            Ok(())
+        };
+        if !staged.project.saved {
+            publish()?;
+            *current = staged;
+            return Ok(result);
+        }
+        let snapshot = staged.to_snapshot();
+        // Acquire the database lock and stage all records before replacing a file.
+        crate::store::write_snapshot_before_commit(
+            &self.data_dir.project_db_path(project_id),
+            &snapshot,
+            publish,
+        )?;
+        *current = staged;
+        // The project is already durable. A stale library entry must not turn a
+        // committed edit into a failed command that could be applied twice.
+        if let Err(err) = self.catalog.upsert_project(&snapshot.project) {
+            eprintln!("Could not refresh the saved project listing: {err}");
+        }
+        Ok(result)
     }
 
     pub(crate) fn ensure_not_tombstoned(&self, project_id: &str) -> Result<()> {
@@ -1461,6 +1614,36 @@ fn ensure_rev(actual: u64, expected: u64) -> Result<()> {
     } else {
         Err(HumfolioError::stale_rev(expected, actual))
     }
+}
+
+fn export_hash(
+    melody_id: &str,
+    arrangement_id: Option<&str>,
+    mode: PlaybackMode,
+    map_id: Option<&str>,
+    format: ExportFormat,
+    target_path: &Path,
+) -> String {
+    hash_json(&serde_json::json!({
+        "melodyId": melody_id,
+        "arrangementId": arrangement_id,
+        "mode": mode,
+        "mapId": map_id,
+        "format": format,
+        "targetPath": target_path,
+    }))
+}
+
+fn verify_clip_pcm(clip: &SourceClip, pcm: &[u8]) -> Result<()> {
+    clip.validate()?;
+    let expected = clip.frame_count * u64::from(clip.channels) * 4;
+    if pcm.len() as u64 != expected || format!("{:x}", Sha256::digest(pcm)) != clip.sha256 {
+        return Err(HumfolioError::new(
+            ErrorCode::StorageFull,
+            "Project audio is incomplete or damaged. Save aborted.",
+        ));
+    }
+    Ok(())
 }
 
 fn hash_json<T: Serialize>(v: &T) -> String {

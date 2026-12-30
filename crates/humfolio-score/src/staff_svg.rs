@@ -457,7 +457,7 @@ pub fn render_pitch_roll_selection(
 fn midi_to_diatonic_step(midi: u8, prefer_flats: bool) -> i32 {
     const SHARP_STEPS: [i32; 12] = [0, 0, 1, 1, 2, 3, 3, 4, 4, 5, 5, 6];
     const FLAT_STEPS: [i32; 12] = [0, 1, 1, 2, 2, 3, 4, 4, 5, 5, 6, 6];
-    let oct = (midi as i32) / 12;
+    let oct = i32::from(midi) / 12 - 1;
     let pc = (midi % 12) as usize;
     oct * 7
         + if prefer_flats {

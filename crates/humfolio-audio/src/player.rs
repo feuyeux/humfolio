@@ -5,18 +5,91 @@
 //! Architecture:
 //! - Background feeder thread resamples 48 kHz stereo buffers to the output device's native rate/channels
 //!   and fills the pre-allocated SPSC ring buffer.
-//! - The CPAL real-time callback executes ONLY `RtPlaybackNode::process_block` (zero allocs, zero locks).
+//! - The CPAL callback converts samples and advances the playhead only as the ring drains.
 
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
 use std::thread::{self, JoinHandle};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
 use cpal::{SampleFormat, Stream, StreamConfig};
 use humfolio_core::{ErrorCode, HumfolioError, Result, SAMPLE_RATE};
 
-use crate::{create_playback_ring, AudioCallbackMetrics, RtTelemetry};
+use crate::{create_playback_ring, AudioCallbackMetrics, RtPlaybackNode, RtTelemetry};
+
+/// The feeder and callback share an immutable rate conversion and loop definition.
+/// Underrun padding never advances the device frame index.
+#[derive(Clone, Copy)]
+struct Timeline {
+    start: u64,
+    end: u64,
+    loop_start: Option<u64>,
+    rate: u64,
+}
+
+impl Timeline {
+    fn source_frame(self, device_frame: u64) -> f64 {
+        let frame = self.start as f64 + device_frame as f64 * SAMPLE_RATE as f64 / self.rate as f64;
+        if frame < self.end as f64 {
+            frame
+        } else if let Some(lo) = self.loop_start {
+            lo as f64 + (frame - self.end as f64) % (self.end - lo) as f64
+        } else {
+            self.end as f64
+        }
+    }
+}
+
+struct OutputCallback {
+    node: RtPlaybackNode,
+    timeline: Timeline,
+    channels: usize,
+    scratch: Vec<f32>,
+    consumed: u64,
+    head: Arc<AtomicU64>,
+    playing: Arc<AtomicBool>,
+    drain_until: Option<Instant>,
+}
+
+impl OutputCallback {
+    fn render<T: Copy>(&mut self, out: &mut [T], latency: Duration, convert: impl Fn(f32) -> T) {
+        let now = Instant::now();
+        let frames = out.len() / self.channels;
+        if let Some(deadline) = self.drain_until {
+            out.fill(convert(0.0));
+            if now >= deadline {
+                self.playing.store(false, Ordering::Release);
+            }
+        } else {
+            let mut read = 0;
+            for chunk in out.chunks_mut(self.scratch.len()) {
+                let buf = &mut self.scratch[..chunk.len()];
+                read += self.node.read_samples(buf);
+                for (dst, sample) in chunk.iter_mut().zip(buf) {
+                    *dst = convert(*sample);
+                }
+            }
+            let delivered = read / self.channels;
+            self.consumed += delivered as u64;
+            let pos = self.timeline.source_frame(self.consumed);
+            self.head.store(pos.round() as u64, Ordering::Relaxed);
+            if pos >= self.timeline.end as f64 {
+                // The last callback still has to reach the DAC. Keep the stream open
+                // for its queued latency plus the non-silent portion of this block.
+                let tail = Duration::from_secs_f64(delivered as f64 / self.timeline.rate as f64);
+                self.drain_until = Some(now + latency + tail);
+            } else if delivered < frames {
+                self.node
+                    .telemetry
+                    .add_underrun((frames - delivered) as u64);
+            }
+        }
+        self.node
+            .telemetry
+            .record_block(now.elapsed().as_nanos() as u64, frames);
+    }
+}
 
 /// Active playback handle owning the CPAL stream and background feeder thread.
 #[expect(
@@ -31,7 +104,6 @@ pub struct AudioPlayer {
     stream_lost: Arc<AtomicBool>,
     playhead_frame_48k: Arc<AtomicU64>,
     telemetry: Arc<RtTelemetry>,
-    block_frames: usize,
     device_sr: u64,
 }
 
@@ -75,56 +147,54 @@ impl AudioPlayer {
 
         // Pre-allocate ~300 ms SPSC ring buffer outside the callback (`02 §5.2`)
         let cap_samples = ((dev_sr as usize * dev_ch) / 3).max(8192);
-        let (mut prod, mut rt_node) = create_playback_ring(cap_samples);
+        let (mut prod, rt_node) = create_playback_ring(cap_samples);
         let telemetry = Arc::clone(prod.telemetry());
 
         let stop_flag = Arc::new(AtomicBool::new(false));
         let playing = Arc::new(AtomicBool::new(true));
         let stream_lost = Arc::new(AtomicBool::new(false));
-        let playhead_frame_48k = Arc::new(AtomicU64::new(start_frame));
-
-        let feeder_stop = Arc::clone(&stop_flag);
-        let feeder_playing = Arc::clone(&playing);
-        let feeder_head = Arc::clone(&playhead_frame_48k);
-        let feeder_lost = Arc::clone(&stream_lost);
-
-        // Pre-fill ring before starting stream so initial callback sees zero underruns
         let src_frames = stereo_48k.len() / 2;
-        let ratio = SAMPLE_RATE as f64 / dev_sr as f64;
-        let mut cursor_f = (start_frame as f64).min(src_frames as f64);
+        let end = src_frames as u64;
+        let loop_range = loop_range
+            .map(|(lo, hi)| (lo, hi.min(end)))
+            .filter(|(lo, hi)| hi > lo);
+        let timeline = Timeline {
+            start: start_frame.min(end),
+            end: loop_range.map_or(end, |(_, hi)| hi),
+            loop_start: loop_range.map(|(lo, _)| lo),
+            rate: dev_sr,
+        };
+        let playhead_frame_48k = Arc::new(AtomicU64::new(timeline.source_frame(0).round() as u64));
+        let mut callback = OutputCallback {
+            node: rt_node,
+            timeline,
+            channels: dev_ch,
+            scratch: vec![0.0; 1024 * dev_ch],
+            consumed: 0,
+            head: Arc::clone(&playhead_frame_48k),
+            playing: Arc::clone(&playing),
+            drain_until: None,
+        };
+        let feeder_stop = Arc::clone(&stop_flag);
+        let feeder_lost = Arc::clone(&stream_lost);
+        let mut produced = 0;
 
         let feeder = thread::spawn(move || {
             let chunk_frames = 512usize;
             let mut staging = vec![0.0f32; chunk_frames * dev_ch];
             while !feeder_stop.load(Ordering::Relaxed) && !feeder_lost.load(Ordering::Relaxed) {
-                if !feeder_playing.load(Ordering::Relaxed) {
-                    thread::sleep(Duration::from_millis(8));
-                    continue;
-                }
                 if prod.vacant_len() < staging.len() {
                     thread::sleep(Duration::from_millis(3));
                     continue;
                 }
                 let mut produced_frames = 0usize;
                 for i in 0..chunk_frames {
-                    let (lo_f, hi_f) = match loop_range {
-                        Some((a, b)) if b > a => (a as f64, (b as f64).min(src_frames as f64)),
-                        _ => (0.0, src_frames as f64),
-                    };
-                    if cursor_f >= hi_f {
-                        if loop_range.is_some() && hi_f > lo_f {
-                            cursor_f = lo_f;
-                        } else {
-                            // End of track reached
-                            for s in &mut staging[i * dev_ch..] {
-                                *s = 0.0;
-                            }
-                            if i > 0 {
-                                let _ = prod.push_samples(&staging[..i * dev_ch]);
-                            }
-                            feeder_playing.store(false, Ordering::Relaxed);
-                            return;
+                    let cursor_f = timeline.source_frame(produced);
+                    if cursor_f >= timeline.end as f64 {
+                        if i > 0 {
+                            prod.push_samples(&staging[..i * dev_ch]);
                         }
+                        return;
                     }
                     let idx0 = (cursor_f.floor() as usize).min(src_frames.saturating_sub(1));
                     let idx1 = (idx0 + 1).min(src_frames.saturating_sub(1));
@@ -143,12 +213,11 @@ impl AudioPlayer {
                             0.0
                         };
                     }
-                    cursor_f += ratio;
+                    produced += 1;
                     produced_frames += 1;
                 }
                 if produced_frames > 0 {
                     let _ = prod.push_samples(&staging[..produced_frames * dev_ch]);
-                    feeder_head.store(cursor_f.round() as u64, Ordering::Relaxed);
                 }
             }
         });
@@ -161,56 +230,40 @@ impl AudioPlayer {
             err_lost.store(true, Ordering::Relaxed);
         };
 
+        let latency = |info: &cpal::OutputCallbackInfo| {
+            let stamp = info.timestamp();
+            stamp
+                .playback
+                .duration_since(&stamp.callback)
+                .unwrap_or_default()
+        };
         let stream = match sample_fmt {
             SampleFormat::F32 => device.build_output_stream(
                 &config,
-                move |data: &mut [f32], _| {
-                    let _ = rt_node.process_block(data);
+                move |data: &mut [f32], info| callback.render(data, latency(info), |s| s),
+                err_cb,
+                None,
+            ),
+            SampleFormat::I16 => device.build_output_stream(
+                &config,
+                move |data: &mut [i16], info| {
+                    callback.render(data, latency(info), |s| {
+                        (s.clamp(-1., 1.) * f32::from(i16::MAX)) as i16
+                    })
                 },
                 err_cb,
                 None,
             ),
-            SampleFormat::I16 => {
-                // Pre-allocated scratch avoids callback heap allocation (`02 §5.2`)
-                let mut scratch = vec![0.0f32; 8192];
-                device.build_output_stream(
-                    &config,
-                    move |data: &mut [i16], _| {
-                        let mut pos = 0;
-                        while pos < data.len() {
-                            let n = (data.len() - pos).min(scratch.len());
-                            let _ = rt_node.process_block(&mut scratch[..n]);
-                            for i in 0..n {
-                                data[pos + i] =
-                                    (scratch[i].clamp(-1.0, 1.0) * f32::from(i16::MAX)) as i16;
-                            }
-                            pos += n;
-                        }
-                    },
-                    err_cb,
-                    None,
-                )
-            }
-            SampleFormat::U16 => {
-                let mut scratch = vec![0.0f32; 8192];
-                device.build_output_stream(
-                    &config,
-                    move |data: &mut [u16], _| {
-                        let mut pos = 0;
-                        while pos < data.len() {
-                            let n = (data.len() - pos).min(scratch.len());
-                            let _ = rt_node.process_block(&mut scratch[..n]);
-                            for i in 0..n {
-                                let norm = (scratch[i].clamp(-1.0, 1.0) * 0.5 + 0.5) * 65535.0;
-                                data[pos + i] = norm as u16;
-                            }
-                            pos += n;
-                        }
-                    },
-                    err_cb,
-                    None,
-                )
-            }
+            SampleFormat::U16 => device.build_output_stream(
+                &config,
+                move |data: &mut [u16], info| {
+                    callback.render(data, latency(info), |s| {
+                        ((s.clamp(-1., 1.) * 0.5 + 0.5) * 65535.) as u16
+                    })
+                },
+                err_cb,
+                None,
+            ),
             other => {
                 stop_flag.store(true, Ordering::Relaxed);
                 return Err(HumfolioError::new(
@@ -240,7 +293,6 @@ impl AudioPlayer {
             stream_lost,
             playhead_frame_48k,
             telemetry,
-            block_frames: 256,
             device_sr: dev_sr,
         })
     }
@@ -277,7 +329,7 @@ impl AudioPlayer {
     }
 
     pub fn is_playing(&self) -> bool {
-        self.playing.load(Ordering::Relaxed) && !self.stream_lost.load(Ordering::Relaxed)
+        self.playing.load(Ordering::Acquire) && !self.stream_lost.load(Ordering::Relaxed)
     }
 
     pub fn is_stream_lost(&self) -> bool {
@@ -285,7 +337,7 @@ impl AudioPlayer {
     }
 
     pub fn metrics(&self) -> AudioCallbackMetrics {
-        self.telemetry.snapshot(self.block_frames, self.device_sr)
+        self.telemetry.snapshot(0, self.device_sr)
     }
 
     pub fn stop(mut self) {
@@ -305,5 +357,66 @@ impl AudioPlayer {
 impl Drop for AudioPlayer {
     fn drop(&mut self) {
         self.shutdown_internal();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn output_plays_the_final_transient_before_signalling_completion() {
+        let (mut producer, node) = create_playback_ring(32_000);
+        let mut callback = OutputCallback {
+            node,
+            timeline: Timeline {
+                start: 0,
+                end: 12_000,
+                loop_start: None,
+                rate: SAMPLE_RATE,
+            },
+            channels: 2,
+            scratch: vec![0.; 256],
+            consumed: 0,
+            head: Arc::new(AtomicU64::new(0)),
+            playing: Arc::new(AtomicBool::new(true)),
+            drain_until: None,
+        };
+        let mut audio = vec![0.; 24_000];
+        audio[23_999] = 0.75;
+        assert_eq!(producer.push_samples(&audio), audio.len());
+        drop(producer);
+        assert_eq!(callback.head.load(Ordering::Relaxed), 0);
+        let mut output = [0.; 512];
+        for n in 1..=46 {
+            callback.render(&mut output, Duration::ZERO, |s| s);
+            assert_eq!(callback.head.load(Ordering::Relaxed), n * 256);
+            assert!(callback.playing.load(Ordering::Acquire));
+            assert!(callback.drain_until.is_none());
+        }
+        callback.render(&mut output, Duration::from_secs(1), |s| s);
+        assert_eq!(output[447], 0.75);
+        assert_eq!(output[448], 0.);
+        assert_eq!(callback.head.load(Ordering::Relaxed), 12_000);
+        assert!(callback.playing.load(Ordering::Acquire));
+        let metrics = callback.node.telemetry.snapshot(0, SAMPLE_RATE);
+        assert_eq!(metrics.callbacks_executed, 47);
+        assert_eq!(metrics.playback_underruns, 0);
+        callback.drain_until = Some(Instant::now());
+        callback.render(&mut output, Duration::ZERO, |s| s);
+        assert!(!callback.playing.load(Ordering::Acquire));
+    }
+
+    #[test]
+    fn cursor_respects_source_offset_native_rate_and_loop_bounds() {
+        let timeline = Timeline {
+            start: 12_000,
+            end: 60_000,
+            loop_start: Some(36_000),
+            rate: 44_100,
+        };
+        assert_eq!(timeline.source_frame(22_050), 36_000.);
+        assert_eq!(timeline.source_frame(44_100), 36_000.);
+        assert_eq!(timeline.source_frame(55_125), 48_000.);
     }
 }

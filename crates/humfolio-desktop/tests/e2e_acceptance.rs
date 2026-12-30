@@ -318,7 +318,7 @@ fn extended_desktop_workflows_webview_guard_and_privacy_diagnostics() {
     // 4. Local single-bar re-arrange + pin + ForkDraft preserves locked v1
     let pid = app.load_builtin_demo().unwrap();
     let (v1, arr1) = app.lock_and_arrange(Style::LightPop, 10).unwrap();
-    app.toggle_pin_bar(4);
+    app.toggle_pin_bar(4).unwrap();
     let arr2 = app.rearrange_single_bar(5, 99).unwrap();
     assert_eq!(arr2.chords[3].chord, arr1.chords[3].chord);
     let forked = app.fork_draft_from_active().unwrap();
@@ -427,7 +427,7 @@ fn desktop_mixer_chord_swap_favorites_and_version_switching() {
     assert_eq!(bar1_events_before, bar1_events_after);
 
     // Pinned bar rejects chord swap
-    app.toggle_pin_bar(2);
+    app.toggle_pin_bar(2).unwrap();
     assert_eq!(
         app.swap_bar_chord(2).unwrap_err().code,
         ErrorCode::InvalidTransition
@@ -591,7 +591,7 @@ fn arrange_styles_density_lead_timbres_sf2_and_yin_sensitivity() {
     assert!(cnt(&pop_sparse) < cnt(&pop_full));
 
     // 3. Pinned bar regeneration freezes bar 2 events verbatim
-    app.toggle_pin_bar(2);
+    app.toggle_pin_bar(2).unwrap();
     let bar2_before: Vec<_> = pop_full
         .tracks
         .iter()
@@ -719,11 +719,11 @@ fn p1_async_jobs_pointer_interactions_tap_beat_and_locale_matrix() {
     assert!(finished.expect("async job timed out").is_ok());
     assert!(!app.has_active_job());
 
-    // 5. Re-lock and commit FollowVocal BeatMap via tap-beat anchors
+    // 5. Two bars of taps cannot validate the full ten-second selection.
     let (mel, _) = app.lock_and_arrange(Style::PianoBallad, 3).unwrap();
     let bm = app.commit_beat_map_from_taps(&[1000, 3000, 5000]).unwrap();
-    assert!(bm.is_reliable_for(mel.melody_id()));
-    assert_eq!(app.playback_mode, PlaybackMode::FollowVocal);
+    assert!(!bm.is_reliable_for(mel.melody_id()));
+    assert_eq!(app.playback_mode, PlaybackMode::SteadyTempo);
 
     // 6. 7 locales × 4 steps × 7 viewport widths (`320..=1280`) integrity matrix
     let widths = [320usize, 375, 480, 640, 768, 1024, 1280];
@@ -749,6 +749,35 @@ fn p1_async_jobs_pointer_interactions_tap_beat_and_locale_matrix() {
             assert!(svg.starts_with("<svg ") && svg.contains(r#"id="playhead""#));
             assert!(!svg.contains("NaN") && !svg.contains("inf"));
         }
+    }
+}
+
+#[test]
+fn follow_vocal_checks_taps_against_independent_onsets() {
+    let tmp = TempDir::new().unwrap();
+    let dd = DataDir::at(tmp.path().join("appdata")).unwrap();
+    let mut app = AppController::open(dd, vec!["en-US".into()]).unwrap();
+    app.load_builtin_demo().unwrap();
+    let (mel, _) = app.lock_and_arrange(Style::PianoBallad, 3).unwrap();
+    let auto = app.auto_align_beat_map_from_melody().unwrap();
+    assert!(auto.is_reliable_for(mel.melody_id()));
+    assert_eq!(auto.frame_at(mel.end_tick()), Some(840_000));
+    let taps = [1000, 3500, 6000, 8500, 11000, 13500, 16000, 18500];
+    let good = app.commit_beat_map_from_taps(&taps).unwrap();
+    assert_eq!(good.residual_p95_ms, Some(0.0));
+    assert_eq!(app.playback_mode, PlaybackMode::FollowVocal);
+
+    let mut drift = taps;
+    drift[2] += 500;
+    let bad = app.commit_beat_map_from_taps(&drift).unwrap();
+    assert!(bad.residual_p95_ms.is_some_and(|ms| ms > 100.0));
+    assert!(!bad.is_reliable_for(mel.melody_id()));
+    assert_eq!(app.playback_mode, PlaybackMode::SteadyTempo);
+    for invalid in [[1000, 999], [1000, 1000], [1000, u64::MAX]] {
+        assert_eq!(
+            app.commit_beat_map_from_taps(&invalid).unwrap_err().code,
+            ErrorCode::InvalidBeatMap
+        );
     }
 }
 
@@ -1051,7 +1080,7 @@ fn free_orchestration_timbres_direct_chords_and_distinct_variations() {
 
     // 5. Pinning all bars returns explicit error instead of silent no-op
     for b in 1..=(edited.chords.len() as u32) {
-        app.toggle_pin_bar(b);
+        app.toggle_pin_bar(b).unwrap();
     }
     assert_eq!(
         app.regenerate_arrangement(777).unwrap_err().code,
@@ -1076,4 +1105,81 @@ fn free_orchestration_timbres_direct_chords_and_distinct_variations() {
         .iter()
         .any(|s| s.role == TrackRole::Strings && s.timbre == TrackTimbre::PizzicatoStrings));
     assert!(restored_specs.iter().any(|s| s.role == TrackRole::Drums));
+}
+
+#[test]
+fn pin_changes_and_the_chosen_arrangement_survive_version_switch_and_restart() {
+    let tmp = TempDir::new().unwrap();
+    let dd = DataDir::at(tmp.path().join("data")).unwrap();
+    let mut app = AppController::open(dd.clone(), vec!["en".into()]).unwrap();
+    let id = app.load_builtin_demo().unwrap();
+    let (v1, original) = app.lock_and_arrange(Style::LightPop, 42).unwrap();
+    app.toggle_pin_bar(4).unwrap();
+    let pinned = app.rearrange_single_bar(5, 7).unwrap();
+    assert!(pinned.chords[3].fixed);
+    assert!(app.rearrange_single_bar(4, 1).is_err());
+    app.toggle_pin_bar(4).unwrap();
+    app.set_bar_chord(4, pinned.chords[3].chord).unwrap();
+    let changed = app.rearrange_single_bar(4, 11).unwrap();
+    assert!(!changed.chords[3].fixed);
+    assert!(!changed.fixed_bars.contains(&4));
+    app.select_arrangement(&original.arrangement_id).unwrap();
+    app.fork_draft_from_active().unwrap();
+    let (v2, second) = app.lock_and_arrange(Style::PianoBallad, 8).unwrap();
+    app.service_mut().save_project(&id, "Versions").unwrap();
+    drop(app);
+    let mut app = AppController::open(dd, vec!["en".into()]).unwrap();
+    let snap = app.open_saved_project(&id).unwrap();
+    let stored = snap
+        .arrangements
+        .iter()
+        .find(|a| a.arrangement_id == pinned.arrangement_id)
+        .unwrap();
+    assert!(!stored.chords[3].fixed);
+    assert!(!stored.fixed_bars.contains(&4));
+    for (mel, arr) in [(v1, original), (v2, second)] {
+        app.select_melody_version(mel.melody_id()).unwrap();
+        assert_eq!(
+            app.current_snapshot()
+                .unwrap()
+                .project
+                .active_arrangement_id
+                .as_ref(),
+            Some(&arr.arrangement_id)
+        );
+    }
+}
+
+#[test]
+fn correction_replaces_the_active_map_and_never_falls_back_to_older_timing() {
+    let tmp = TempDir::new().unwrap();
+    let dd = DataDir::at(tmp.path().join("data")).unwrap();
+    let mut app = AppController::open(dd.clone(), vec!["en".into()]).unwrap();
+    let id = app.load_builtin_demo().unwrap();
+    app.lock_and_arrange(Style::LightPop, 42).unwrap();
+    let first = app.auto_align_beat_map_from_melody().unwrap();
+    let taps = [1000, 3500, 6010, 8500, 11000, 13500, 16000, 18500];
+    let corrected = app.commit_beat_map_from_taps(&taps).unwrap();
+    assert_ne!(first.map_id, corrected.map_id);
+    app.service_mut().save_project(&id, "Corrections").unwrap();
+    drop(app);
+    let mut app = AppController::open(dd, vec!["en".into()]).unwrap();
+    app.open_saved_project(&id).unwrap();
+    assert_eq!(
+        app.current_snapshot().unwrap().active_beat_map(),
+        Some(&corrected)
+    );
+    let path = tmp.path().join("stale.wav");
+    app.playback_mode = PlaybackMode::FollowVocal;
+    let error = app
+        .export_artifact(ExportFormat::WavMix, &path, Some(&first))
+        .unwrap_err();
+    assert_eq!(error.code, ErrorCode::InvalidBeatMap);
+    assert!(!path.exists());
+    app.commit_beat_map_from_taps(&taps[..2]).unwrap();
+    assert!(app
+        .open_saved_project(&id)
+        .unwrap()
+        .active_beat_map()
+        .is_none());
 }

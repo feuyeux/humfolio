@@ -19,6 +19,7 @@ use humfolio_audio::{
     TransportClock, TransportState,
 };
 use humfolio_core::arrange::{generate_arrangement, ArrangeParams};
+use humfolio_core::quantize::{covers_follow_vocal, fit_vocal_anchors};
 use humfolio_core::{
     ArrangementTrack, BeatAnchor, BeatMap, Draft, ErrorCode, KeySignature, Melody, Meter,
     PlaybackMode, ScoreNote, Style, TrackEvent, TrackRole, SAMPLE_RATE,
@@ -292,6 +293,115 @@ fn t_s02_pure_backing_bus_isolation_and_all_muted_guard() {
     assert_eq!(err_mix.code, ErrorCode::InvalidBeatMap);
 }
 
+#[test]
+fn vocal_alignment_validates_independent_onsets_and_covers_the_instrumental_tail() {
+    let melody = sample_8bar_melody();
+    let mut notes = melody.notes()[..5].to_vec();
+    for (i, note) in notes.iter_mut().enumerate() {
+        let frame = 19_200 + i as u64 * 60_000;
+        note.source_frame_range = Some((frame, frame + 58_000));
+    }
+    let fit = |ns: &[ScoreNote]| fit_vocal_anchors(ns, Meter::FourFour, 0, 96);
+    let (anchors, residual) = fit(&notes);
+    assert_eq!(residual, Some(0.0));
+    assert_eq!(anchors[0].frame, 19_200);
+    assert_eq!(
+        anchors[3],
+        BeatAnchor {
+            tick: 4800,
+            frame: 317_200
+        }
+    );
+    assert_eq!(
+        anchors[4],
+        BeatAnchor {
+            tick: 5760,
+            frame: 377_200
+        }
+    );
+    assert!(fit(&notes[..2]).1.is_none());
+    notes[1].source_frame_range = Some((91_200, 137_200));
+    let (same_fit, drift) = fit(&notes);
+    assert_eq!(anchors, same_fit);
+    assert_eq!(drift, Some(250.0));
+    notes[1].source_frame_range = Some((1, 137_200));
+    assert!(fit(&notes).1.is_none());
+}
+
+#[test]
+fn follow_vocal_rejects_uncovered_endpoints_before_rendering() {
+    let melody = sample_8bar_melody();
+    let mut arr = generate_arrangement(
+        &melody,
+        &ArrangeParams {
+            arrangement_id: "coverage".into(),
+            style: Style::LightPop,
+            seed: 41,
+            fixed_bars: vec![],
+            target_bars: vec![],
+            parent: None,
+            created_at: 1,
+        },
+    )
+    .unwrap();
+    // A delayed vocal onset followed by absolute steady time would put
+    // the next event in the past. Reject this for every synchronized bus.
+    let map = |end_tick| {
+        BeatMap::new(
+            "alignment".into(),
+            "p1".into(),
+            melody.melody_id().into(),
+            vec![
+                BeatAnchor {
+                    tick: 0,
+                    frame: 19_200,
+                },
+                BeatAnchor {
+                    tick: end_tick,
+                    frame: end_tick * 62 + 24_000,
+                },
+            ],
+            Some(12.0),
+            1,
+        )
+        .unwrap()
+    };
+    let partial = map(1920);
+    for bus in [
+        MixBusMode::PureBacking,
+        MixBusMode::VocalMix,
+        MixBusMode::GuideAudition,
+    ] {
+        for incomplete in [None, Some(&partial)] {
+            let error = render_arrangement_offline(
+                &melody,
+                &arr,
+                PlaybackMode::FollowVocal,
+                bus,
+                incomplete,
+                None,
+                1,
+                None,
+                None,
+            )
+            .unwrap_err();
+            assert_eq!(error.code, ErrorCode::InvalidBeatMap);
+        }
+    }
+    let full = map(melody.end_tick());
+    assert!(covers_follow_vocal(&full, &melody, Some(&arr)));
+    arr.tracks[0].events.push(TrackEvent {
+        bar_index: 9,
+        onset_tick: melody.end_tick(),
+        duration_tick: 120,
+        pitch: 60,
+        velocity: 82,
+    });
+    assert!(!covers_follow_vocal(&full, &melody, Some(&arr)));
+    arr.tracks[0].muted = true;
+    assert!(covers_follow_vocal(&full, &melody, Some(&arr)));
+}
+
 /// T-P01 (automated callback & SPSC budget segment): 48 kHz / 256-frame callback P99 < 1.33 ms, 0 underruns,
 /// capture ring zero drop, pre-roll click isolation, and Normal vs A/B transport mutual exclusion.
 #[test]
@@ -307,16 +417,17 @@ fn t_p01_realtime_spsc_callback_budget_and_transport_clock() {
         assert_eq!(prod.push_samples(&chunk), block_samples);
     }
 
-    // Run 4,000 callbacks (~21.3 seconds of real-time 256-frame blocks) alongside background producer
+    // Each batch begins with 32 queued blocks and room for 32 more. Let both
+    // threads run concurrently, then rendezvous outside the timed callbacks.
+    // An unpaced reader can otherwise outrun the producer and leave it spinning
+    // on a full ring after the final read, blocking join forever.
+    let (done, ready) = std::sync::mpsc::sync_channel(0);
     let bg = thread::spawn(move || {
-        let mut pushed_blocks = 0usize;
-        while pushed_blocks < 4000 {
-            if prod.vacant_len() >= block_samples {
-                let _ = prod.push_samples(&chunk);
-                pushed_blocks += 1;
-            } else {
-                thread::yield_now();
+        for _ in 0..125 {
+            for _ in 0..32 {
+                assert_eq!(prod.push_samples(&chunk), block_samples);
             }
+            done.send(()).unwrap();
         }
         prod
     });
@@ -326,11 +437,16 @@ fn t_p01_realtime_spsc_callback_budget_and_transport_clock() {
     let mut cap_sink = Vec::new();
     let mut durations_ns = Vec::with_capacity(4000);
 
-    for _ in 0..4000 {
-        durations_ns.push(rt_play.process_block(&mut out_block));
-        let _ = rt_cap.push_captured_block(&cap_in);
-        cap_in[0] = -cap_in[0];
-        cap_cons.drain_into(&mut cap_sink);
+    for _ in 0..125 {
+        for _ in 0..32 {
+            durations_ns.push(rt_play.process_block(&mut out_block));
+            rt_cap.push_captured_block(&cap_in);
+            cap_in[0] = -cap_in[0];
+            cap_cons.drain_into(&mut cap_sink);
+        }
+        ready
+            .recv_timeout(std::time::Duration::from_secs(5))
+            .unwrap();
     }
     let prod = bg.join().unwrap();
 
