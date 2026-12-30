@@ -3,7 +3,7 @@
 mod common;
 use common::{sample_arrangement, sample_clip, sample_draft, sample_pcm};
 use humfolio_core::{EditOp, ExportFormat, ExportRecord, PlaybackMode, Result, Style};
-use humfolio_project::{ArrangeRequest, DataDir, ProjectService};
+use humfolio_project::{ArrangeRequest, DataDir, ProjectService, WriteFault};
 use std::fs;
 use tempfile::TempDir;
 
@@ -236,4 +236,123 @@ fn stale_export_never_touches_the_existing_file() {
         svc.query_job(&job.job_id).unwrap().state,
         humfolio_core::JobState::Failed
     );
+}
+
+#[test]
+fn failed_index_commit_preserves_existing_export_file() {
+    let tmp = TempDir::new().unwrap();
+    let (_dd, mut svc, id) = project_with_clip(&tmp).unwrap();
+    create_draft(&mut svc, &id).unwrap();
+    let (mel, rev) = svc.lock_melody("lock", &id, 3, "d1").unwrap();
+    let saved_rev = svc.save_project(&id, "Export Atomicity").unwrap();
+    assert_eq!(saved_rev, rev);
+
+    let export_dir = tmp.path().join("exports");
+    fs::create_dir_all(&export_dir).unwrap();
+    let path = export_dir.join("score.pdf");
+    fs::write(&path, b"previous-export").unwrap();
+
+    let job = svc
+        .submit_export(
+            "export",
+            &id,
+            saved_rev,
+            mel.melody_id(),
+            None,
+            PlaybackMode::SteadyTempo,
+            None,
+            ExportFormat::Pdf,
+            &path,
+        )
+        .unwrap();
+    let record = ExportRecord {
+        export_id: "e_commit_fail".into(),
+        project_id: id.clone(),
+        melody_id: mel.melody_id().into(),
+        arrangement_id: None,
+        mode: PlaybackMode::SteadyTempo,
+        map_id: None,
+        format: ExportFormat::Pdf,
+        output_path: path.to_string_lossy().into(),
+        created_at: 456,
+    };
+
+    svc.set_write_fault(WriteFault::SimulateIndexCommitFailure);
+    let err = svc
+        .complete_export_job(&job.job_id, record.clone(), b"new-export")
+        .unwrap_err();
+    assert_eq!(err.code, humfolio_core::ErrorCode::StorageFull);
+    assert_eq!(fs::read(&path).unwrap(), b"previous-export");
+
+    let entries: Vec<_> = fs::read_dir(&export_dir)
+        .unwrap()
+        .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
+        .collect();
+    assert_eq!(entries, vec!["score.pdf"]);
+
+    let live = svc.get_live_snapshot(&id).unwrap();
+    assert_eq!(live.project.rev, saved_rev);
+    assert!(live.exports.is_empty());
+
+    svc.set_write_fault(WriteFault::None);
+    let disk = svc.open_project(&id).unwrap();
+    assert_eq!(disk.project.rev, saved_rev);
+    assert!(disk.exports.is_empty());
+
+    let completed = svc
+        .complete_export_job(&job.job_id, record, b"new-export")
+        .unwrap();
+    assert_eq!(completed.rev, saved_rev + 1);
+    assert_eq!(fs::read(&path).unwrap(), b"new-export");
+}
+
+#[test]
+fn export_to_directory_target_keeps_index_clean_and_marks_job_failed() {
+    let tmp = TempDir::new().unwrap();
+    let (_dd, mut svc, id) = project_with_clip(&tmp).unwrap();
+    create_draft(&mut svc, &id).unwrap();
+    let (mel, rev) = svc.lock_melody("lock", &id, 3, "d1").unwrap();
+    let saved_rev = svc.save_project(&id, "Export Dir Failure").unwrap();
+    assert_eq!(saved_rev, rev);
+
+    let dir_target = tmp.path().join("cannot-replace-dir.pdf");
+    fs::create_dir(&dir_target).unwrap();
+
+    let job = svc
+        .submit_export(
+            "export-dir",
+            &id,
+            saved_rev,
+            mel.melody_id(),
+            None,
+            PlaybackMode::SteadyTempo,
+            None,
+            ExportFormat::Pdf,
+            &dir_target,
+        )
+        .unwrap();
+    let record = ExportRecord {
+        export_id: "e_dir_fail".into(),
+        project_id: id.clone(),
+        melody_id: mel.melody_id().into(),
+        arrangement_id: None,
+        mode: PlaybackMode::SteadyTempo,
+        map_id: None,
+        format: ExportFormat::Pdf,
+        output_path: dir_target.to_string_lossy().into(),
+        created_at: 789,
+    };
+
+    let err = svc
+        .complete_export_job(&job.job_id, record, b"new-export")
+        .unwrap_err();
+    assert_eq!(err.code, humfolio_core::ErrorCode::ExportFailed);
+    assert!(dir_target.is_dir());
+    assert_eq!(
+        svc.query_job(&job.job_id).unwrap().state,
+        humfolio_core::JobState::Failed
+    );
+    let disk = svc.open_project(&id).unwrap();
+    assert_eq!(disk.project.rev, saved_rev);
+    assert!(disk.exports.is_empty());
 }

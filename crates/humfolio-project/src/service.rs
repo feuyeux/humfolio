@@ -18,7 +18,7 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use uuid::Uuid;
 
-use crate::layout::{atomic_write_bytes, DataDir, SweepReport, WriteFault};
+use crate::layout::{atomic_write_bytes, DataDir, StagedWrite, SweepReport, WriteFault};
 use crate::store::{
     read_project_snapshot, write_project_snapshot, CatalogDb, IdempotencyEntry, ProjectSnapshot,
 };
@@ -1512,24 +1512,31 @@ impl ProjectService {
         }
         let mut staged = current.clone();
         let result = change(&mut staged)?;
-        let publish = || {
+        if !staged.project.saved {
             if let Some((path, bytes)) = artifact {
                 atomic_write_bytes(path, bytes, self.write_fault)
                     .map_err(|e| HumfolioError::new(ErrorCode::ExportFailed, e.message))?;
             }
-            Ok(())
-        };
-        if !staged.project.saved {
-            publish()?;
             *current = staged;
             return Ok(result);
         }
         let snapshot = staged.to_snapshot();
-        // Acquire the database lock and stage all records before replacing a file.
-        crate::store::write_snapshot_before_commit(
+        let write_fault = self.write_fault;
+        // Stage the artifact to a sibling temp file, commit the redb snapshot first,
+        // and only rename over the target once the index transaction is durable.
+        crate::store::write_snapshot_with_staged_artifact(
             &self.data_dir.project_db_path(project_id),
             &snapshot,
-            publish,
+            || current.to_snapshot(),
+            || {
+                artifact
+                    .map(|(path, bytes)| {
+                        StagedWrite::stage(path, bytes, write_fault)
+                            .map_err(|e| HumfolioError::new(ErrorCode::ExportFailed, e.message))
+                    })
+                    .transpose()
+            },
+            write_fault,
         )?;
         *current = staged;
         // The project is already durable. A stale library entry must not turn a

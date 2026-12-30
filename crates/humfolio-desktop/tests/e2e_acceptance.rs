@@ -1183,3 +1183,103 @@ fn correction_replaces_the_active_map_and_never_falls_back_to_older_timing() {
         .active_beat_map()
         .is_none());
 }
+
+#[test]
+fn failed_alignment_leaves_playback_mode_and_selected_beat_map_intact() {
+    use humfolio_core::TrackEvent;
+    use humfolio_project::{ArrangeRequest, WriteFault};
+
+    let tmp = TempDir::new().unwrap();
+    let dd = DataDir::at(tmp.path().join("data")).unwrap();
+    let mut app = AppController::open(dd, vec!["en".into()]).unwrap();
+    let id = app.load_builtin_demo().unwrap();
+    let (mel, mut arr) = app.lock_and_arrange(Style::LightPop, 42).unwrap();
+
+    // Extend the active arrangement one bar beyond the melody so an 8-tap alignment
+    // is reliable for the melody yet fails `covers_follow_vocal` for the arrangement.
+    let bar = mel.meter().bar_ticks();
+    arr.arrangement_id = "arr_tail".into();
+    arr.tracks[0].events.push(TrackEvent {
+        bar_index: 8,
+        pitch: 60,
+        onset_tick: 7 * bar,
+        duration_tick: bar,
+        velocity: 80,
+    });
+    let base_rev = app.current_snapshot().unwrap().project.rev;
+    let job = app
+        .service_mut()
+        .submit_arrange(
+            &id,
+            ArrangeRequest {
+                request_id: "req_tail_arr".into(),
+                base_rev,
+                melody_id: mel.melody_id().into(),
+                style: Style::LightPop,
+                seed: 43,
+                fixed_bars: vec![],
+                target_bars: vec![],
+                parent_arrangement_id: None,
+            },
+        )
+        .unwrap();
+    app.service_mut()
+        .complete_arrange_job(&job.job_id, arr, mel.notes())
+        .unwrap();
+
+    let full_taps = [1000, 3500, 6000, 8500, 11000, 13500, 16000, 18500, 21000];
+    let full = app.commit_beat_map_from_taps(&full_taps).unwrap();
+    assert_eq!(app.playback_mode, PlaybackMode::FollowVocal);
+    app.service_mut()
+        .save_project(&id, "FollowVocal Guard")
+        .unwrap();
+    let before = app.current_snapshot().unwrap();
+    assert_eq!(before.active_beat_map(), Some(&full));
+
+    // 1. Invalid taps must not downgrade playback_mode or mutate project state.
+    for invalid in [[1000, 1000], [2000, 1000]] {
+        assert_eq!(
+            app.commit_beat_map_from_taps(&invalid).unwrap_err().code,
+            ErrorCode::InvalidBeatMap
+        );
+        let after = app.current_snapshot().unwrap();
+        assert_eq!(app.playback_mode, PlaybackMode::FollowVocal);
+        assert_eq!(after.project.rev, before.project.rev);
+        assert_eq!(after.active_beat_map(), Some(&full));
+    }
+
+    // 2. Reliable map that does not cover the arrangement tail must be rejected
+    // before persistence, leaving rev and selected_beat_maps unchanged.
+    assert_eq!(
+        app.commit_beat_map_from_taps(&full_taps[..8])
+            .unwrap_err()
+            .code,
+        ErrorCode::InvalidBeatMap
+    );
+    let after_uncovered = app.current_snapshot().unwrap();
+    assert_eq!(app.playback_mode, PlaybackMode::FollowVocal);
+    assert_eq!(after_uncovered.project.rev, before.project.rev);
+    assert_eq!(
+        after_uncovered.project.selected_beat_maps,
+        before.project.selected_beat_maps
+    );
+    assert_eq!(after_uncovered.beat_maps.len(), before.beat_maps.len());
+    assert_eq!(after_uncovered.active_beat_map(), Some(&full));
+
+    // 3. Persistence failure inside `update_beat_map` must not downgrade playback_mode.
+    app.service_mut()
+        .set_write_fault(WriteFault::SimulateIndexCommitFailure);
+    assert_eq!(
+        app.commit_beat_map_from_taps(&full_taps).unwrap_err().code,
+        ErrorCode::StorageFull
+    );
+    app.service_mut().set_write_fault(WriteFault::None);
+    let after_io_err = app.current_snapshot().unwrap();
+    assert_eq!(app.playback_mode, PlaybackMode::FollowVocal);
+    assert_eq!(after_io_err.project.rev, before.project.rev);
+    assert_eq!(after_io_err.active_beat_map(), Some(&full));
+
+    let reopened = app.open_saved_project(&id).unwrap();
+    assert_eq!(reopened.project.rev, before.project.rev);
+    assert_eq!(reopened.active_beat_map(), Some(&full));
+}

@@ -11,6 +11,8 @@ use humfolio_core::{
 use redb::{Database, ReadableTable, TableDefinition};
 use serde::{de::DeserializeOwned, Deserialize, Serialize};
 
+use crate::layout::{StagedWrite, WriteFault};
+
 const CATALOG_PROJECTS: TableDefinition<&str, &str> = TableDefinition::new("catalog_projects");
 const CATALOG_TOMBSTONES: TableDefinition<&str, u64> = TableDefinition::new("catalog_tombstones");
 
@@ -144,37 +146,107 @@ impl CatalogDb {
 
 /// Commit a full `ProjectSnapshot` atomically into `<project_id>/index.redb` (`I-07`).
 pub fn write_project_snapshot(db_path: &Path, snap: &ProjectSnapshot) -> Result<()> {
-    write_snapshot_before_commit(db_path, snap, || Ok(()))
+    write_snapshot_with_staged_artifact(
+        db_path,
+        snap,
+        || snap.clone(),
+        || Ok(None),
+        WriteFault::None,
+    )
 }
 
-pub(crate) fn write_snapshot_before_commit(
+pub(crate) fn write_snapshot_with_staged_artifact(
     db_path: &Path,
     snap: &ProjectSnapshot,
-    publish: impl FnOnce() -> Result<()>,
+    rollback_snap: impl FnOnce() -> ProjectSnapshot,
+    stage: impl FnOnce() -> Result<Option<StagedWrite>>,
+    fault: WriteFault,
+) -> Result<()> {
+    write_snapshot_two_phase(
+        db_path,
+        snap,
+        rollback_snap,
+        stage,
+        |artifact| {
+            artifact
+                .commit()
+                .map_err(|e| HumfolioError::new(ErrorCode::ExportFailed, e.message))
+        },
+        StagedWrite::abort,
+        fault,
+    )
+}
+
+fn write_snapshot_two_phase<A>(
+    db_path: &Path,
+    snap: &ProjectSnapshot,
+    rollback_snap: impl FnOnce() -> ProjectSnapshot,
+    stage: impl FnOnce() -> Result<Option<A>>,
+    publish: impl FnOnce(A) -> Result<()>,
+    abort: impl FnOnce(A) -> String,
+    fault: WriteFault,
 ) -> Result<()> {
     let db = Database::create(db_path).map_err(map_redb_err)?;
     let tx = db.begin_write().map_err(map_redb_err)?;
-    {
-        let mut meta = tx.open_table(PROJECT_META).map_err(map_redb_err)?;
-        meta.insert(
-            "project",
-            serde_json::to_string(&snap.project)
-                .map_err(map_serde_err)?
-                .as_str(),
-        )
-        .map_err(map_redb_err)?;
-
-        replace_table(&tx, CLIPS, &snap.clips, |x| &x.clip_id)?;
-        replace_table(&tx, DRAFTS, &snap.drafts, |x| &x.draft_id)?;
-        replace_table(&tx, MELODIES, &snap.melodies, |x| x.melody_id())?;
-        replace_table(&tx, BEATMAPS, &snap.beat_maps, |x| &x.map_id)?;
-        replace_table(&tx, ARRANGEMENTS, &snap.arrangements, |x| &x.arrangement_id)?;
-        replace_table(&tx, EXPORTS, &snap.exports, |x| &x.export_id)?;
-        replace_table(&tx, JOBS, &snap.jobs, |x| &x.job_id)?;
-        replace_table(&tx, IDEMPOTENCY, &snap.idempotency, |x| &x.request_id)?;
+    populate_snapshot_tables(&tx, snap)?;
+    let staged = stage()?;
+    let commit_result = if fault == WriteFault::SimulateIndexCommitFailure {
+        drop(tx);
+        Err(HumfolioError::new(
+            ErrorCode::StorageFull,
+            "simulated redb index commit failure",
+        ))
+    } else {
+        tx.commit().map_err(map_redb_err)
+    };
+    if let Err(err) = commit_result {
+        let cleanup = staged.map_or_else(String::new, abort);
+        return Err(HumfolioError::new(
+            err.code,
+            format!("{}{cleanup}", err.message),
+        ));
     }
-    publish()?;
+    if let Some(artifact) = staged {
+        if let Err(err) = publish(artifact) {
+            let previous = rollback_snap();
+            let rollback_note = match write_snapshot_to_db(&db, &previous) {
+                Ok(()) => String::new(),
+                Err(rb_err) => format!("; index rollback failed: {rb_err}"),
+            };
+            return Err(HumfolioError::new(
+                err.code,
+                format!("{}{rollback_note}", err.message),
+            ));
+        }
+    }
+    Ok(())
+}
+
+fn write_snapshot_to_db(db: &Database, snap: &ProjectSnapshot) -> Result<()> {
+    let tx = db.begin_write().map_err(map_redb_err)?;
+    populate_snapshot_tables(&tx, snap)?;
     tx.commit().map_err(map_redb_err)?;
+    Ok(())
+}
+
+fn populate_snapshot_tables(tx: &redb::WriteTransaction, snap: &ProjectSnapshot) -> Result<()> {
+    let mut meta = tx.open_table(PROJECT_META).map_err(map_redb_err)?;
+    meta.insert(
+        "project",
+        serde_json::to_string(&snap.project)
+            .map_err(map_serde_err)?
+            .as_str(),
+    )
+    .map_err(map_redb_err)?;
+
+    replace_table(tx, CLIPS, &snap.clips, |x| &x.clip_id)?;
+    replace_table(tx, DRAFTS, &snap.drafts, |x| &x.draft_id)?;
+    replace_table(tx, MELODIES, &snap.melodies, |x| x.melody_id())?;
+    replace_table(tx, BEATMAPS, &snap.beat_maps, |x| &x.map_id)?;
+    replace_table(tx, ARRANGEMENTS, &snap.arrangements, |x| &x.arrangement_id)?;
+    replace_table(tx, EXPORTS, &snap.exports, |x| &x.export_id)?;
+    replace_table(tx, JOBS, &snap.jobs, |x| &x.job_id)?;
+    replace_table(tx, IDEMPOTENCY, &snap.idempotency, |x| &x.request_id)?;
     Ok(())
 }
 
@@ -252,4 +324,122 @@ fn map_serde_err(e: impl std::fmt::Display) -> HumfolioError {
         ErrorCode::StorageFull,
         format!("index serialization error: {e}"),
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use std::fs;
+
+    use humfolio_core::{ErrorCode, HumfolioError, Project, ProjectStatus};
+    use tempfile::TempDir;
+
+    use super::{
+        read_project_snapshot, write_project_snapshot, write_snapshot_two_phase,
+        write_snapshot_with_staged_artifact, ProjectSnapshot,
+    };
+    use crate::layout::{StagedWrite, WriteFault};
+
+    fn empty_snapshot(rev: u64, title: &str) -> ProjectSnapshot {
+        ProjectSnapshot {
+            project: Project {
+                project_id: "p1".into(),
+                title: title.into(),
+                status: ProjectStatus::Locked,
+                rev,
+                saved: true,
+                active_clip_id: None,
+                active_draft_id: None,
+                active_melody_id: None,
+                active_arrangement_id: None,
+                selected_arrangements: Default::default(),
+                selected_beat_maps: Default::default(),
+                created_at: 1,
+                updated_at: rev,
+            },
+            clips: Vec::new(),
+            drafts: Vec::new(),
+            melodies: Vec::new(),
+            beat_maps: Vec::new(),
+            arrangements: Vec::new(),
+            exports: Vec::new(),
+            jobs: Vec::new(),
+            idempotency: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn commit_failure_leaves_existing_target_intact_and_cleans_temp() {
+        let tmp = TempDir::new().unwrap();
+        let db_path = tmp.path().join("index.redb");
+        let export_dir = tmp.path().join("exports");
+        fs::create_dir_all(&export_dir).unwrap();
+        let target = export_dir.join("song.wav");
+        fs::write(&target, b"old-content").unwrap();
+
+        let prev = empty_snapshot(1, "v1");
+        let next = empty_snapshot(2, "v2");
+        write_project_snapshot(&db_path, &prev).unwrap();
+
+        let err = write_snapshot_with_staged_artifact(
+            &db_path,
+            &next,
+            || prev.clone(),
+            || {
+                Ok(Some(StagedWrite::stage(
+                    &target,
+                    b"new-content",
+                    WriteFault::None,
+                )?))
+            },
+            WriteFault::SimulateIndexCommitFailure,
+        )
+        .unwrap_err();
+        assert_eq!(err.code, ErrorCode::StorageFull);
+        assert_eq!(fs::read(&target).unwrap(), b"old-content");
+        assert_eq!(read_project_snapshot(&db_path).unwrap().project.rev, 1);
+
+        let entries: Vec<_> = fs::read_dir(&export_dir)
+            .unwrap()
+            .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(entries, vec!["song.wav"]);
+    }
+
+    #[test]
+    fn post_commit_publish_failure_rolls_back_index_and_keeps_target() {
+        let tmp = TempDir::new().unwrap();
+        let db_path = tmp.path().join("index.redb");
+        let target = tmp.path().join("song.wav");
+        fs::write(&target, b"old-content").unwrap();
+
+        let prev = empty_snapshot(1, "v1");
+        let next = empty_snapshot(2, "v2");
+        write_project_snapshot(&db_path, &prev).unwrap();
+
+        let err = write_snapshot_two_phase(
+            &db_path,
+            &next,
+            || prev.clone(),
+            || {
+                Ok(Some(StagedWrite::stage(
+                    &target,
+                    b"new-content",
+                    WriteFault::None,
+                )?))
+            },
+            |artifact| {
+                let _cleanup = artifact.abort();
+                Err(HumfolioError::new(
+                    ErrorCode::ExportFailed,
+                    "simulated rename failure after commit",
+                ))
+            },
+            StagedWrite::abort,
+            WriteFault::None,
+        )
+        .unwrap_err();
+        assert_eq!(err.code, ErrorCode::ExportFailed);
+        assert_eq!(fs::read(&target).unwrap(), b"old-content");
+        assert_eq!(read_project_snapshot(&db_path).unwrap().project.rev, 1);
+    }
 }

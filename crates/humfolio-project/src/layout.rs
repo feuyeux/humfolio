@@ -19,6 +19,8 @@ pub enum WriteFault {
     SimulateDiskFull,
     /// Simulate crash after writing `.tmp` but before atomic rename.
     SimulateCrashBeforeRename,
+    /// Simulate an I/O error when committing the `redb` project index transaction.
+    SimulateIndexCommitFailure,
 }
 
 /// Canonical OS `<data_dir>` layout (`02 §1.2 D1 / §8.1`).
@@ -191,99 +193,147 @@ fn sweep_tmps_in_tree(dir: &Path, removed: &mut usize) {
     }
 }
 
+/// Staged same-volume atomic write: temp file is written, fsynced, and size-verified
+/// before rename so callers can commit metadata (e.g. `redb`) prior to publishing.
+#[derive(Debug)]
+pub(crate) struct StagedWrite {
+    tmp_path: PathBuf,
+    target: PathBuf,
+    armed: bool,
+}
+
+impl StagedWrite {
+    pub(crate) fn stage(target: &Path, bytes: &[u8], fault: WriteFault) -> Result<Self> {
+        let parent = target.parent().ok_or_else(|| {
+            HumfolioError::new(
+                ErrorCode::StorageFull,
+                "target path has no parent directory",
+            )
+        })?;
+        fs::create_dir_all(parent).map_err(|e| {
+            HumfolioError::new(
+                ErrorCode::StorageFull,
+                format!("cannot create parent dir {}: {e}", parent.display()),
+            )
+        })?;
+        if fs::symlink_metadata(target).is_ok_and(|meta| meta.is_dir()) {
+            return Err(HumfolioError::new(
+                ErrorCode::StorageFull,
+                format!("cannot replace directory {}", target.display()),
+            ));
+        }
+        let file_name = target
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("artifact");
+        let tmp_path = parent.join(format!(".{file_name}.tmp.{}", Uuid::new_v4().simple()));
+
+        let mut file: File = OpenOptions::new()
+            .create_new(true)
+            .write(true)
+            .open(&tmp_path)
+            .map_err(|e| {
+                HumfolioError::new(
+                    ErrorCode::StorageFull,
+                    format!("cannot create temp file {}: {e}", tmp_path.display()),
+                )
+            })?;
+
+        if fault == WriteFault::SimulateDiskFull {
+            let partial_len = bytes.len() / 2;
+            let partial_result = file
+                .write_all(&bytes[..partial_len])
+                .and_then(|_| file.flush());
+            drop(file);
+            if let Err(error) = partial_result {
+                return Err(HumfolioError::new(
+                    ErrorCode::StorageFull,
+                    format!("simulated disk full could not write partial temp file: {error}"),
+                ));
+            }
+            // Simulate interrupted write leaving partial orphan `.tmp` on disk; target remains untouched.
+            return Err(HumfolioError::new(
+                ErrorCode::StorageFull,
+                "simulated disk full during atomic temp write",
+            ));
+        }
+
+        if let Err(e) = file.write_all(bytes).and_then(|_| file.sync_all()) {
+            drop(file);
+            let cleanup = cleanup_temp_file(&tmp_path);
+            return Err(HumfolioError::new(
+                ErrorCode::StorageFull,
+                format!(
+                    "write/fsync failed for {}: {e}{cleanup}",
+                    tmp_path.display()
+                ),
+            ));
+        }
+        drop(file);
+
+        let meta_len = fs::metadata(&tmp_path).map(|m| m.len()).unwrap_or(0);
+        if meta_len != bytes.len() as u64 {
+            let cleanup = cleanup_temp_file(&tmp_path);
+            return Err(HumfolioError::new(
+                ErrorCode::StorageFull,
+                format!(
+                    "written length mismatch: expected {}, got {meta_len}{cleanup}",
+                    bytes.len()
+                ),
+            ));
+        }
+
+        if fault == WriteFault::SimulateCrashBeforeRename {
+            return Err(HumfolioError::new(
+                ErrorCode::StorageFull,
+                "simulated power loss before atomic rename",
+            ));
+        }
+
+        Ok(Self {
+            tmp_path,
+            target: target.to_path_buf(),
+            armed: true,
+        })
+    }
+
+    pub(crate) fn commit(mut self) -> Result<()> {
+        self.armed = false;
+        fs::rename(&self.tmp_path, &self.target).map_err(|e| {
+            let cleanup = cleanup_temp_file(&self.tmp_path);
+            HumfolioError::new(
+                ErrorCode::StorageFull,
+                format!(
+                    "atomic rename failed to {}: {e}{cleanup}",
+                    self.target.display()
+                ),
+            )
+        })
+    }
+
+    pub(crate) fn abort(mut self) -> String {
+        self.armed = false;
+        cleanup_temp_file(&self.tmp_path)
+    }
+}
+
+impl Drop for StagedWrite {
+    fn drop(&mut self) {
+        if self.armed {
+            let cleanup = cleanup_temp_file(&self.tmp_path);
+            if !cleanup.is_empty() {
+                eprintln!("staged write cleanup notice{cleanup}");
+            }
+        }
+    }
+}
+
 /// Same-volume atomic write: write sibling `.tmp` -> `sync_all()` -> verify length -> `rename` (`I-07`).
 ///
 /// On `SimulateDiskFull`, writes a partial `.tmp` and returns `STORAGE_FULL` without touching `target`.
 /// On `SimulateCrashBeforeRename`, leaves `.tmp` intact and returns `STORAGE_FULL` so startup sweep can be tested.
 pub fn atomic_write_bytes(target: &Path, bytes: &[u8], fault: WriteFault) -> Result<()> {
-    let parent = target.parent().ok_or_else(|| {
-        HumfolioError::new(
-            ErrorCode::StorageFull,
-            "target path has no parent directory",
-        )
-    })?;
-    fs::create_dir_all(parent).map_err(|e| {
-        HumfolioError::new(
-            ErrorCode::StorageFull,
-            format!("cannot create parent dir {}: {e}", parent.display()),
-        )
-    })?;
-    let file_name = target
-        .file_name()
-        .and_then(|n| n.to_str())
-        .unwrap_or("artifact");
-    let tmp_path = parent.join(format!(".{file_name}.tmp.{}", Uuid::new_v4().simple()));
-
-    let mut file: File = OpenOptions::new()
-        .create_new(true)
-        .write(true)
-        .open(&tmp_path)
-        .map_err(|e| {
-            HumfolioError::new(
-                ErrorCode::StorageFull,
-                format!("cannot create temp file {}: {e}", tmp_path.display()),
-            )
-        })?;
-
-    if fault == WriteFault::SimulateDiskFull {
-        let partial_len = bytes.len() / 2;
-        let partial_result = file
-            .write_all(&bytes[..partial_len])
-            .and_then(|_| file.flush());
-        drop(file);
-        if let Err(error) = partial_result {
-            return Err(HumfolioError::new(
-                ErrorCode::StorageFull,
-                format!("simulated disk full could not write partial temp file: {error}"),
-            ));
-        }
-        // Simulate interrupted write leaving partial orphan `.tmp` on disk; target remains untouched.
-        return Err(HumfolioError::new(
-            ErrorCode::StorageFull,
-            "simulated disk full during atomic temp write",
-        ));
-    }
-
-    if let Err(e) = file.write_all(bytes).and_then(|_| file.sync_all()) {
-        drop(file);
-        let cleanup = cleanup_temp_file(&tmp_path);
-        return Err(HumfolioError::new(
-            ErrorCode::StorageFull,
-            format!(
-                "write/fsync failed for {}: {e}{cleanup}",
-                tmp_path.display()
-            ),
-        ));
-    }
-    drop(file);
-
-    let meta_len = fs::metadata(&tmp_path).map(|m| m.len()).unwrap_or(0);
-    if meta_len != bytes.len() as u64 {
-        let cleanup = cleanup_temp_file(&tmp_path);
-        return Err(HumfolioError::new(
-            ErrorCode::StorageFull,
-            format!(
-                "written length mismatch: expected {}, got {meta_len}{cleanup}",
-                bytes.len()
-            ),
-        ));
-    }
-
-    if fault == WriteFault::SimulateCrashBeforeRename {
-        return Err(HumfolioError::new(
-            ErrorCode::StorageFull,
-            "simulated power loss before atomic rename",
-        ));
-    }
-
-    fs::rename(&tmp_path, target).map_err(|e| {
-        let cleanup = cleanup_temp_file(&tmp_path);
-        HumfolioError::new(
-            ErrorCode::StorageFull,
-            format!("atomic rename failed to {}: {e}{cleanup}", target.display()),
-        )
-    })?;
-    Ok(())
+    StagedWrite::stage(target, bytes, fault)?.commit()
 }
 
 /// Best-effort removal of a temporary write artifact; any failure is folded into the

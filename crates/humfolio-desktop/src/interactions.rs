@@ -318,8 +318,6 @@ impl AppController {
     }
 
     fn align_vocal(&mut self, taps: Option<&[u64]>) -> Result<BeatMap> {
-        self.stop_audio();
-        self.playback_mode = PlaybackMode::SteadyTempo;
         let snap = self.current_snapshot()?;
         let mel = snap
             .melodies
@@ -330,6 +328,25 @@ impl AppController {
             Some(times) => fit_tapped_anchors(mel, times)?,
             None => fit_vocal_anchors(mel.notes(), mel.meter(), mel.pickup_ticks(), mel.bpm()),
         };
+        let candidate = BeatMap::new(
+            String::new(),
+            snap.project.project_id.clone(),
+            mel.melody_id().to_string(),
+            anchors.clone(),
+            residual,
+            0,
+        )?;
+        let arrangement = snap
+            .arrangements
+            .iter()
+            .find(|a| Some(&a.arrangement_id) == snap.project.active_arrangement_id.as_ref());
+        let covers = covers_follow_vocal(&candidate, mel, arrangement);
+        if !covers && candidate.is_reliable_for(mel.melody_id()) {
+            return Err(HumfolioError::new(
+                ErrorCode::InvalidBeatMap,
+                "Alignment does not cover the arrangement. Use steady tempo.",
+            ));
+        }
         let (saved, _) = self.service.update_beat_map(
             &new_req(),
             &snap.project.project_id,
@@ -338,18 +355,12 @@ impl AppController {
             anchors,
             residual,
         )?;
-        let arrangement = snap
-            .arrangements
-            .iter()
-            .find(|a| Some(&a.arrangement_id) == snap.project.active_arrangement_id.as_ref());
-        if covers_follow_vocal(&saved, mel, arrangement) {
-            self.playback_mode = PlaybackMode::FollowVocal;
-        } else if saved.is_reliable_for(mel.melody_id()) {
-            return Err(HumfolioError::new(
-                ErrorCode::InvalidBeatMap,
-                "Alignment does not cover the arrangement. Use steady tempo.",
-            ));
-        }
+        self.stop_audio();
+        self.playback_mode = if covers {
+            PlaybackMode::FollowVocal
+        } else {
+            PlaybackMode::SteadyTempo
+        };
         Ok(saved)
     }
 }

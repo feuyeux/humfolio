@@ -41,6 +41,7 @@ pub fn render_modals(
     let mut target_key_idx = use_signal(|| 0usize);
     let mut overlap_err = use_signal(|| Option::<String>::None);
     let mut tap_beats_ms = use_signal(Vec::<u64>::new);
+    let mut tap_beat_err = use_signal(|| Option::<String>::None);
 
     rsx! {
         // Non-blocking background JobDialog
@@ -169,23 +170,24 @@ pub fn render_modals(
                 let is_zh = ui.cat.locale == Locale::Zh;
                 let tap_count = tap_beats_ms.read().len();
                 let mut finish_alignment = move |result: humfolio_core::Result<humfolio_core::BeatMap>| {
-                    tap_beats_ms.write().clear();
-                    show_tap_beat.set(false);
-                    let message = match result {
-                        Err(error) => error.to_string(),
-                        Ok(map) => match (map.quality, map.residual_p95_ms, is_zh) {
-                            (humfolio_core::BeatMapQuality::Reliable, Some(ms), true) =>
-                                format!("已对齐原声（P95 偏差 {ms:.0} ms），已切至「跟随原唱」。"),
-                            (humfolio_core::BeatMapQuality::Reliable, Some(ms), false) =>
-                                format!("Follow Vocal enabled (P95 error {ms:.0} ms)."),
-                            (_, Some(ms), true) =>
-                                format!("偏差过大（P95 偏差 {ms:.0} ms），已切至按谱匀速。请重新点拍。"),
-                            (_, Some(ms), false) =>
-                                format!("Timing error is too high (P95 {ms:.0} ms). Using steady tempo. Tap again to realign."),
-                            (_, None, true) => "起音不足或点拍未覆盖整曲，已切至按谱匀速。".into(),
-                            (_, None, false) => "Not enough vocal onsets or taps to verify the entire song. Using steady tempo.".into(),
-                        }
+                    let mut dialog_open = *show_tap_beat.read();
+                    let mut dialog_err = tap_beat_err.read().clone();
+                    let message = {
+                        let mut taps = tap_beats_ms.write();
+                        apply_alignment_result(
+                            result,
+                            active_locale,
+                            TapBeatDialogState {
+                                taps_ms: &mut taps,
+                                open: &mut dialog_open,
+                                error: &mut dialog_err,
+                            },
+                        )
                     };
+                    if !dialog_open {
+                        show_tap_beat.set(false);
+                    }
+                    tap_beat_err.set(dialog_err);
                     status_msg.set(message);
                 };
                 rsx! {
@@ -201,6 +203,9 @@ pub fn render_modals(
                                     "Auto-align from vocal onsets, or tap the first beat of each bar and once more at the end of the last bar."
                                 }
                             }
+                            if let Some(ref err) = *tap_beat_err.read() {
+                                div { class: "warn-bar", role: "alert", "{err}" }
+                            }
                             div { class: "controls",
                                 button {
                                     class: "primary",
@@ -213,6 +218,7 @@ pub fn render_modals(
                                 button {
                                     onclick: move |_| {
                                         let now = now_millis();
+                                        tap_beat_err.set(None);
                                         tap_beats_ms.write().push(now);
                                     },
                                     if is_zh { "手动点拍 ({tap_count})" } else { "Tap Downbeat ({tap_count})" }
@@ -228,6 +234,7 @@ pub fn render_modals(
                                 button {
                                     onclick: move |_| {
                                         tap_beats_ms.write().clear();
+                                        tap_beat_err.set(None);
                                         show_tap_beat.set(false);
                                     },
                                     if is_zh { "关闭" } else {"Close"}
@@ -368,4 +375,114 @@ fn now_millis() -> u64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map_or(0, |d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX))
+}
+
+struct TapBeatDialogState<'a> {
+    taps_ms: &'a mut Vec<u64>,
+    open: &'a mut bool,
+    error: &'a mut Option<String>,
+}
+
+fn apply_alignment_result(
+    result: humfolio_core::Result<humfolio_core::BeatMap>,
+    locale: Locale,
+    state: TapBeatDialogState<'_>,
+) -> String {
+    let is_zh = locale == Locale::Zh;
+    match result {
+        Err(error) => {
+            let message = error.to_string();
+            *state.error = Some(message.clone());
+            message
+        }
+        Ok(map) => {
+            state.taps_ms.clear();
+            *state.error = None;
+            *state.open = false;
+            match (map.quality, map.residual_p95_ms, is_zh) {
+                (humfolio_core::BeatMapQuality::Reliable, Some(ms), true) => {
+                    format!("已对齐原声（P95 偏差 {ms:.0} ms），已切至「跟随原唱」。")
+                }
+                (humfolio_core::BeatMapQuality::Reliable, Some(ms), false) => {
+                    format!("Follow Vocal enabled (P95 error {ms:.0} ms).")
+                }
+                (_, Some(ms), true) => {
+                    format!("偏差过大（P95 偏差 {ms:.0} ms），已切至按谱匀速。请重新点拍。")
+                }
+                (_, Some(ms), false) => format!(
+                    "Timing error is too high (P95 {ms:.0} ms). Using steady tempo. Tap again to realign."
+                ),
+                (_, None, true) => "起音不足或点拍未覆盖整曲，已切至按谱匀速。".into(),
+                (_, None, false) => {
+                    "Not enough vocal onsets or taps to verify the entire song. Using steady tempo."
+                        .into()
+                }
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use humfolio_core::{BeatAnchor, BeatMap, ErrorCode, HumfolioError, Locale};
+
+    use super::{apply_alignment_result, TapBeatDialogState};
+
+    #[test]
+    fn failed_alignment_keeps_taps_and_modal_open() {
+        let mut taps = vec![1000, 3500, 6000];
+        let mut open = true;
+        let mut error = None;
+        let msg = apply_alignment_result(
+            Err(HumfolioError::new(
+                ErrorCode::InvalidBeatMap,
+                "Alignment does not cover the arrangement. Use steady tempo.",
+            )),
+            Locale::En,
+            TapBeatDialogState {
+                taps_ms: &mut taps,
+                open: &mut open,
+                error: &mut error,
+            },
+        );
+        assert!(open);
+        assert_eq!(taps, vec![1000, 3500, 6000]);
+        assert_eq!(error.as_deref(), Some(msg.as_str()));
+        assert!(msg.contains("Alignment does not cover"));
+    }
+
+    #[test]
+    fn successful_alignment_clears_taps_and_closes_modal() {
+        let mut taps = vec![1000, 3500, 6000];
+        let mut open = true;
+        let mut error = Some("previous error".into());
+        let map = BeatMap::new(
+            "bm1".into(),
+            "p1".into(),
+            "m1".into(),
+            vec![
+                BeatAnchor { tick: 0, frame: 0 },
+                BeatAnchor {
+                    tick: 1920,
+                    frame: 120_000,
+                },
+            ],
+            Some(12.0),
+            1,
+        )
+        .unwrap();
+        let msg = apply_alignment_result(
+            Ok(map),
+            Locale::En,
+            TapBeatDialogState {
+                taps_ms: &mut taps,
+                open: &mut open,
+                error: &mut error,
+            },
+        );
+        assert!(!open);
+        assert!(taps.is_empty());
+        assert!(error.is_none());
+        assert!(msg.contains("Follow Vocal enabled"));
+    }
 }
