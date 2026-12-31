@@ -18,14 +18,14 @@ mod views;
 use dioxus::desktop::tao::window::Icon;
 use dioxus::desktop::{icon_from_memory, Config, WindowBuilder};
 use dioxus::prelude::*;
-use humfolio_core::{EditOp, Locale, BRAND_NAME};
+use humfolio_core::{EditOp, KeySignature, Locale, Meter, BRAND_NAME};
 use humfolio_desktop::{is_allowed_local_webview_url, AppController, StepPage};
 use humfolio_project::DataDir;
 
 use arrange_view::render_arrange_step;
 use arrange_viz::render_arrangement_timeline_svg;
 use brand::{topbar_logo_data_uri, APP_ICON_PNG};
-use modals::render_modals;
+use modals::{render_modals, ScoreSettings};
 use record_view::render_record_step;
 use styles::APP_CSS;
 use views::{go, icon, render_edit_step, render_export_step, UiSnapshot};
@@ -90,7 +90,7 @@ fn App() -> Element {
     let mut live_tick = use_signal(|| 0u64);
     let mut show_library = use_signal(|| false);
     let mut show_diag = use_signal(|| false);
-    let mut show_rebeat = use_signal(|| false);
+    let mut pending_score = use_signal(|| None::<ScoreSettings>);
     let mut show_tap_beat = use_signal(|| false);
     let show_staff_in_arrange = use_signal(|| false);
     let show_all_doubts = use_signal(|| false);
@@ -145,7 +145,19 @@ fn App() -> Element {
                 .as_deref()
                 .and_then(|did| s.drafts.iter().find(|d| d.draft_id == did))
         });
-        let meter = draft.map_or(c.selected_meter, |d| d.meter);
+        let score_settings = draft.map_or(
+            ScoreSettings {
+                meter: Meter::FourFour,
+                key_sig: KeySignature::C_MAJOR,
+                pickup_ticks: 0,
+            },
+            |d| ScoreSettings {
+                meter: d.meter,
+                key_sig: d.key_sig,
+                pickup_ticks: d.pickup_ticks % d.meter.bar_ticks(),
+            },
+        );
+        let meter = score_settings.meter;
         let draft_notes = draft.map(|d| d.notes.clone()).unwrap_or_default();
         let doubt_ids: Vec<String> = draft_notes
             .iter()
@@ -282,11 +294,8 @@ fn App() -> Element {
             } else {
                 draft.map_or(c.selected_bpm, |d| d.bpm)
             },
-            meter: if c.step == StepPage::Record {
-                c.selected_meter
-            } else {
-                meter
-            },
+            score_settings,
+            recording_meter: c.recording_meter(),
             trim_s: c.trim_start_sec,
             trim_e: c.trim_end_sec,
             waveform_peaks: peaks,
@@ -369,11 +378,11 @@ fn App() -> Element {
             class: "shell",
             tabindex: "0",
             onkeydown: move |ev| {
-                if *show_library.read() || *show_diag.read() || *show_rebeat.read() || *show_tap_beat.read() {
+                if *show_library.read() || *show_diag.read() || pending_score.read().is_some() || *show_tap_beat.read() {
                     if ev.key() == Key::Escape {
                         show_library.set(false);
                         show_diag.set(false);
-                        show_rebeat.set(false);
+                        pending_score.set(None);
                         show_tap_beat.set(false);
                     }
                     return;
@@ -446,7 +455,7 @@ fn App() -> Element {
                     {render_record_step(ctrl, status_msg, &ui)}
                 }
                 if step == StepPage::Edit {
-                    {render_edit_step(ctrl, status_msg, show_rebeat, show_all_doubts, show_note_list, &ui)}
+                    {render_edit_step(ctrl, status_msg, pending_score, show_all_doubts, show_note_list, &ui)}
                 }
                 if step == StepPage::Arrange {
                     {render_arrange_step(ctrl, status_msg, show_tap_beat, show_staff_in_arrange, &ui)}
@@ -455,7 +464,7 @@ fn App() -> Element {
                     {render_export_step(ctrl, status_msg, &ui)}
                 }
 
-                {render_modals(ctrl, status_msg, show_library, show_diag, show_rebeat, show_tap_beat, save_title_input, &ui)}
+                {render_modals(ctrl, status_msg, show_library, show_diag, pending_score, show_tap_beat, save_title_input, &ui)}
             }
         }
     }

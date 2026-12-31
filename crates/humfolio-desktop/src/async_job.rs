@@ -8,7 +8,7 @@ use std::sync::{Arc, Mutex};
 use std::thread;
 
 use humfolio_core::quantize::{quantize_raw_notes, QuantizeOptions};
-use humfolio_core::{Draft, ErrorCode, HumfolioError, Meter, Result};
+use humfolio_core::{Draft, ErrorCode, HumfolioError, Result};
 use humfolio_infer::{LocalYinTranscriber, ModelConfig, TranscriptionSensitivity};
 use humfolio_media::PreparedClip;
 
@@ -31,8 +31,7 @@ pub(crate) struct AnalyzeJobRequest {
     pub clip_id: String,
     pub draft_id: String,
     pub prep: PreparedClip,
-    pub bpm: Option<u16>,
-    pub meter: Meter,
+    pub options: QuantizeOptions,
     pub sensitivity: TranscriptionSensitivity,
 }
 
@@ -106,18 +105,12 @@ pub(crate) fn spawn_analyze_job(req: AnalyzeJobRequest) -> ActiveAsyncJob {
             if let Ok(mut g) = p_worker.lock() {
                 *g = 0.85;
             }
-            let opts = QuantizeOptions {
-                override_bpm: req.bpm,
-                allow_sixteenth_grid: true,
-                override_meter: Some(req.meter),
-                ..Default::default()
-            };
             let q = quantize_raw_notes(
                 &req.project_id,
                 &req.draft_id,
                 &req.clip_id,
                 &inferred.raw_notes,
-                &opts,
+                &req.options,
             )?;
             if let Ok(mut g) = p_worker.lock() {
                 *g = 1.0;

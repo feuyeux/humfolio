@@ -221,13 +221,14 @@ impl AppController {
             prep.source_clip.clone(),
             &clip_bytes,
         )?;
+        let opts = self.analysis_options();
         let job = self.service.submit_analyze(
             &new_req(),
             &pid,
             rev2,
             &clip_id,
-            self.tempo_override(),
-            Some(self.selected_meter),
+            opts.override_bpm,
+            opts.override_meter,
         )?;
         self.service.mark_job_running(&job.job_id, 0.4)?;
         let src_path = self.active_source_path.clone();
@@ -240,12 +241,6 @@ impl AppController {
             end_frame,
         )?;
         let draft_id = format!("dft_{}", Uuid::new_v4().simple());
-        let opts = QuantizeOptions {
-            override_bpm: self.tempo_override(),
-            allow_sixteenth_grid: true,
-            override_meter: Some(self.selected_meter),
-            ..Default::default()
-        };
         let q = quantize_raw_notes(&pid, &draft_id, &clip_id, &raw_notes, &opts)?;
         self.service.complete_analyze_job(&job.job_id, q.draft)?;
         self.detach_project();
@@ -335,7 +330,6 @@ impl AppController {
         self.active_project_id = Some(pid.clone());
         self.active_prepared_clip = Some(prep);
         self.selected_bpm = 96;
-        self.selected_meter = Meter::FourFour;
         self.select_note("n6");
         self.step = StepPage::Edit;
         Ok(pid)

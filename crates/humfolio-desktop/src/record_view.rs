@@ -26,7 +26,15 @@ pub fn render_record_step(
     let is_zh = locale == Locale::Zh;
     let live = ui.is_recording;
     let ready = !live && ui.has_audio;
-    let cur_meter = ui.meter;
+    let (meter_label, auto_label) = match locale {
+        Locale::Zh => ("拍号", "自动"),
+        Locale::En => ("Meter", "Auto"),
+        Locale::Es => ("Compás", "Automático"),
+        Locale::Ja => ("拍子", "自動"),
+        Locale::Ko => ("박자", "자동"),
+        Locale::Id => ("Birama", "Otomatis"),
+        Locale::Th => ("อัตราจังหวะ", "อัตโนมัติ"),
+    };
     let selected_dev = ui.selected_input_device.clone().unwrap_or_default();
     let length = ui.trim_e - ui.trim_s;
     // Use the same frame rounding as analysis for offsets that are fractional seconds.
@@ -229,8 +237,26 @@ pub fn render_record_step(
                                 if is_zh {"恢复自动"} else {"Use auto tempo"}
                             }
                         }
-                        button { onclick: move |_| ctrl.write().selected_meter=if cur_meter==Meter::FourFour {Meter::ThreeFour} else {Meter::FourFour},
-                            "{cur_meter.beats_per_bar()}/4"
+                        select {
+                            aria_label: meter_label,
+                            disabled: live,
+                            value: match ui.recording_meter {
+                                None => "auto",
+                                Some(Meter::ThreeFour) => "3/4",
+                                Some(Meter::FourFour) => "4/4",
+                            },
+                            onchange: move |ev| {
+                                ctrl.write().selected_meter = match ev.value().as_str() {
+                                    "3/4" => Some(Meter::ThreeFour),
+                                    "4/4" => Some(Meter::FourFour),
+                                    _ => None,
+                                };
+                            },
+                            if !ui.preroll_enabled {
+                                option { value: "auto", selected: ui.recording_meter.is_none(), "{meter_label} · {auto_label}" }
+                            }
+                            option { value: "3/4", selected: ui.recording_meter == Some(Meter::ThreeFour), "{meter_label} · 3/4" }
+                            option { value: "4/4", selected: ui.recording_meter == Some(Meter::FourFour), "{meter_label} · 4/4" }
                         }
                         select {
                             aria_label: "Vocal-to-Melody Sensitivity",

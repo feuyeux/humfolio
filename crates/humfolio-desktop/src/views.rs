@@ -8,14 +8,14 @@ use dioxus::prelude::*;
 use humfolio_audio::{AudioDeviceInfo, AuditionSource};
 use humfolio_core::{
     ArrangeDensity, ArrangementTrack, BackingTrackSpec, ChordSlot, ChordSymbol, EditOp,
-    ExportFormat, HarmonyFlavor, KeySignature, LeadTimbre, Locale, MessageCatalog, Meter,
-    PlaybackMode, Project, ScoreNote, ScoreView, Style,
+    ExportFormat, HarmonyFlavor, LeadTimbre, Locale, MessageCatalog, Meter, PlaybackMode, Project,
+    ScoreNote, ScoreView, Style,
 };
 use humfolio_desktop::{AppController, RecordingFeedback, StepPage};
 use humfolio_infer::TranscriptionSensitivity;
 use uuid::Uuid;
 
-use crate::modals::export_with_dialog;
+use crate::modals::{export_with_dialog, ScoreSettings};
 
 /// View model projected from `AppController` for a single render frame.
 pub struct UiSnapshot {
@@ -44,7 +44,8 @@ pub struct UiSnapshot {
     pub selected_input_device: Option<String>,
     pub input_devices: Vec<AudioDeviceInfo>,
     pub bpm: u16,
-    pub meter: Meter,
+    pub score_settings: ScoreSettings,
+    pub recording_meter: Option<Meter>,
     pub trim_s: f64,
     pub trim_e: f64,
     pub waveform_peaks: Vec<(f32, f32)>,
@@ -210,7 +211,7 @@ pub fn score_range(
 pub fn render_edit_step(
     mut ctrl: Signal<AppController>,
     mut status_msg: Signal<String>,
-    mut show_rebeat: Signal<bool>,
+    mut pending_score: Signal<Option<ScoreSettings>>,
     mut show_all_doubts: Signal<bool>,
     mut show_note_list: Signal<bool>,
     ui: &UiSnapshot,
@@ -219,6 +220,9 @@ pub fn render_edit_step(
     let locale = cat.locale;
     let is_zh = locale == Locale::Zh;
     let prefs_view = ui.prefs_view;
+    let score_settings = ui.score_settings;
+    let meter = score_settings.meter;
+    let key_sig = score_settings.key_sig;
     let show_names = ui.show_names;
     let note_count = ui.draft_notes.len();
     let doubt_count = ui.doubt_ids.len();
@@ -227,7 +231,6 @@ pub fn render_edit_step(
     });
     let doubts_expanded = *show_all_doubts.read();
     let notes_expanded = *show_note_list.read();
-    let key_c = KeySignature::C_MAJOR;
     let range = ui.score_range;
     let notes = &ui.draft_notes;
     let index = notes
@@ -237,13 +240,13 @@ pub fn render_edit_step(
     let previous = index.and_then(|i| i.checked_sub(1)).map(|i| &notes[i]);
     let next = index.and_then(|i| notes.get(i + 1));
     let pitch = selected
-        .map(|n| key_c.spell_pitch(n.pitch))
+        .map(|n| key_sig.spell_pitch(n.pitch))
         .unwrap_or_default();
     let count = ui.multi_sel.len();
     let first_pitch = notes
         .iter()
         .find(|n| ui.multi_sel.contains(&n.event_id))
-        .map(|n| key_c.spell_pitch(n.pitch))
+        .map(|n| key_sig.spell_pitch(n.pitch))
         .unwrap_or_default();
     let split_at = selected.map(|n| n.onset_tick + n.duration_tick / 2);
     let can_extend = selected.is_some_and(|n| {
@@ -419,7 +422,7 @@ pub fn render_edit_step(
                                             .draft_notes
                                             .iter()
                                             .find(|n| n.event_id == id_clone)
-                                            .map_or_else(|| id_clone.clone(), |n| format!("{} · {}", key_c.spell_pitch(n.pitch), n.event_id));
+                                            .map_or_else(|| id_clone.clone(), |n| format!("{} · {}", key_sig.spell_pitch(n.pitch), n.event_id));
                                         rsx! {
                                             button {
                                                 class: if is_sel { "chip active" } else { "chip" },
@@ -447,8 +450,9 @@ pub fn render_edit_step(
                         if is_zh { "✓ 确认此音" } else { "Keep Vocal" }
                     }
                     button {
-                        onclick: move |_| show_rebeat.set(true),
-                        if is_zh { "拍号 / 调性…" } else { "Meter / Key…" }
+                        onclick: move |_| pending_score.set(Some(score_settings)),
+                        "{meter.beats_per_bar()}/4 · "
+                        if is_zh { "拍号 / 弱起 / 调性…" } else { "Meter / Pickup / Key…" }
                     }
                     button {
                         onclick: move |_| show_note_list.set(!notes_expanded),
@@ -470,7 +474,7 @@ pub fn render_edit_step(
                                 let chip_notes = chip_notes.clone();
                                 let is_sel = ui.selected_id.as_deref() == Some(nid.as_str());
                                 let is_multi = ui.multi_sel.contains(&nid);
-                                let pitch_name = key_c.spell_pitch(n.pitch);
+                                let pitch_name = key_sig.spell_pitch(n.pitch);
                                 rsx! {
                                     button {
                                         class: if is_sel { "chip active" } else if is_multi { "chip multi" } else { "chip" },

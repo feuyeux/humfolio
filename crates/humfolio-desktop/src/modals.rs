@@ -8,10 +8,81 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use dioxus::prelude::*;
 use humfolio_core::{
     EditOp, ErrorCode, ExportFormat, KeyMode, KeySignature, Locale, Meter, OverlapResolution,
+    TICKS_PER_QUARTER,
 };
 use humfolio_desktop::AppController;
 
 use crate::views::UiSnapshot;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ScoreSettings {
+    pub meter: Meter,
+    pub key_sig: KeySignature,
+    pub pickup_ticks: u64,
+}
+
+impl ScoreSettings {
+    pub const fn with_meter(self, meter: Meter) -> Self {
+        Self {
+            meter,
+            pickup_ticks: self.pickup_ticks % meter.bar_ticks(),
+            ..self
+        }
+    }
+
+    pub fn edit(self, overlap_resolution: OverlapResolution) -> EditOp {
+        EditOp::RebeatCommit {
+            meter: Some(self.meter),
+            key_sig: Some(self.key_sig),
+            downbeat_offset: Some(self.pickup_ticks % self.meter.bar_ticks()),
+            anchors: Vec::new(),
+            overlap_resolution,
+        }
+    }
+}
+
+fn pickup_options(meter: Meter, current_ticks: u64) -> Vec<u64> {
+    let bar = meter.bar_ticks();
+    let mut options: Vec<u64> = (0..bar).step_by(240).collect();
+    let current = current_ticks % bar;
+    if !options.contains(&current) {
+        options.push(current);
+        options.sort_unstable();
+    }
+    options
+}
+
+fn pickup_label(ticks: u64, locale: Locale) -> String {
+    let zh = locale == Locale::Zh;
+    if ticks == 0 {
+        return if zh {
+            "无弱起".into()
+        } else {
+            "No pickup".into()
+        };
+    }
+    let whole = ticks / TICKS_PER_QUARTER;
+    let rem = ticks % TICKS_PER_QUARTER;
+    match rem {
+        0 if zh => format!("{whole} 拍"),
+        0 if whole == 1 => "1 beat".into(),
+        0 => format!("{whole} beats"),
+        r if r == TICKS_PER_QUARTER / 2 && zh => format!("{whole}.5 拍"),
+        r if r == TICKS_PER_QUARTER / 2 => format!("{whole}.5 beats"),
+        r if r == TICKS_PER_QUARTER / 4 && zh => format!("{whole}.25 拍"),
+        r if r == TICKS_PER_QUARTER / 4 => format!("{whole}.25 beats"),
+        r if r == 3 * TICKS_PER_QUARTER / 4 && zh => format!("{whole}.75 拍"),
+        r if r == 3 * TICKS_PER_QUARTER / 4 => format!("{whole}.75 beats"),
+        r => {
+            let hundredths = r * 100 / TICKS_PER_QUARTER;
+            if zh {
+                format!("{whole}.{hundredths:02} 拍")
+            } else {
+                format!("{whole}.{hundredths:02} beats")
+            }
+        }
+    }
+}
 
 const KEY_OPTIONS: &[(KeySignature, &str)] = &[
     (KeySignature::new(0, KeyMode::Major, 0), "C Major"),
@@ -30,15 +101,13 @@ pub fn render_modals(
     mut status_msg: Signal<String>,
     mut show_library: Signal<bool>,
     mut show_diag: Signal<bool>,
-    mut show_rebeat: Signal<bool>,
+    mut pending_score: Signal<Option<ScoreSettings>>,
     mut show_tap_beat: Signal<bool>,
     mut save_title_input: Signal<String>,
     ui: &UiSnapshot,
 ) -> Element {
     let zh = ui.cat.locale == Locale::Zh;
     let active_locale = ui.cat.locale;
-    let mut target_meter = use_signal(|| ui.meter);
-    let mut target_key_idx = use_signal(|| 0usize);
     let mut overlap_err = use_signal(|| Option::<String>::None);
     let mut tap_beats_ms = use_signal(Vec::<u64>::new);
     let mut tap_beat_err = use_signal(|| Option::<String>::None);
@@ -69,29 +138,69 @@ pub fn render_modals(
             }
         }
 
-        // Meter / Key re-grid preview & overlap two-choice modal
-        if *show_rebeat.read() {
+        // Meter / Pickup / Key re-grid preview & overlap two-choice modal
+        if let Some(settings) = *pending_score.read() {
             div { class: "modal-backdrop",
-                div { class: "modal", role: "dialog", aria_modal: "true", aria_label: "Meter and Key Signature",
-                    h3 { if zh {"拍号与调号"} else {"Meter / Key Signature (Spelling Only)"} }
-                    p { class: "muted", if zh {"更改调号只会改变记谱方式，实际音高保持不变。"} else {"Changing key changes pitch spelling only — sounding MIDI pitches are never transposed."} }
+                div { class: "modal", role: "dialog", aria_modal: "true", aria_label: "Meter, Pickup, and Key Signature",
+                    h3 { if zh {"拍号、弱起与调号"} else {"Meter, Pickup & Key Signature"} }
+                    p { class: "muted", if zh {"调整拍号或弱起只会重排小节线，更改调号只改变记谱方式，实际音高与节奏保持不变。"} else {"Meter and pickup move bar lines only; key changes pitch spelling only — sounding notes are never moved or transposed."} }
                     div { class: "controls",
                         button {
-                            class: if *target_meter.read() == Meter::FourFour { "primary" } else { "" },
-                            onclick: move |_| target_meter.set(Meter::FourFour),
+                            class: if settings.meter == Meter::FourFour { "primary" } else { "" },
+                            onclick: move |_| {
+                                overlap_err.set(None);
+                                pending_score.set(Some(settings.with_meter(Meter::FourFour)));
+                            },
                             "4/4"
                         }
                         button {
-                            class: if *target_meter.read() == Meter::ThreeFour { "primary" } else { "" },
-                            onclick: move |_| target_meter.set(Meter::ThreeFour),
+                            class: if settings.meter == Meter::ThreeFour { "primary" } else { "" },
+                            onclick: move |_| {
+                                overlap_err.set(None);
+                                pending_score.set(Some(settings.with_meter(Meter::ThreeFour)));
+                            },
                             "3/4"
                         }
                     }
+                    label { class: "controls",
+                        if zh { "弱起" } else { "Pickup" }
+                        select {
+                            aria_label: if zh { "弱起长度" } else { "Pickup length" },
+                            value: "{settings.pickup_ticks}",
+                            onchange: move |ev| {
+                                if let Ok(ticks) = ev.value().parse::<u64>() {
+                                    overlap_err.set(None);
+                                    pending_score.set(Some(ScoreSettings {
+                                        pickup_ticks: ticks % settings.meter.bar_ticks(),
+                                        ..settings
+                                    }));
+                                }
+                            },
+                            for ticks in pickup_options(settings.meter, settings.pickup_ticks) {
+                                {
+                                    let label = pickup_label(ticks, active_locale);
+                                    rsx! {
+                                        option {
+                                            value: "{ticks}",
+                                            selected: ticks == settings.pickup_ticks,
+                                            "{label}"
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
                     div { class: "controls",
-                        for (idx, (_, label)) in KEY_OPTIONS.iter().enumerate() {
+                        for &(ks, label) in KEY_OPTIONS {
                             button {
-                                class: if *target_key_idx.read() == idx { "primary" } else { "" },
-                                onclick: move |_| target_key_idx.set(idx),
+                                class: if settings.key_sig == ks { "primary" } else { "" },
+                                onclick: move |_| {
+                                    overlap_err.set(None);
+                                    pending_score.set(Some(ScoreSettings {
+                                        key_sig: ks,
+                                        ..settings
+                                    }));
+                                },
                                 "{label}"
                             }
                         }
@@ -103,18 +212,10 @@ pub fn render_modals(
                                 button {
                                     class: "primary",
                                     onclick: move |_| {
-                                        let m = *target_meter.read();
-                                        let ks = KEY_OPTIONS.get(*target_key_idx.read()).map(|k| k.0);
-                                        match ctrl.write().apply_edit(EditOp::RebeatCommit {
-                                            meter: Some(m),
-                                            key_sig: ks,
-                                            downbeat_offset: None,
-                                            anchors: vec![],
-                                            overlap_resolution: OverlapResolution::ShortenPrevious,
-                                        }) {
+                                        match ctrl.write().apply_edit(settings.edit(OverlapResolution::ShortenPrevious)) {
                                             Ok(_) => {
                                                 overlap_err.set(None);
-                                                show_rebeat.set(false);
+                                                pending_score.set(None);
                                                 status_msg.set(String::new());
                                             }
                                             Err(e) => status_msg.set(format!("{e}")),
@@ -125,7 +226,7 @@ pub fn render_modals(
                                 button {
                                     onclick: move |_| {
                                         overlap_err.set(None);
-                                        show_rebeat.set(false);
+                                        pending_score.set(None);
                                     },
                                     if zh {"取消调整"} else {"Abort Rebeat"}
                                 }
@@ -136,17 +237,10 @@ pub fn render_modals(
                             button {
                                 class: "primary",
                                 onclick: move |_| {
-                                    let m = *target_meter.read();
-                                    let ks = KEY_OPTIONS.get(*target_key_idx.read()).map(|k| k.0);
-                                    match ctrl.write().apply_edit(EditOp::RebeatCommit {
-                                        meter: Some(m),
-                                        key_sig: ks,
-                                        downbeat_offset: None,
-                                        anchors: vec![],
-                                        overlap_resolution: OverlapResolution::PauseOnConflict,
-                                    }) {
+                                    match ctrl.write().apply_edit(settings.edit(OverlapResolution::PauseOnConflict)) {
                                         Ok(_) => {
-                                            show_rebeat.set(false);
+                                            overlap_err.set(None);
+                                            pending_score.set(None);
                                             status_msg.set(String::new());
                                         }
                                         Err(e) if e.code == ErrorCode::NoteOverlap => {
@@ -157,7 +251,7 @@ pub fn render_modals(
                                 },
                                 if zh {"应用"} else {"Apply"}
                             }
-                            button { onclick: move |_| { overlap_err.set(None); show_rebeat.set(false); }, if zh {"关闭"} else {"Close"} }
+                            button { onclick: move |_| { overlap_err.set(None); pending_score.set(None); }, if zh {"关闭"} else {"Close"} }
                         }
                     }
                 }
@@ -427,6 +521,72 @@ mod tests {
     use humfolio_core::{BeatAnchor, BeatMap, ErrorCode, HumfolioError, Locale};
 
     use super::{apply_alignment_result, TapBeatDialogState};
+
+    #[test]
+    fn correcting_the_pickup_preserves_the_key_and_is_one_undo_step() {
+        use super::{
+            AppController, EditOp, KeyMode, KeySignature, Meter, OverlapResolution, ScoreSettings,
+        };
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = humfolio_project::DataDir::at(tmp.path().join("data")).unwrap();
+        let mut app = AppController::open(dir, vec![]).unwrap();
+        app.load_builtin_demo().unwrap();
+        let mut settings = ScoreSettings {
+            meter: Meter::ThreeFour,
+            key_sig: KeySignature::new(7, KeyMode::Major, 1),
+            pickup_ticks: 240,
+        };
+        let apply = |settings: ScoreSettings| settings.edit(OverlapResolution::PauseOnConflict);
+        app.apply_edit(apply(settings)).unwrap();
+        let before = app.current_snapshot().unwrap();
+        settings.pickup_ticks = 0;
+        app.apply_edit(apply(settings)).unwrap();
+        let after = app.current_snapshot().unwrap();
+        assert_eq!(after.drafts[0].pickup_ticks, 0);
+        assert_eq!(after.drafts[0].key_sig, settings.key_sig);
+        assert_eq!(after.drafts[0].meter, Meter::ThreeFour);
+        assert_eq!(after.drafts[0].notes, before.drafts[0].notes);
+        app.apply_edit(EditOp::Undo).unwrap();
+        assert_eq!(app.current_snapshot().unwrap().drafts[0].pickup_ticks, 240);
+    }
+
+    #[test]
+    fn switching_meter_wraps_pickup_and_preserves_key_sig() {
+        use super::{KeyMode, KeySignature, Meter, ScoreSettings};
+        let key_sig = KeySignature::new(5, KeyMode::Major, -1);
+        let original = ScoreSettings {
+            meter: Meter::FourFour,
+            key_sig,
+            pickup_ticks: 1680,
+        };
+        let switched = original.with_meter(Meter::ThreeFour);
+        assert_eq!(switched.meter, Meter::ThreeFour);
+        assert_eq!(switched.pickup_ticks, 240);
+        assert_eq!(switched.key_sig, key_sig);
+    }
+
+    #[test]
+    fn pickup_options_keep_existing_sixteenth_and_labels_format_cleanly() {
+        use super::{pickup_label, pickup_options, Locale, Meter};
+        assert_eq!(
+            pickup_options(Meter::FourFour, 360),
+            vec![0, 240, 360, 480, 720, 960, 1200, 1440, 1680]
+        );
+        assert_eq!(
+            pickup_options(Meter::ThreeFour, 1680),
+            vec![0, 240, 480, 720, 960, 1200]
+        );
+        assert_eq!(pickup_label(0, Locale::Zh), "无弱起");
+        assert_eq!(pickup_label(0, Locale::En), "No pickup");
+        assert_eq!(pickup_label(240, Locale::Zh), "0.5 拍");
+        assert_eq!(pickup_label(240, Locale::En), "0.5 beats");
+        assert_eq!(pickup_label(360, Locale::Zh), "0.75 拍");
+        assert_eq!(pickup_label(360, Locale::En), "0.75 beats");
+        assert_eq!(pickup_label(480, Locale::Zh), "1 拍");
+        assert_eq!(pickup_label(480, Locale::En), "1 beat");
+        assert_eq!(pickup_label(960, Locale::Zh), "2 拍");
+        assert_eq!(pickup_label(960, Locale::En), "2 beats");
+    }
 
     #[test]
     fn failed_alignment_keeps_taps_and_modal_open() {

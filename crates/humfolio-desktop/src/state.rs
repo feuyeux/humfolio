@@ -118,7 +118,8 @@ pub struct AppController {
     pub active_sf2_label: String,
     pub audition_source: AuditionSource,
     pub selected_bpm: u16,
-    pub selected_meter: Meter,
+    /// Recording preference only. A detected or reopened draft is not a manual choice.
+    pub selected_meter: Option<Meter>,
     pub tap_timestamps_ms: Vec<u64>,
     pub multi_selected_ids: BTreeSet<String>,
     pub pinned_bars: Vec<u32>,
@@ -170,7 +171,7 @@ impl AppController {
             active_sf2_label,
             audition_source: AuditionSource::PianoGuide,
             selected_bpm: 96,
-            selected_meter: Meter::FourFour,
+            selected_meter: None,
             tap_timestamps_ms: Vec::new(),
             multi_selected_ids: BTreeSet::new(),
             pinned_bars: Vec::new(),
@@ -403,7 +404,7 @@ impl AppController {
                 if self.preroll_enabled {
                     let click = render_preroll_click_48k(
                         self.selected_bpm,
-                        self.selected_meter.beats_per_bar(),
+                        self.count_in_meter().beats_per_bar(),
                     );
                     let stereo = mono_or_stereo_to_stereo(&click, 1);
                     let player = AudioPlayer::start_stereo_48k(Arc::new(stereo), 0, None, None)?;
@@ -1054,7 +1055,6 @@ impl AppController {
             .find(|d| Some(&d.draft_id) == snap.project.active_draft_id.as_ref())
         {
             self.selected_bpm = d.bpm;
-            self.selected_meter = d.meter;
         }
         if let Some(a) = snap
             .arrangements

@@ -2,10 +2,12 @@
 
 //! Interactive pointer, playhead, async job, and `FollowVocal` tap-beat helpers on `AppController`.
 
-use humfolio_core::quantize::{covers_follow_vocal, fit_tapped_anchors, fit_vocal_anchors};
+use humfolio_core::quantize::{
+    covers_follow_vocal, fit_tapped_anchors, fit_vocal_anchors, QuantizeOptions,
+};
 use humfolio_core::{
-    BeatMap, EditOp, ErrorCode, HumfolioError, JobState, Melody, OriginKind, PlaybackMode, Result,
-    ScoreNote, SAMPLE_RATE, TICKS_PER_QUARTER,
+    BeatMap, EditOp, ErrorCode, HumfolioError, JobState, Melody, Meter, OriginKind, PlaybackMode,
+    Result, ScoreNote, SAMPLE_RATE, TICKS_PER_QUARTER,
 };
 use humfolio_media::prepare_clip_selection;
 use uuid::Uuid;
@@ -51,8 +53,28 @@ impl AppController {
         self.active_job.as_ref().map(ActiveAsyncJob::snapshot)
     }
 
-    pub(crate) fn tempo_override(&self) -> Option<u16> {
-        (self.tap_timestamps_ms.len() >= 4 || self.preroll_enabled).then_some(self.selected_bpm)
+    pub(crate) fn count_in_meter(&self) -> Meter {
+        self.selected_meter.unwrap_or(Meter::FourFour)
+    }
+
+    pub fn recording_meter(&self) -> Option<Meter> {
+        if self.preroll_enabled {
+            Some(self.count_in_meter())
+        } else {
+            self.selected_meter
+        }
+    }
+
+    /// Freeze the same explicit settings for job submission and quantization.
+    /// Tapping sets tempo only. The count-in also supplies a bar length.
+    pub(crate) fn analysis_options(&self) -> QuantizeOptions {
+        QuantizeOptions {
+            override_bpm: (self.tap_timestamps_ms.len() >= 4 || self.preroll_enabled)
+                .then_some(self.selected_bpm),
+            override_meter: self.recording_meter(),
+            allow_sixteenth_grid: true,
+            ..Default::default()
+        }
     }
 
     /// Start non-blocking background transcription of the trimmed clip selection (`JobDialog`).
@@ -97,13 +119,14 @@ impl AppController {
             prep.source_clip.clone(),
             &clip_bytes,
         )?;
+        let options = self.analysis_options();
         let job = self.service.submit_analyze(
             &new_req(),
             &pid,
             rev2,
             &clip_id,
-            self.tempo_override(),
-            Some(self.selected_meter),
+            options.override_bpm,
+            options.override_meter,
         )?;
         self.service.mark_job_running(&job.job_id, 0.15)?;
         let draft_id = format!("dft_{}", Uuid::new_v4().simple());
@@ -115,8 +138,7 @@ impl AppController {
             clip_id,
             draft_id,
             prep,
-            bpm: self.tempo_override(),
-            meter: self.selected_meter,
+            options,
             sensitivity: self.transcription_sensitivity,
         }));
         Ok(())

@@ -60,6 +60,69 @@ fn write_test_wav(path: &std::path::Path, notes: &[(f64, f64, u8)], total_secs: 
     fs::write(path, out).unwrap();
 }
 
+#[test]
+fn desktop_analysis_detects_three_four_without_a_manual_selection() {
+    let tmp = TempDir::new().unwrap();
+    let path = tmp.path().join("pulses.wav");
+    let pulses: Vec<_> = (0..15)
+        .map(|i| {
+            let start = 0.25 + f64::from(i) * 0.5;
+            let length = if i % 3 == 0 { 0.43 } else { 0.20 };
+            (start, start + length, 60)
+        })
+        .collect();
+    write_test_wav(&path, &pulses, 8.0);
+    let mut app =
+        AppController::open(DataDir::at(tmp.path().join("data")).unwrap(), vec![]).unwrap();
+    app.load_file_for_trim(&path).unwrap();
+    app.analyze_loaded_selection(None).unwrap();
+    let snap = app.current_snapshot().unwrap();
+    assert_eq!(snap.drafts[0].meter, Meter::ThreeFour);
+
+    // Tap tempo alone must leave meter detection on. Editing the preference
+    // after submission must affect only the next take.
+    for tap in [0, 500, 1000, 1500] {
+        app.tap_tempo(tap);
+    }
+    app.start_analyze_async(None).unwrap();
+    app.selected_meter = Some(Meter::FourFour);
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(15);
+    loop {
+        if let Some(result) = app.poll_async_job() {
+            result.unwrap();
+            break;
+        }
+        assert!(std::time::Instant::now() < deadline, "analysis timed out");
+        std::thread::sleep(std::time::Duration::from_millis(15));
+    }
+    let snap = app.current_snapshot().unwrap();
+    assert_eq!(snap.drafts[0].meter, Meter::ThreeFour);
+    assert_eq!(snap.drafts[0].bpm, 120);
+
+    app.analyze_loaded_selection(None).unwrap();
+    assert_eq!(
+        app.current_snapshot().unwrap().drafts[0].meter,
+        Meter::FourFour
+    );
+}
+
+#[test]
+fn count_in_uses_the_recording_meter_without_overwriting_auto() {
+    let tmp = TempDir::new().unwrap();
+    let mut app =
+        AppController::open(DataDir::at(tmp.path().join("data")).unwrap(), vec![]).unwrap();
+    assert_eq!(app.recording_meter(), None);
+    app.preroll_enabled = true;
+    assert_eq!(app.recording_meter(), Some(Meter::FourFour));
+    app.preroll_enabled = false;
+    assert_eq!(app.recording_meter(), None);
+    app.selected_meter = Some(Meter::ThreeFour);
+    app.preroll_enabled = true;
+    assert_eq!(app.recording_meter(), Some(Meter::ThreeFour));
+    app.load_builtin_demo().unwrap();
+    assert_eq!(app.recording_meter(), Some(Meter::ThreeFour));
+}
+
 /// A01 + A02 + A03 + A04 + A05: Full offline pipeline from audio file import -> review edit -> lock ->
 /// arrange -> local re-arrange -> fork v2 -> FollowVocal BeatMap -> all 5 export formats with round-trip!
 #[test]
