@@ -29,7 +29,8 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
 pub use evaluator::{
-    evaluate_k2a, evaluate_k2b_rhythm, verify_executor_parity, EvalNote, PrfMetrics,
+    evaluate_k2a, evaluate_k2b_meter, evaluate_k2b_rhythm, verify_executor_parity, EvalNote,
+    PrfMetrics,
 };
 pub use worker_ipc::{
     SubprocessWorkerClient, WorkerRequest, WorkerResponse, WorkerTranscription, MAX_IPC_MSG_BYTES,

@@ -2,7 +2,7 @@
 
 //! `mir_eval`-compatible transcription & rhythm evaluation metrics (`02 §10.2 / K2a / K2b`).
 
-use humfolio_core::ScoreNote;
+use humfolio_core::{steady_tick_to_frame, Draft, Meter, ScoreNote, SAMPLE_RATE};
 use serde::{Deserialize, Serialize};
 
 /// Reference or predicted acoustic note in seconds + continuous MIDI pitch.
@@ -79,6 +79,25 @@ pub fn evaluate_k2a(
     }
     let matched = max_bipartite_matching(&adj, estimated.len());
     PrfMetrics::from_counts(matched, reference.len(), estimated.len())
+}
+
+/// K2b for one steady-tempo initial draft, before aligning the scores for F1.
+/// The annotated first downbeat is relative to the clip, including leading silence.
+pub fn evaluate_k2b_meter(meter: Meter, downbeat_frame: u64, draft: &Draft) -> bool {
+    if !draft.has_beat_grid || draft.meter != meter || draft.pickup_ticks >= meter.bar_ticks() {
+        return false;
+    }
+    let Some((origin, _)) = draft
+        .notes
+        .first()
+        .filter(|n| n.onset_tick == 0)
+        .and_then(|n| n.source_frame_range)
+    else {
+        return false;
+    };
+    steady_tick_to_frame(draft.pickup_ticks, draft.bpm)
+        .and_then(|offset| origin.checked_add(offset))
+        .is_some_and(|frame| frame.abs_diff(downbeat_frame) <= SAMPLE_RATE / 10)
 }
 
 /// Evaluate `K2b` rhythmic F1: 1-to-1 exact match on `(onsetTick, durationTick)` after downbeat alignment.
