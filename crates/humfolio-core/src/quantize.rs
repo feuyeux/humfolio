@@ -255,7 +255,10 @@ pub fn estimate_bpm_candidates(raw_notes: &[RawNote], tap_frames: &[u64]) -> (u1
         let mut cands = Vec::new();
         for p in peaks {
             let p16 = p as u16;
-            cands.push(p16);
+            // A few milliseconds of onset jitter can put the interval peak
+            // one BPM off. Check its neighbors against the full phrase before
+            // that drift moves later accents into another subdivision.
+            cands.extend((p16 - 1).max(MIN_BPM)..=(p16 + 1).min(MAX_BPM));
             if p16 * 2 <= MAX_BPM {
                 cands.push(p16 * 2);
             }
@@ -267,12 +270,12 @@ pub fn estimate_bpm_candidates(raw_notes: &[RawNote], tap_frames: &[u64]) -> (u1
         cands.dedup();
         cands
             .into_iter()
-            .max_by(|&a, &b| {
-                let sa = score_bpm_grid_fit(raw_notes, a, scores[a as usize] / max_hist);
-                let sb = score_bpm_grid_fit(raw_notes, b, scores[b as usize] / max_hist);
-                sa.total_cmp(&sb)
+            .map(|bpm| {
+                let fit = score_bpm_grid_fit(raw_notes, bpm, scores[bpm as usize] / max_hist);
+                (bpm, fit)
             })
-            .unwrap_or(best_hist)
+            .max_by(|a, b| a.1.total_cmp(&b.1))
+            .map_or(best_hist, |(bpm, _)| bpm)
     } else {
         best_hist
     };
@@ -369,24 +372,12 @@ pub fn quantize_raw_notes(
         }
     }
 
-    // Compare 4/4 vs 3/4 meter using phrase-accent alignment score
-    let meter = opts
-        .override_meter
-        .unwrap_or_else(|| estimate_meter(&raw, bpm));
-
     let frames_per_beat = (SAMPLE_RATE as f64) * 60.0 / f64::from(bpm);
     let grid_ticks: u64 = if opts.allow_sixteenth_grid { 120 } else { 240 };
     let frames_per_grid = frames_per_beat * (grid_ticks as f64) / (TICKS_PER_QUARTER as f64);
 
     // First note origin (keep pre-first-note silence out of leading whole-bar rests per 02 §7.3)
     let origin_frame = raw[0].start_frame;
-    let pickup_ticks = match opts.first_downbeat_frame {
-        Some(downbeat_f) if downbeat_f > origin_frame => {
-            let delta_grids = ((downbeat_f - origin_frame) as f64 / frames_per_grid).round() as u64;
-            (delta_grids * grid_ticks) % meter.bar_ticks()
-        }
-        _ => estimate_pickup_ticks(&raw, origin_frame, frames_per_beat, meter),
-    };
 
     // DP-informed onset snapping: choose grid slot minimizing timing error + excessive syncopation
     let mut notes: Vec<ScoreNote> = Vec::with_capacity(raw.len());
@@ -458,6 +449,14 @@ pub fn quantize_raw_notes(
         });
     }
 
+    // Meter places bar lines on the same grid as the score. It never moves notes.
+    let first_downbeat = opts.first_downbeat_frame.map(|frame| {
+        let slots = frame.saturating_sub(origin_frame) as f64 / frames_per_grid;
+        slots.round() as u64 * grid_ticks
+    });
+    let (meter, pickup_ticks) =
+        meter_and_pickup(&notes, grid_ticks, opts.override_meter, first_downbeat);
+
     // Build BeatMap anchors and compute holdout-onset residual P95 (`02 §7.3`)
     let (beat_anchors, residual_p95_ms) = fit_vocal_anchors(&notes, meter, pickup_ticks, bpm);
 
@@ -504,47 +503,118 @@ pub fn build_beat_map_from_quantize(
     )
 }
 
-fn estimate_meter(raw: &[RawNote], bpm: u16) -> Meter {
-    let fpb = (SAMPLE_RATE as f64) * 60.0 / f64::from(bpm);
-    let origin = raw[0].start_frame;
-    let score_for = |beats_per_bar: usize| -> f64 {
-        let mut s = 0.0;
-        for r in raw {
-            let beat = (r.start_frame.saturating_sub(origin) as f64 / fpb).round() as usize;
-            let dur_beats = (r.end_frame.saturating_sub(r.start_frame) as f64) / fpb;
-            if beat.is_multiple_of(beats_per_bar) {
-                s += 1.0 + dur_beats.min(2.0);
+/// Search both the time signature and the position of beat one. A pickup is
+/// measured from the first attack, never from the start of the audio file.
+fn meter_and_pickup(
+    notes: &[ScoreNote],
+    grid: u64,
+    fixed_meter: Option<Meter>,
+    fixed_downbeat: Option<u64>,
+) -> (Meter, u64) {
+    let fallback = fixed_meter.unwrap_or(Meter::FourFour);
+    // Keep the opening short-to-long cue when there is no repeated pattern.
+    // Explicit beat one (including the first attack itself) always wins.
+    let pickup = fixed_downbeat.unwrap_or_else(|| match notes {
+        [first, second, _, ..]
+            if first.duration_tick <= TICKS_PER_QUARTER / 2
+                && second.duration_tick >= 2 * first.duration_tick
+                && (TICKS_PER_QUARTER / 2..=TICKS_PER_QUARTER).contains(&second.onset_tick) =>
+        {
+            second.onset_tick
+        }
+        _ => 0,
+    });
+    let mut best = (fallback, pickup % fallback.bar_ticks());
+    // Ignore contrasts smaller than half the finest (sixteenth-note) grid step.
+    let mut best_score = 0.125;
+    for meter in [Meter::FourFour, Meter::ThreeFour] {
+        if fixed_meter.is_some_and(|m| m != meter) {
+            continue;
+        }
+        let bar = meter.bar_ticks();
+        for phase in (0..bar).step_by(grid as usize) {
+            if fixed_downbeat.is_some_and(|tick| tick % bar != phase) {
+                continue;
+            }
+            let score = downbeat_contrast(notes, bar, phase);
+            if score > best_score {
+                best = (meter, phase);
+                best_score = score;
             }
         }
-        s
-    };
-    let s4 = score_for(4) * 1.05; // slight prior for 4/4 on ties
-    let s3 = score_for(3);
-    if s3 > s4 {
-        Meter::ThreeFour
-    } else {
-        Meter::FourFour
+    }
+    best
+}
+
+#[derive(Default)]
+struct Accents {
+    hits: u64,
+    sum: f64,
+    longest: f64,
+    shortest: f64,
+}
+
+impl Accents {
+    fn add(&mut self, duration_ticks: u64) {
+        // An attack counts even when short. Limit the influence of held notes.
+        let accent = 0.5 + (duration_ticks as f64 / TICKS_PER_QUARTER as f64).min(2.0);
+        if self.hits == 0 || accent < self.shortest {
+            self.shortest = accent;
+        }
+        self.hits += 1;
+        self.sum += accent;
+        self.longest = self.longest.max(accent);
+    }
+
+    // Bounds on the mean with any one observation removed. The two groups
+    // must still differ without e.g. one unusually long final note.
+    fn mean_bounds(&self, positions: u64) -> (f64, f64) {
+        let min = if self.hits < positions {
+            0.0
+        } else {
+            self.shortest
+        };
+        let n = (positions - 1) as f64;
+        ((self.sum - self.longest) / n, (self.sum - min) / n)
     }
 }
 
-fn estimate_pickup_ticks(
-    raw: &[RawNote],
-    origin_frame: u64,
-    frames_per_beat: f64,
-    meter: Meter,
-) -> u64 {
-    if raw.len() < 3 {
-        return 0;
+/// Compare accents per bar to other beats on the same pulse. Counting the
+/// available positions (including rests) avoids rewarding 3/4 for having
+/// more bar lines, or rewarding a late pickup for skipping early weak notes.
+fn downbeat_contrast(notes: &[ScoreNote], bar: u64, phase: u64) -> f64 {
+    let beat = TICKS_PER_QUARTER;
+    let subdivision = phase % beat;
+    let last = notes.last().map_or(0, |n| n.onset_tick);
+    if last < phase + bar {
+        return 0.0;
     }
-    // If the first note is short (<= 0.6 beat) and the second note is markedly longer (>= 1.5x), treat beat 0 as pickup
-    let d0 = raw[0].end_frame.saturating_sub(raw[0].start_frame) as f64 / frames_per_beat;
-    let d1 = raw[1].end_frame.saturating_sub(raw[1].start_frame) as f64 / frames_per_beat;
-    let gap01 = raw[1].start_frame.saturating_sub(origin_frame) as f64 / frames_per_beat;
-    if d0 <= 0.65 && d1 >= d0 * 1.6 && (0.4..=1.2).contains(&gap01) {
-        let ticks = (gap01 * TICKS_PER_QUARTER as f64 / 240.0).round() as u64 * 240;
-        return ticks % meter.bar_ticks();
+    let bars = (last - phase) / bar + 1;
+    let peers = (last - subdivision) / beat + 1 - bars;
+    let mut strong = Accents::default();
+    let mut weak = Accents::default();
+    for note in notes {
+        if note.onset_tick % beat != subdivision {
+            continue;
+        }
+        if note.onset_tick % bar == phase {
+            strong.add(note.duration_tick);
+        } else {
+            weak.add(note.duration_tick);
+        }
     }
-    0
+    if strong.hits < 2 {
+        return 0.0;
+    }
+    let (strong_min, strong_max) = strong.mean_bounds(bars);
+    let (weak_min, weak_max) = weak.mean_bounds(peers);
+    // A recurring short attack surrounded by longer notes can mark beat one
+    // too. Give it less weight, and never interpret rests as short accents.
+    if weak_min > strong_max && strong.hits == bars {
+        0.7 * (weak_min - strong_max)
+    } else {
+        strong_min - weak_max
+    }
 }
 
 /// Fit alternating acoustic onsets, retaining the others for independent QC.

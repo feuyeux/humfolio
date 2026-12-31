@@ -488,6 +488,8 @@ fn apply_mutating_op(draft: &mut Draft, op: EditOp) -> Result<Option<(u64, u64)>
             }
             if let Some(m) = meter {
                 draft.meter = m;
+                // Preserve the downbeat grid, counting only a partial bar as pickup.
+                draft.pickup_ticks %= m.bar_ticks();
             }
             if !anchors.is_empty() {
                 if anchors.len() < 2
