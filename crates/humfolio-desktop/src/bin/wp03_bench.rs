@@ -67,11 +67,12 @@ fn bench_scenario(label: &str, secs: u64) {
     times_us.sort_by(f64::total_cmp);
     let p95 = times_us[28]; // 29th of 30
     println!(
-        "{label} ({secs}s, {} notes): median={:.3} ms, p95={:.3} ms (budget <= 50.0 ms)",
+        "{label} ({secs}s, {} notes): median={:.3} ms, p95={:.3} ms (budget <= 16.7 ms)",
         notes.len(),
         times_us[15],
         p95
     );
+    assert!(p95 <= 16.7, "visible-window render budget exceeded");
 }
 
 fn main() {

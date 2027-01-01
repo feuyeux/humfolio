@@ -8,7 +8,6 @@ license.workspace = true
 humfolio-core.workspace = true
 rustysynth.workspace = true
 
-[dev-dependencies]
 humfolio-audio.workspace = true
 
 [lints]

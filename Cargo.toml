@@ -1,6 +1,7 @@
 [workspace]
 resolver = "2"
 members = [
+    "crates/humfolio-bench",
     "crates/humfolio-core",
     "crates/humfolio-project",
     "crates/humfolio-media",

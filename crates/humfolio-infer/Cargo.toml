@@ -9,6 +9,7 @@ default = []
 onnx-tract = ["dep:tract-onnx"]
 
 [dependencies]
+rustfft = { version = "6.4.1", default-features = false }
 humfolio-core.workspace = true
 humfolio-media.workspace = true
 serde.workspace = true

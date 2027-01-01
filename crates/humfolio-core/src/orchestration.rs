@@ -239,5 +239,32 @@ pub fn default_instrumentation_for_style(style: Style) -> Vec<BackingTrackSpec> 
             BackingTrackSpec::new(TrackRole::Strings, TrackTimbre::StringEnsemble),
             BackingTrackSpec::new(TrackRole::Bass, TrackTimbre::AcousticBass),
         ],
+        Style::CityPop => vec![
+            BackingTrackSpec::new(TrackRole::Keyboard, TrackTimbre::FmEp),
+            BackingTrackSpec::new(TrackRole::Guitar, TrackTimbre::CleanElectric),
+            BackingTrackSpec::new(TrackRole::Pad, TrackTimbre::DreamPad),
+            BackingTrackSpec::new(TrackRole::Bass, TrackTimbre::SynthBass),
+            BackingTrackSpec::new(TrackRole::Drums, TrackTimbre::ElectronicKit),
+        ],
+        Style::JazzLounge => vec![
+            BackingTrackSpec::new(TrackRole::Piano, TrackTimbre::GrandPiano),
+            BackingTrackSpec::new(TrackRole::Keyboard, TrackTimbre::RhodesEp),
+            BackingTrackSpec::new(TrackRole::Bass, TrackTimbre::AcousticBass),
+            BackingTrackSpec::new(TrackRole::Drums, TrackTimbre::SoftBrushKit),
+        ],
+        Style::Cinematic => vec![
+            BackingTrackSpec::new(TrackRole::Piano, TrackTimbre::GrandPiano),
+            BackingTrackSpec::new(TrackRole::Strings, TrackTimbre::StringEnsemble),
+            BackingTrackSpec::new(TrackRole::Pad, TrackTimbre::ChoirPad),
+            BackingTrackSpec::new(TrackRole::Pluck, TrackTimbre::OrchestralHarp),
+            BackingTrackSpec::new(TrackRole::Bass, TrackTimbre::AcousticBass),
+        ],
+        Style::LofiChill => vec![
+            BackingTrackSpec::new(TrackRole::Keyboard, TrackTimbre::RhodesEp),
+            BackingTrackSpec::new(TrackRole::Guitar, TrackTimbre::NylonGuitar),
+            BackingTrackSpec::new(TrackRole::Pad, TrackTimbre::WarmPad),
+            BackingTrackSpec::new(TrackRole::Pluck, TrackTimbre::Celesta),
+            BackingTrackSpec::new(TrackRole::Drums, TrackTimbre::SoftBrushKit),
+        ],
     }
 }

@@ -111,7 +111,7 @@ pub fn render_record_step(
                     }
                     div { class: "center actions",
                         button { class: "danger large",
-                            onclick: move |_| report(status_msg, ctrl.write().stop_recording(), locale),
+                            onclick: move |_| report(status_msg, ctrl.write().stop_recording_async(), locale),
                             {icon("stop")} if is_zh {"结束录音"} else {"Stop recording"}
                         }
                         button { class: "plain", onclick: move |_| ctrl.write().cancel_recording(),
@@ -170,21 +170,25 @@ pub fn render_record_step(
                     button { class: "plain", title: "WAV · MP3 · M4A",
                         onclick: move |_| {
                             if let Some(path) = rfd::FileDialog::new().add_filter("Audio", &["wav","mp3","m4a"]).pick_file() {
-                                report(status_msg,ctrl.write().load_file_for_trim(&path),locale);
+                                report(status_msg,ctrl.write().start_import_async(&path),locale);
                             }
                         },
                         {icon("upload")} if is_zh {"导入音频"} else {"Import audio"}
                     }
                     if !ready {
-                        button { class: "plain", onclick: move |_| report(status_msg,ctrl.write().load_builtin_demo(),locale),
+                        button { class: "plain", onclick: move |_| report(status_msg,ctrl.write().start_demo_async(),locale),
                             {icon("music")} if is_zh {"体验示例"} else {"Try a demo"}
                         }
                     }
                 }
-                details { class: "options",
-                    summary { if ready {
-                        if is_zh {"裁剪与录音设置"} else {"Trim and settings"}
-                    } else if is_zh {"录音设置"} else {"Recording settings"} }
+                div { class: "panel settings-card",
+                    div { class: "row-between",
+                        span { class: "section-title",
+                            if ready {
+                                if is_zh {"裁剪与录音设置"} else {"Trim and settings"}
+                            } else if is_zh {"录音设置"} else {"Recording settings"}
+                        }
+                    }
                     if ready {
                         for start in [true, false] {
                             {

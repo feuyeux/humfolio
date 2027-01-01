@@ -1,0 +1,11 @@
+[
+ {"id":"vibrato","pitches":[59,67,60,65],"vibrato":0.46},
+ {"id":"harmonics","pitches":[46,52,48,55],"harmonic":2.8},
+ {"id":"quiet","pitches":[61,62,65,69],"gain":0.009},
+ {"id":"low","pitches":[36,37,41,42]},
+ {"id":"high","pitches":[81,78,76,80]},
+ {"id":"hum50","pitches":[],"hum":50},
+ {"id":"hum60","pitches":[],"hum":60},
+ {"id":"glide","pitches":[66,61,68,64],"glide":4.0},
+ {"id":"ritardando","pitches":[62,68,64,70,65,61,63,65],"drift":420}
+]

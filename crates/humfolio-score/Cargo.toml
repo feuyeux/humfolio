@@ -9,6 +9,7 @@ humfolio-core.workspace = true
 humfolio-synth.workspace = true
 midly.workspace = true
 quick-xml.workspace = true
+unicode-segmentation.workspace = true
 svg2pdf.workspace = true
 
 [lints]

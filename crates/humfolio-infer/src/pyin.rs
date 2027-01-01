@@ -139,10 +139,13 @@ fn local_min_around(cmndf: &[f32; MAX_LAG + 1], center: usize) -> f32 {
     let lo = center.saturating_sub(1).max(MIN_LAG);
     let hi = (center + 1).min(MAX_LAG);
     let mut m = f32::INFINITY;
-    for &v in &cmndf[lo..=hi] {
-        if v < m {
-            m = v;
-        }
+    for i in lo..=hi {
+        let v = if i < MAX_LAG && cmndf[i] <= cmndf[i - 1] && cmndf[i] <= cmndf[i + 1] {
+            parabolic_min(cmndf, i).1
+        } else {
+            cmndf[i]
+        };
+        m = m.min(v);
     }
     m
 }
@@ -185,7 +188,11 @@ pub(crate) fn extract_frame_candidates(
             dips.push((lag, rlag, rval));
         }
     }
-    if dips.is_empty() && global_min_lag > MIN_LAG && global_min_val < cand_thresh * 1.15 {
+    if dips.is_empty()
+        && global_min_lag > MIN_LAG
+        && global_min_lag + 1 < MAX_LAG
+        && global_min_val < cand_thresh * 1.15
+    {
         let (rlag, rval) = parabolic_min(&cmndf, global_min_lag);
         dips.push((global_min_lag, rlag, rval));
     }
@@ -199,7 +206,7 @@ pub(crate) fn extract_frame_candidates(
         let half = lag / 2;
         if half > MIN_LAG {
             let half_min = local_min_around(&cmndf, half);
-            if half_min < 0.08 && val >= half_min * 0.42 {
+            if half_min < 0.08 && val + 0.001 >= half_min * 0.42 {
                 sub_pen += 2.4;
             } else if half_min < 0.16 && val >= half_min * 0.55 {
                 sub_pen += 1.1;
@@ -209,7 +216,7 @@ pub(crate) fn extract_frame_candidates(
         let third = lag / 3;
         if third > MIN_LAG {
             let third_min = local_min_around(&cmndf, third);
-            if third_min < 0.08 && val >= third_min * 0.40 {
+            if third_min < 0.08 && val + 0.001 >= third_min * 0.40 {
                 sub_pen += 2.6;
             }
         }
@@ -237,7 +244,9 @@ pub(crate) fn extract_frame_candidates(
     }
 
     scored.sort_by(|a, b| a.0.total_cmp(&b.0));
-    scored.truncate(6);
+    // A lower minimum at an integer multiple is often just a better
+    // integer approximation. Rank with the spectrum before pruning.
+
     scored
 }
 
@@ -263,6 +272,7 @@ pub(crate) struct TrackedPitch {
     pub frame_midi: Vec<Option<f32>>,
     pub frame_f0_hz: Vec<f32>,
     pub frame_rms: Vec<f32>,
+    pub flux: Vec<f32>,
 }
 
 /// Run bandpass filter + multi-candidate YIN + Viterbi HMM decoding across `mono_16k`.
@@ -309,6 +319,8 @@ pub(crate) fn track_pitch_viterbi(
         .max(0.0002);
 
     let mut per_frame_cands: Vec<Vec<(f32, f32)>> = Vec::with_capacity(n_frames);
+    let mut spectrum = crate::spectrum::Spectrum::new();
+    let mut flux = Vec::with_capacity(n_frames);
     for (w, &rms) in windows.zip(&frame_rms) {
         if cancel.load(Ordering::Relaxed) {
             return Err(HumfolioError::new(
@@ -316,8 +328,15 @@ pub(crate) fn track_pitch_viterbi(
                 "transcription cancelled",
             ));
         }
+        flux.push(spectrum.observe(w));
         if rms >= gate {
-            per_frame_cands.push(extract_frame_candidates(w, sensitivity));
+            let mut candidates = extract_frame_candidates(w, sensitivity);
+            for (cost, midi) in &mut candidates {
+                *cost += 1.5 * (0.65 - spectrum.support(midi_to_hz(*midi))).max(0.);
+            }
+            candidates.sort_by(|a, b| a.0.total_cmp(&b.0));
+            candidates.truncate(6);
+            per_frame_cands.push(candidates);
         } else {
             per_frame_cands.push(Vec::new());
         }
@@ -408,5 +427,6 @@ pub(crate) fn track_pitch_viterbi(
         frame_midi,
         frame_f0_hz,
         frame_rms,
+        flux,
     })
 }

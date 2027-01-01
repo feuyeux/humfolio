@@ -203,6 +203,13 @@ pub(crate) struct StagedWrite {
 }
 
 impl StagedWrite {
+    pub(crate) fn target(&self) -> &Path {
+        &self.target
+    }
+    pub(crate) fn temporary_path(&self) -> &Path {
+        &self.tmp_path
+    }
+
     pub(crate) fn stage(target: &Path, bytes: &[u8], fault: WriteFault) -> Result<Self> {
         let parent = target.parent().ok_or_else(|| {
             HumfolioError::new(

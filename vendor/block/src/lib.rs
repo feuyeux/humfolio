@@ -79,16 +79,23 @@ pub trait BlockArguments: Sized {
     ///
     /// Unsafe because `block` must point to a valid `Block` and this invokes
     /// foreign code whose safety the compiler cannot verify.
+    // SAFETY: Implementors must invoke a live block using its exact C argument and result types.
     unsafe fn call_block<R>(self, block: *mut Block<Self, R>) -> R;
 }
 
 macro_rules! block_args_impl {
     ($($a:ident : $t:ident),*) => (
         impl<$($t),*> BlockArguments for ($($t,)*) {
+            // SAFETY: The caller guarantees a live block whose invoke signature matches this tuple.
             unsafe fn call_block<R>(self, block: *mut Block<Self, R>) -> R {
+                // SAFETY: The C block header starts at offset zero and contains this exact typed function pointer.
                 let invoke: unsafe extern "C" fn(*mut Block<Self, R> $(, $t)*) -> R = {
-                    let base = block as *mut BlockBase<Self, R>;
-                    mem::transmute((*base).invoke)
+                    // SAFETY: Apple Blocks use pointer-sized C function slots, initialized with this ABI.
+                    let base = block as *const BlockBase<
+                        // SAFETY: Restore the exact signature erased in into_concrete_block.
+                        unsafe extern "C" fn(*mut Block<Self, R> $(, $t)*) -> R
+                    >;
+                    (*base).invoke
                 };
                 let ($($a,)*) = self;
                 invoke(block $(, $a)*)
@@ -112,18 +119,18 @@ block_args_impl!(a: A, b: B, c: C, d: D, e: E, f: F, g: G, h: H, i: I, j: J, k: 
 block_args_impl!(a: A, b: B, c: C, d: D, e: E, f: F, g: G, h: H, i: I, j: J, k: K, l: L);
 
 #[repr(C)]
-struct BlockBase<A, R> {
+struct BlockBase<Invoke> {
     isa: *const Class,
     flags: c_int,
     _reserved: c_int,
-    invoke: unsafe extern "C" fn(*mut Block<A, R>, ...) -> R,
+    invoke: Invoke,
 }
 
 /// An Objective-C block that takes arguments of `A` when called and
 /// returns a value of `R`.
 #[repr(C)]
 pub struct Block<A, R> {
-    _base: PhantomData<BlockBase<A, R>>,
+    _base: PhantomData<(*const Class, fn(A) -> R)>,
 }
 
 impl<A: BlockArguments, R> Block<A, R> where A: BlockArguments {
@@ -133,6 +140,7 @@ impl<A: BlockArguments, R> Block<A, R> where A: BlockArguments {
     /// doesn't violate any of Rust's safety rules. For example, if this block
     /// is shared with multiple references, the caller must ensure that calling
     /// it will not cause a data race.
+    // SAFETY: The caller must verify the foreign ABI, closure lifetime and aliasing requirements above.
     pub unsafe fn call(&self, args: A) -> R {
         args.call_block(self as *const _ as *mut _)
     }
@@ -150,6 +158,7 @@ impl<A, R> RcBlock<A, R> {
     /// Unsafe because `ptr` must point to a valid `Block` and must have a +1
     /// reference count or it will be overreleased when the `RcBlock` is
     /// dropped.
+    // SAFETY: Caller transfers one non-null, live, owned block reference to this wrapper.
     pub unsafe fn new(ptr: *mut Block<A, R>) -> Self {
         RcBlock { ptr: ptr }
     }
@@ -157,6 +166,7 @@ impl<A, R> RcBlock<A, R> {
     /// Constructs an `RcBlock` by copying the given block.
     ///
     /// Unsafe because `ptr` must point to a valid `Block`.
+    // SAFETY: Caller supplies a live block. The runtime returns a retained heap block.
     pub unsafe fn copy(ptr: *mut Block<A, R>) -> Self {
         let ptr = _Block_copy(ptr as *const c_void) as *mut Block<A, R>;
         RcBlock { ptr: ptr }
@@ -165,6 +175,7 @@ impl<A, R> RcBlock<A, R> {
 
 impl<A, R> Clone for RcBlock<A, R> {
     fn clone(&self) -> RcBlock<A, R> {
+        // SAFETY: The existing owner keeps the block alive until the runtime acquires a second reference.
         unsafe {
             RcBlock::copy(self.ptr)
         }
@@ -175,12 +186,14 @@ impl<A, R> Deref for RcBlock<A, R> {
     type Target = Block<A, R>;
 
     fn deref(&self) -> &Block<A, R> {
+        // SAFETY: Construction requires a live retained pointer and the borrow cannot outlive its owner.
         unsafe { &*self.ptr }
     }
 }
 
 impl<A, R> Drop for RcBlock<A, R> {
     fn drop(&mut self) {
+        // SAFETY: This balances exactly the one reference acquired at construction or clone.
         unsafe {
             _Block_release(self.ptr as *const c_void);
         }
@@ -206,6 +219,7 @@ macro_rules! concrete_block_impl {
             type Ret = R;
 
             fn into_concrete_block(self) -> ConcreteBlock<($($t,)*), R, X> {
+                // SAFETY: The runtime passes the pointer of the originating concrete block and the exact tuple arguments.
                 unsafe extern "C" fn $f<$($t,)* R, X>(
                         block_ptr: *mut ConcreteBlock<($($t,)*), R, X>
                         $(, $a: $t)*) -> R
@@ -214,9 +228,11 @@ macro_rules! concrete_block_impl {
                     (block.closure)($($a),*)
                 }
 
+                // SAFETY: This monomorphized trampoline has exactly the ABI of the tuple and return type.
                 let f: unsafe extern "C" fn(*mut ConcreteBlock<($($t,)*), R, X> $(, $a: $t)*) -> R = $f;
+                // SAFETY: The pointer is only restored by the matching tuple implementation of call_block.
                 unsafe {
-                    ConcreteBlock::with_invoke(mem::transmute(f), self)
+                    ConcreteBlock::with_invoke(f as *const c_void, self)
                 }
             }
         }
@@ -241,7 +257,8 @@ concrete_block_impl!(concrete_block_invoke_args12, a: A, b: B, c: C, d: D, e: E,
 /// constructed on the stack.
 #[repr(C)]
 pub struct ConcreteBlock<A, R, F> {
-    base: BlockBase<A, R>,
+    base: BlockBase<*const c_void>,
+    signature: PhantomData<fn(A) -> R>,
     descriptor: Box<BlockDescriptor<ConcreteBlock<A, R, F>>>,
     closure: F,
 }
@@ -260,7 +277,8 @@ impl<A, R, F> ConcreteBlock<A, R, F> {
     /// Constructs a `ConcreteBlock` with the given invoke function and closure.
     /// Unsafe because the caller must ensure the invoke function takes the
     /// correct arguments.
-    unsafe fn with_invoke(invoke: unsafe extern "C" fn(*mut Self, ...) -> R,
+    // SAFETY: Only a trampoline for this exact closure, argument list and result may be installed.
+    unsafe fn with_invoke(invoke: *const c_void,
             closure: F) -> Self {
         ConcreteBlock {
             base: BlockBase {
@@ -268,8 +286,9 @@ impl<A, R, F> ConcreteBlock<A, R, F> {
                 // 1 << 25 = BLOCK_HAS_COPY_DISPOSE
                 flags: 1 << 25,
                 _reserved: 0,
-                invoke: mem::transmute(invoke),
+                invoke,
             },
+            signature: PhantomData,
             descriptor: Box::new(BlockDescriptor::new()),
             closure: closure,
         }
@@ -279,6 +298,7 @@ impl<A, R, F> ConcreteBlock<A, R, F> {
 impl<A, R, F> ConcreteBlock<A, R, F> where F: 'static {
     /// Copy self onto the heap as an `RcBlock`.
     pub fn copy(self) -> RcBlock<A, R> {
+        // SAFETY: The source lives through _Block_copy, then ownership of all fields moves to the heap copy.
         unsafe {
             let mut block = self;
             let copied = RcBlock::copy(&mut *block);
@@ -293,8 +313,9 @@ impl<A, R, F> ConcreteBlock<A, R, F> where F: 'static {
 
 impl<A, R, F> Clone for ConcreteBlock<A, R, F> where F: Clone {
     fn clone(&self) -> Self {
+        // SAFETY: The cloned capture has the same type, so its trampoline signature and layout are identical.
         unsafe {
-            ConcreteBlock::with_invoke(mem::transmute(self.base.invoke),
+            ConcreteBlock::with_invoke(self.base.invoke,
                 self.closure.clone())
         }
     }
@@ -304,21 +325,25 @@ impl<A, R, F> Deref for ConcreteBlock<A, R, F> {
     type Target = Block<A, R>;
 
     fn deref(&self) -> &Block<A, R> {
+        // SAFETY: The repr(C) block header is the first field and remains live for this shared borrow.
         unsafe { &*(&self.base as *const _ as *const Block<A, R>) }
     }
 }
 
 impl<A, R, F> DerefMut for ConcreteBlock<A, R, F> {
     fn deref_mut(&mut self) -> &mut Block<A, R> {
+        // SAFETY: The first field is the block header and the exclusive borrow prevents aliasing.
         unsafe { &mut *(&mut self.base as *mut _ as *mut Block<A, R>) }
     }
 }
 
+// SAFETY: The runtime calls dispose once on the last heap reference after the stack source was forgotten.
 unsafe extern "C" fn block_context_dispose<B>(block: &mut B) {
     // Read the block onto the stack and let it drop
     ptr::read(block);
 }
 
+// SAFETY: The runtime has already copied the bytes and the stack owner relinquishes ownership.
 unsafe extern "C" fn block_context_copy<B>(_dst: &mut B, _src: &B) {
     // The runtime memmoves the src block into the dst block, nothing to do
 }
@@ -327,7 +352,9 @@ unsafe extern "C" fn block_context_copy<B>(_dst: &mut B, _src: &B) {
 struct BlockDescriptor<B> {
     _reserved: c_ulong,
     block_size: c_ulong,
+    // SAFETY: The runtime passes two live regions of this descriptor's declared size.
     copy_helper: unsafe extern "C" fn(&mut B, &B),
+    // SAFETY: The runtime invokes disposal exactly once for the retained allocation.
     dispose_helper: unsafe extern "C" fn(&mut B),
 }
 
@@ -350,6 +377,7 @@ mod tests {
     #[test]
     fn test_call_block() {
         let block = get_int_block_with(13);
+        // SAFETY: The fixture returns an owned zero-argument block producing an i32.
         unsafe {
             assert!(block.call(()) == 13);
         }
@@ -358,6 +386,7 @@ mod tests {
     #[test]
     fn test_call_block_args() {
         let block = get_add_block_with(13);
+        // SAFETY: The fixture returns an owned one-argument block accepting and producing an i32.
         unsafe {
             assert!(block.call((2,)) == 15);
         }

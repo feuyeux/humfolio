@@ -1,8 +1,10 @@
-# Vendored unmodified crate block 0.1.6 (MIT, https://github.com/SSheldon/rust-block)
-# with a minimal local patch in src/lib.rs: `Class` is a zero-sized struct
+# Vendored crate block 0.1.6 (MIT, https://github.com/SSheldon/rust-block)
+# with local patches in src/lib.rs: `Class` is a zero-sized struct
 # rather than an empty enum, so the `_NSConcreteStackBlock` static no longer
 # triggers the `uninhabited_static` future-incompatibility lint, and bare
-# `extern` items spell out `extern "C"`.
+# `extern` items spell out `extern "C"`. The C invoke slot is now stored as an
+# opaque pointer and read through the tuple-specific repr(C) header instead
+# of transmuting variadic pointers. The Apple ABI is tested by the audit script.
 [package]
 name = "block"
 version = "0.1.6"

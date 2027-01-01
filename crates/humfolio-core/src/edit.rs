@@ -2,6 +2,8 @@
 
 //! Normative `EditOp` execution, undo/redo stacks (>= 100 steps), and `ForkDraft` (`01 R05-R07 / 02 §8.4`).
 
+mod rebeat;
+
 use serde::{Deserialize, Serialize};
 
 use crate::{
@@ -9,8 +11,16 @@ use crate::{
     Melody, Meter, Result, ScoreNote, MAX_MIDI_PITCH, MIN_UNDO_DEPTH,
 };
 
-/// Strategy for handling note overlaps during `RebeatCommit` (`01 R06`).
+/// An individual conflict is identified by the earlier event (stable note order).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ConflictChoice {
+    Shorten,
+    Skip,
+}
+
+/// Strategy for handling note overlaps during `RebeatCommit` (`01 R06`).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum OverlapResolution {
     /// Pause and report `NOTE_OVERLAP` with conflicting event IDs so user chooses.
@@ -19,6 +29,8 @@ pub enum OverlapResolution {
     ShortenPrevious,
     /// Skip re-gridding the conflicting note while preserving its original position.
     SkipConflicting,
+    /// Replay the choices from a preview and stop on the next undecided pair.
+    PerConflict(std::collections::BTreeMap<String, ConflictChoice>),
 }
 
 /// Normative `EditOp` enum (`02 §8.4`).
@@ -492,16 +504,7 @@ fn apply_mutating_op(draft: &mut Draft, op: EditOp) -> Result<Option<(u64, u64)>
                 draft.pickup_ticks %= m.bar_ticks();
             }
             if !anchors.is_empty() {
-                if anchors.len() < 2
-                    || anchors
-                        .windows(2)
-                        .any(|w| w[1].tick <= w[0].tick || w[1].frame <= w[0].frame)
-                {
-                    return Err(HumfolioError::new(
-                        ErrorCode::InvalidBeatMap,
-                        "rebeat anchors must strictly increase on tick and frame",
-                    ));
-                }
+                rebeat::project(draft, anchors, &overlap_resolution)?;
                 draft.has_beat_grid = true;
             }
             if let Some(offset) = downbeat_offset {
@@ -509,60 +512,8 @@ fn apply_mutating_op(draft: &mut Draft, op: EditOp) -> Result<Option<(u64, u64)>
                 draft.pickup_ticks = offset % bar;
                 draft.has_beat_grid = true;
             }
-            // Re-validate notes and resolve overlaps if requested (`R06`).
-            draft.notes.sort_by(|a, b| {
-                a.onset_tick
-                    .cmp(&b.onset_tick)
-                    .then_with(|| a.event_id.cmp(&b.event_id))
-            });
-            for i in 0..draft.notes.len().saturating_sub(1) {
-                let cur_end = draft.notes[i].onset_tick + draft.notes[i].duration_tick;
-                let next_onset = draft.notes[i + 1].onset_tick;
-                if cur_end > next_onset {
-                    match overlap_resolution {
-                        OverlapResolution::PauseOnConflict => {
-                            return Err(HumfolioError::new(
-                                ErrorCode::NoteOverlap,
-                                format!(
-                                    "rebeat overlap between '{}' and '{}'",
-                                    draft.notes[i].event_id,
-                                    draft.notes[i + 1].event_id
-                                ),
-                            )
-                            .with_events(vec![
-                                draft.notes[i].event_id.clone(),
-                                draft.notes[i + 1].event_id.clone(),
-                            ]));
-                        }
-                        OverlapResolution::ShortenPrevious => {
-                            if next_onset <= draft.notes[i].onset_tick {
-                                return Err(HumfolioError::new(
-                                    ErrorCode::NoteOverlap,
-                                    "cannot shorten previous note to zero duration",
-                                )
-                                .with_events(vec![
-                                    draft.notes[i].event_id.clone(),
-                                    draft.notes[i + 1].event_id.clone(),
-                                ]));
-                            }
-                            draft.notes[i].duration_tick = next_onset - draft.notes[i].onset_tick;
-                        }
-                        OverlapResolution::SkipConflicting => {
-                            // Leave unchanged only if caller aborts this note; still enforce no overlap.
-                            return Err(HumfolioError::new(
-                                ErrorCode::NoteOverlap,
-                                format!(
-                                    "conflicting note '{}' skipped; resolve overlap before committing",
-                                    draft.notes[i + 1].event_id
-                                ),
-                            )
-                            .with_events(vec![
-                                draft.notes[i].event_id.clone(),
-                                draft.notes[i + 1].event_id.clone(),
-                            ]));
-                        }
-                    }
-                }
+            if !draft.notes.is_empty() {
+                validate_single_voice(&draft.notes)?;
             }
             let span = draft
                 .notes

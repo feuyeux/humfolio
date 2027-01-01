@@ -674,14 +674,22 @@ pub enum Style {
     LightPop,
     AcousticGuitar,
     WarmStrings,
+    CityPop,
+    JazzLounge,
+    Cinematic,
+    LofiChill,
 }
 
 impl Style {
-    pub const ALL: [Self; 4] = [
+    pub const ALL: [Self; 8] = [
         Self::PianoBallad,
         Self::LightPop,
         Self::AcousticGuitar,
         Self::WarmStrings,
+        Self::CityPop,
+        Self::JazzLounge,
+        Self::Cinematic,
+        Self::LofiChill,
     ];
 }
 
@@ -748,9 +756,14 @@ pub enum ChordQuality {
     Diminished,
     Sus2,
     Sus4,
+    Add9,
+    Sixth,
     Major7,
     Minor7,
     Dominant7,
+    HalfDim7,
+    Major9,
+    Minor9,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -775,9 +788,14 @@ impl ChordSymbol {
             ChordQuality::Diminished => &[0, 3, 6],
             ChordQuality::Sus2 => &[0, 2, 7],
             ChordQuality::Sus4 => &[0, 5, 7],
+            ChordQuality::Add9 => &[0, 2, 4, 7],
+            ChordQuality::Sixth => &[0, 4, 7, 9],
             ChordQuality::Major7 => &[0, 4, 7, 11],
             ChordQuality::Minor7 => &[0, 3, 7, 10],
             ChordQuality::Dominant7 => &[0, 4, 7, 10],
+            ChordQuality::HalfDim7 => &[0, 3, 6, 10],
+            ChordQuality::Major9 => &[0, 2, 4, 7, 11],
+            ChordQuality::Minor9 => &[0, 2, 3, 7, 10],
         };
         ints.iter().map(|i| (self.root_pc + i) % 12).collect()
     }
@@ -804,9 +822,14 @@ impl ChordSymbol {
             ChordQuality::Diminished => "dim",
             ChordQuality::Sus2 => "sus2",
             ChordQuality::Sus4 => "sus4",
+            ChordQuality::Add9 => "add9",
+            ChordQuality::Sixth => "6",
             ChordQuality::Major7 => "maj7",
             ChordQuality::Minor7 => "m7",
             ChordQuality::Dominant7 => "7",
+            ChordQuality::HalfDim7 => "m7b5",
+            ChordQuality::Major9 => "maj9",
+            ChordQuality::Minor9 => "m9",
         };
         format!("{root}{suf}")
     }
@@ -913,16 +936,39 @@ impl TrackRole {
     }
 
     pub const fn default_gain_db(self, style: Style) -> f32 {
-        match self {
-            Self::Bass if matches!(style, Style::AcousticGuitar) => -6.5,
-            Self::Strings if matches!(style, Style::AcousticGuitar) => -9.5,
-            Self::Drums => -3.0,
-            Self::Bass => -2.2,
-            Self::Strings => -4.5,
-            Self::Pad => -6.0,
-            Self::Pluck => -4.5,
-            Self::Guitar => -3.5,
-            Self::Piano | Self::Keyboard | Self::MelodyGuide => -1.8,
+        match (style, self) {
+            (Style::CityPop, Self::Keyboard) => -2.8,
+            (Style::CityPop, Self::Guitar) => -5.0,
+            (Style::CityPop, Self::Pad) => -7.5,
+            (Style::CityPop, Self::Bass) => -2.5,
+            (Style::CityPop, Self::Drums) => -2.8,
+
+            (Style::JazzLounge, Self::Piano) => -2.5,
+            (Style::JazzLounge, Self::Keyboard) => -5.5,
+            (Style::JazzLounge, Self::Bass) => -2.0,
+            (Style::JazzLounge, Self::Drums) => -3.5,
+
+            (Style::Cinematic, Self::Piano) => -3.0,
+            (Style::Cinematic, Self::Strings) => -3.2,
+            (Style::Cinematic, Self::Pad) => -6.8,
+            (Style::Cinematic, Self::Pluck) => -4.8,
+            (Style::Cinematic, Self::Bass) => -3.5,
+
+            (Style::LofiChill, Self::Keyboard) => -2.5,
+            (Style::LofiChill, Self::Guitar) => -4.5,
+            (Style::LofiChill, Self::Pad) => -7.0,
+            (Style::LofiChill, Self::Pluck) => -5.5,
+            (Style::LofiChill, Self::Drums) => -4.2,
+
+            (Style::AcousticGuitar, Self::Bass) => -6.5,
+            (Style::AcousticGuitar, Self::Strings) => -9.5,
+            (_, Self::Drums) => -3.0,
+            (_, Self::Bass) => -2.2,
+            (_, Self::Strings) => -4.5,
+            (_, Self::Pad) => -6.0,
+            (_, Self::Pluck) => -4.5,
+            (_, Self::Guitar) => -3.5,
+            (_, Self::Piano | Self::Keyboard | Self::MelodyGuide) => -1.8,
         }
     }
 }

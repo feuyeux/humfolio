@@ -584,6 +584,55 @@ fn mains_hum_and_background_noise_do_not_cause_octave_jumps() {
 }
 
 #[test]
+fn subprocess_worker_cancellation_and_timeout_recover_cleanly() {
+    let tmp = TempDir::new().unwrap();
+    let wav_path = tmp.path().join("cancel_timeout.wav");
+    let decoded = synth_melody_48k(&[(0.4, 4.4, 60)], 6.0);
+    write_wav_pcm16_mono(&wav_path, &decoded.interleaved, SAMPLE_RATE as u32);
+
+    let bin = PathBuf::from(env!("CARGO_BIN_EXE_humfolio_infer_worker"));
+    let mut client = SubprocessWorkerClient::new(bin);
+    let req = WorkerRequest {
+        audio_path: wav_path,
+        project_id: "p_cancel".into(),
+        clip_id: "c_cancel".into(),
+        start_frame: 0,
+        end_frame: 5 * SAMPLE_RATE,
+    };
+
+    // Immediate cancellation terminates the child and reports InvalidTransition.
+    let cancel_err = client
+        .transcribe_cancellable(
+            &req,
+            None,
+            humfolio_infer::TranscriptionSensitivity::Balanced,
+            &AtomicBool::new(true),
+            std::time::Duration::from_secs(10),
+        )
+        .unwrap_err();
+    assert_eq!(cancel_err.code, ErrorCode::InvalidTransition);
+
+    // Tiny timeout terminates the child, increments restart_count, and returns ModelUnavailable.
+    let before_restarts = client.restart_count();
+    let timeout_err = client
+        .transcribe_cancellable(
+            &req,
+            None,
+            humfolio_infer::TranscriptionSensitivity::Balanced,
+            &AtomicBool::new(false),
+            std::time::Duration::from_millis(1),
+        )
+        .unwrap_err();
+    assert_eq!(timeout_err.code, ErrorCode::ModelUnavailable);
+    assert_eq!(client.restart_count(), before_restarts + 1);
+
+    // Subsequent call recovers cleanly on the same client.
+    let ok = client.transcribe_file(&req).unwrap();
+    assert_eq!(ok.raw_notes.len(), 1);
+    assert_eq!(ok.raw_notes[0].midi_pitch, 60);
+}
+
+#[test]
 fn breath_release_pitch_sag_does_not_create_phantom_trailing_note() {
     // Sustained Bb2 (46) for 1.1 s ending in a quiet 100 ms breath fall-off (-1.2 st, 35% RMS)
     // must remain a single Bb2 note rather than emitting a spurious A2 tail.

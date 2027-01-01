@@ -1,0 +1,6 @@
+[
+ {"id":"steady","pitches":[61,64,67,62,68,69,65,63]},
+ {"id":"repeat","pitches":[66,66,66,66,70,70,65,65],"step":12000},
+ {"id":"pickup","pitches":[67,61,65,69,62,66,70],"beats":3,"pickup":1},
+ {"id":"silence","pitches":[]}
+]

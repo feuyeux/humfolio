@@ -7,8 +7,9 @@
 //!   and fills the pre-allocated SPSC ring buffer.
 //! - The CPAL callback converts samples and advances the playhead only as the ring drains.
 
+use crate::{mix::FeederMix, PlaybackMix};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::Arc;
+use std::sync::{mpsc, Arc, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
@@ -50,12 +51,18 @@ struct OutputCallback {
     head: Arc<AtomicU64>,
     playing: Arc<AtomicBool>,
     drain_until: Option<Instant>,
+    end: Arc<AtomicU64>,
 }
 
 impl OutputCallback {
     fn render<T: Copy>(&mut self, out: &mut [T], latency: Duration, convert: impl Fn(f32) -> T) {
         let now = Instant::now();
         let frames = out.len() / self.channels;
+        if !self.playing.load(Ordering::Acquire) {
+            // A prepared or cancelled stream never consumes staged audio.
+            out.fill(convert(0.0));
+            return;
+        }
         if let Some(deadline) = self.drain_until {
             out.fill(convert(0.0));
             if now >= deadline {
@@ -72,6 +79,7 @@ impl OutputCallback {
             }
             let delivered = read / self.channels;
             self.consumed += delivered as u64;
+            self.timeline.end = self.end.load(Ordering::Acquire);
             let pos = self.timeline.source_frame(self.consumed);
             self.head.store(pos.round() as u64, Ordering::Relaxed);
             if pos >= self.timeline.end as f64 {
@@ -91,20 +99,26 @@ impl OutputCallback {
     }
 }
 
-/// Active playback handle owning the CPAL stream and background feeder thread.
-#[expect(
-    missing_debug_implementations,
-    reason = "owns a platform CPAL stream that intentionally does not implement Debug"
-)]
+/// A bounded mailbox coalesces rapid slider changes. It is shared only
+/// between the foreground and feeder threads, never the callback.
+#[derive(Default, Debug)]
+struct Updates {
+    next: Option<PlaybackMix>,
+    closed: bool,
+}
+
+/// The OS stream remains on its creating thread, including on platforms
+/// where CPAL streams are !Send. Only the control handle crosses threads.
+#[derive(Debug)]
 pub struct AudioPlayer {
-    _stream: Option<Stream>,
-    feeder: Option<JoinHandle<()>>,
+    owner: thread::Thread,
     stop_flag: Arc<AtomicBool>,
     playing: Arc<AtomicBool>,
     stream_lost: Arc<AtomicBool>,
     playhead_frame_48k: Arc<AtomicU64>,
     telemetry: Arc<RtTelemetry>,
     device_sr: u64,
+    updates: Arc<Mutex<Updates>>,
 }
 
 impl AudioPlayer {
@@ -115,6 +129,113 @@ impl AudioPlayer {
         loop_range: Option<(u64, u64)>,
         device_name: Option<&str>,
     ) -> Result<Self> {
+        Self::start_mix_48k(
+            PlaybackMix::stereo(stereo_48k),
+            start_frame,
+            loop_range,
+            device_name,
+        )
+    }
+
+    /// Switch sources or apply new stem gains without restarting the device clock.
+    pub fn replace_mix(&self, mix: PlaybackMix) -> Result<()> {
+        if self.is_stream_lost() {
+            return Err(HumfolioError::new(
+                ErrorCode::DeviceLost,
+                "output device lost",
+            ));
+        }
+        let mut updates = self
+            .updates
+            .lock()
+            .map_err(|_| HumfolioError::new(ErrorCode::DeviceLost, "audio feeder unavailable"))?;
+        if updates.closed || !self.is_playing() || mix.frames() == 0 {
+            return Err(HumfolioError::new(
+                ErrorCode::InvalidTransition,
+                "playback has ended or mix is empty",
+            ));
+        }
+        updates.next = Some(mix);
+        Ok(())
+    }
+
+    pub fn start_mix_48k(
+        mix: PlaybackMix,
+        start_frame: u64,
+        loop_range: Option<(u64, u64)>,
+        device_name: Option<&str>,
+    ) -> Result<Self> {
+        let player = Self::prepare_mix_48k(mix, start_frame, loop_range, device_name)?;
+        player.activate()?;
+        Ok(player)
+    }
+
+    /// Call on a worker. Opens the device and primes its ring without
+    /// advancing the cursor. Dropping a stale job does not play a sample.
+    pub fn prepare_mix_48k(
+        mix: PlaybackMix,
+        start_frame: u64,
+        loop_range: Option<(u64, u64)>,
+        device_name: Option<&str>,
+    ) -> Result<Self> {
+        let name = device_name.map(str::to_owned);
+        let (publish, prepared) = mpsc::sync_channel(1);
+        thread::Builder::new()
+            .name("humfolio-output".into())
+            .spawn(move || {
+                match Self::open(mix, start_frame, loop_range, name.as_deref()) {
+                    Ok((player, stream, feeder)) => {
+                        let stop = Arc::clone(&player.stop_flag);
+                        let lost = Arc::clone(&player.stream_lost);
+                        if publish.send(Ok(player)).is_ok() {
+                            while !stop.load(Ordering::Acquire) {
+                                thread::park();
+                            }
+                        }
+                        drop(stream);
+                        feeder.thread().unpark();
+                        if feeder.join().is_err() {
+                            lost.store(true, Ordering::Release);
+                        }
+                    }
+                    Err(error) => {
+                        // The receiver may have gone away after an OS timeout.
+                        drop(publish.send(Err(error)));
+                    }
+                }
+            })
+            .map_err(|e| {
+                HumfolioError::new(ErrorCode::DeviceLost, format!("output thread failed: {e}"))
+            })?;
+        prepared.recv_timeout(Duration::from_secs(5)).map_err(|e| {
+            HumfolioError::new(ErrorCode::DeviceLost, format!("opening output failed: {e}"))
+        })?
+    }
+
+    /// Commit a prepared stream after checking the project and job revision.
+    pub fn activate(&self) -> Result<()> {
+        if self.is_stream_lost() || self.stop_flag.load(Ordering::Acquire) {
+            return Err(HumfolioError::new(
+                ErrorCode::DeviceLost,
+                "output device lost",
+            ));
+        }
+        self.playing.store(true, Ordering::Release);
+        Ok(())
+    }
+
+    fn open(
+        mix: PlaybackMix,
+        start_frame: u64,
+        loop_range: Option<(u64, u64)>,
+        device_name: Option<&str>,
+    ) -> Result<(Self, Stream, JoinHandle<()>)> {
+        if mix.frames() == 0 {
+            return Err(HumfolioError::new(
+                ErrorCode::ClipRange,
+                "empty playback buffer",
+            ));
+        }
         let host = cpal::default_host();
         let device = match device_name {
             Some(target) => host
@@ -141,31 +262,39 @@ impl AudioPlayer {
             HumfolioError::new(ErrorCode::DeviceLost, format!("output config error: {e}"))
         })?;
         let dev_sr = u64::from(supported.sample_rate().0);
-        let dev_ch = usize::from(supported.channels()).max(1);
+        let dev_ch = usize::from(supported.channels());
+        if dev_sr == 0 || dev_ch == 0 {
+            return Err(HumfolioError::new(
+                ErrorCode::DeviceLost,
+                "invalid output device format",
+            ));
+        }
         let sample_fmt = supported.sample_format();
         let config: StreamConfig = supported.into();
 
-        // Pre-allocate ~300 ms SPSC ring buffer outside the callback (`02 §5.2`)
-        let cap_samples = ((dev_sr as usize * dev_ch) / 3).max(8192);
+        // Bound control latency while leaving room for larger device callbacks.
+        let cap_samples = (dev_sr as usize / 25).max(2048) * dev_ch;
         let (mut prod, rt_node) = create_playback_ring(cap_samples);
         let telemetry = Arc::clone(prod.telemetry());
 
         let stop_flag = Arc::new(AtomicBool::new(false));
-        let playing = Arc::new(AtomicBool::new(true));
+        let playing = Arc::new(AtomicBool::new(false));
         let stream_lost = Arc::new(AtomicBool::new(false));
-        let src_frames = stereo_48k.len() / 2;
+        let src_frames = mix.frames();
         let end = src_frames as u64;
         let loop_range = loop_range
             .map(|(lo, hi)| (lo, hi.min(end)))
             .filter(|(lo, hi)| hi > lo);
-        let timeline = Timeline {
+        let mut timeline = Timeline {
             start: start_frame.min(end),
             end: loop_range.map_or(end, |(_, hi)| hi),
             loop_start: loop_range.map(|(lo, _)| lo),
             rate: dev_sr,
         };
         let playhead_frame_48k = Arc::new(AtomicU64::new(timeline.source_frame(0).round() as u64));
+        let end = Arc::new(AtomicU64::new(timeline.end));
         let mut callback = OutputCallback {
+            end: Arc::clone(&end),
             node: rt_node,
             timeline,
             channels: dev_ch,
@@ -177,53 +306,89 @@ impl AudioPlayer {
         };
         let feeder_stop = Arc::clone(&stop_flag);
         let feeder_lost = Arc::clone(&stream_lost);
-        let mut produced = 0;
-
-        let feeder = thread::spawn(move || {
-            let chunk_frames = 512usize;
-            let mut staging = vec![0.0f32; chunk_frames * dev_ch];
-            while !feeder_stop.load(Ordering::Relaxed) && !feeder_lost.load(Ordering::Relaxed) {
-                if prod.vacant_len() < staging.len() {
-                    thread::sleep(Duration::from_millis(3));
-                    continue;
-                }
-                let mut produced_frames = 0usize;
-                for i in 0..chunk_frames {
-                    let cursor_f = timeline.source_frame(produced);
-                    if cursor_f >= timeline.end as f64 {
-                        if i > 0 {
-                            prod.push_samples(&staging[..i * dev_ch]);
+        let updates = Arc::new(Mutex::new(Updates::default()));
+        let inbox = Arc::clone(&updates);
+        let (ready, prefilled) = mpsc::sync_channel(1);
+        let feeder = thread::Builder::new()
+            .name("humfolio-playback".into())
+            .spawn(move || {
+                let mut changed = FeederMix::new(mix, dev_sr);
+                let mut produced = 0;
+                let mut ready = Some(ready);
+                let chunk_frames = 256usize;
+                let mut staging = vec![0.0f32; chunk_frames * dev_ch];
+                while !feeder_stop.load(Ordering::Relaxed) && !feeder_lost.load(Ordering::Relaxed) {
+                    if prod.vacant_len() < staging.len() {
+                        thread::park_timeout(Duration::from_millis(1));
+                        continue;
+                    }
+                    if changed.ready() {
+                        let Ok(mut pending) = inbox.lock() else {
+                            feeder_lost.store(true, Ordering::Relaxed);
+                            return;
+                        };
+                        if let Some(next) = pending.next.take() {
+                            if timeline.loop_start.is_none() {
+                                timeline.end = next.frames() as u64;
+                                end.store(timeline.end, Ordering::Release);
+                            }
+                            changed.switch(next);
                         }
+                    }
+                    let mut n = 0;
+                    for frame in staging.chunks_exact_mut(dev_ch) {
+                        let cursor = timeline.source_frame(produced);
+                        if cursor >= timeline.end as f64 {
+                            break;
+                        }
+                        let [l, r] = changed.sample(cursor);
+                        if dev_ch == 1 {
+                            frame[0] = 0.5 * (l + r);
+                        } else {
+                            frame[0] = l;
+                            frame[1] = r;
+                        }
+                        produced += 1;
+                        n += dev_ch;
+                    }
+                    let finished = timeline.source_frame(produced) >= timeline.end as f64;
+                    if finished {
+                        if let Ok(mut pending) = inbox.lock() {
+                            pending.closed = true;
+                        }
+                    }
+                    if prod.push_samples(&staging[..n]) != n {
+                        feeder_lost.store(true, Ordering::Release);
                         return;
                     }
-                    let idx0 = (cursor_f.floor() as usize).min(src_frames.saturating_sub(1));
-                    let idx1 = (idx0 + 1).min(src_frames.saturating_sub(1));
-                    let frac = (cursor_f - idx0 as f64) as f32;
-                    let l = stereo_48k[idx0 * 2] * (1.0 - frac) + stereo_48k[idx1 * 2] * frac;
-                    let r =
-                        stereo_48k[idx0 * 2 + 1] * (1.0 - frac) + stereo_48k[idx1 * 2 + 1] * frac;
-                    for c in 0..dev_ch {
-                        staging[i * dev_ch + c] = if dev_ch == 1 {
-                            0.5 * (l + r)
-                        } else if c == 0 {
-                            l
-                        } else if c == 1 {
-                            r
-                        } else {
-                            0.0
-                        };
+                    // Prime at least a typical device block (or the whole short clip).
+                    if finished || produced >= 1024 {
+                        if let Some(tx) = ready.take() {
+                            if tx.send(()).is_err() {
+                                return;
+                            }
+                        }
                     }
-                    produced += 1;
-                    produced_frames += 1;
+                    if finished {
+                        return;
+                    }
                 }
-                if produced_frames > 0 {
-                    let _ = prod.push_samples(&staging[..produced_frames * dev_ch]);
-                }
-            }
-        });
-
-        // Wait briefly for initial prefill (~10 ms)
-        thread::sleep(Duration::from_millis(12));
+            })
+            .map_err(|e| {
+                HumfolioError::new(
+                    ErrorCode::DeviceLost,
+                    format!("playback feeder failed: {e}"),
+                )
+            })?;
+        prefilled
+            .recv_timeout(Duration::from_secs(1))
+            .map_err(|e| {
+                stop_flag.store(true, Ordering::Release);
+                HumfolioError::new(
+                    ErrorCode::DeviceLost,
+                    format!("playback prefill failed: {e}"),
+                )
+            })?;
 
         let err_lost = Arc::clone(&stream_lost);
         let err_cb = move |_err: cpal::StreamError| {
@@ -285,16 +450,20 @@ impl AudioPlayer {
             HumfolioError::new(ErrorCode::DeviceLost, format!("stream.play failed: {e}"))
         })?;
 
-        Ok(Self {
-            _stream: Some(stream),
-            feeder: Some(feeder),
-            stop_flag,
-            playing,
-            stream_lost,
-            playhead_frame_48k,
-            telemetry,
-            device_sr: dev_sr,
-        })
+        Ok((
+            Self {
+                owner: thread::current(),
+                stop_flag,
+                playing,
+                stream_lost,
+                playhead_frame_48k,
+                telemetry,
+                device_sr: dev_sr,
+                updates,
+            },
+            stream,
+            feeder,
+        ))
     }
 
     /// Build a sequential 48 kHz stereo A/B comparison buffer: vocal -> `gap_ms` (220 ms) silence -> piano (`02 §7.5`).
@@ -340,23 +509,18 @@ impl AudioPlayer {
         self.telemetry.snapshot(0, self.device_sr)
     }
 
-    pub fn stop(mut self) {
-        self.shutdown_internal();
-    }
-
-    fn shutdown_internal(&mut self) {
-        self.stop_flag.store(true, Ordering::Relaxed);
-        self.playing.store(false, Ordering::Relaxed);
-        self._stream.take(); // Immediately releases audio stream & stops hanging notes
-        if let Some(h) = self.feeder.take() {
-            let _ = h.join();
-        }
+    pub fn stop(self) {
+        drop(self);
     }
 }
 
 impl Drop for AudioPlayer {
     fn drop(&mut self) {
-        self.shutdown_internal();
+        // Do not wait for platform teardown or deallocation of large stems
+        // on the UI thread. The callback starts outputting silence at once.
+        self.playing.store(false, Ordering::Release);
+        self.stop_flag.store(true, Ordering::Release);
+        self.owner.unpark();
     }
 }
 
@@ -369,6 +533,7 @@ mod tests {
         let (mut producer, node) = create_playback_ring(32_000);
         let mut callback = OutputCallback {
             node,
+            end: Arc::new(AtomicU64::new(12_000)),
             timeline: Timeline {
                 start: 0,
                 end: 12_000,
@@ -387,7 +552,12 @@ mod tests {
         assert_eq!(producer.push_samples(&audio), audio.len());
         drop(producer);
         assert_eq!(callback.head.load(Ordering::Relaxed), 0);
-        let mut output = [0.; 512];
+        let mut output = [1.; 512];
+        callback.playing.store(false, Ordering::Release);
+        callback.render(&mut output, Duration::ZERO, |s| s);
+        assert_eq!(output, [0.; 512]);
+        assert_eq!(callback.consumed, 0);
+        callback.playing.store(true, Ordering::Release);
         for n in 1..=46 {
             callback.render(&mut output, Duration::ZERO, |s| s);
             assert_eq!(callback.head.load(Ordering::Relaxed), n * 256);

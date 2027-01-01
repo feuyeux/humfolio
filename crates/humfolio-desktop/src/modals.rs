@@ -3,11 +3,13 @@
 //! Modal dialogs: Project Library, privacy-safe Diagnostic Summary, async `JobDialog`,
 //! `RebeatDialog` (with overlap conflict two-choice), and `TapBeatDialog` for `FollowVocal`.
 
+mod rebeat;
+
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use dioxus::prelude::*;
 use humfolio_core::{
-    EditOp, ErrorCode, ExportFormat, KeyMode, KeySignature, Locale, Meter, OverlapResolution,
+    EditOp, ExportFormat, KeyMode, KeySignature, Locale, Meter, OverlapResolution,
     TICKS_PER_QUARTER,
 };
 use humfolio_desktop::AppController;
@@ -108,19 +110,22 @@ pub fn render_modals(
 ) -> Element {
     let zh = ui.cat.locale == Locale::Zh;
     let active_locale = ui.cat.locale;
-    let mut overlap_err = use_signal(|| Option::<String>::None);
     let mut tap_beats_ms = use_signal(Vec::<u64>::new);
     let mut tap_beat_err = use_signal(|| Option::<String>::None);
 
     rsx! {
-        // Non-blocking background JobDialog
-        if let Some(ref job) = ui.active_job {
+        // Non-blocking background JobDialog (skip transient PreRenderCache refreshes so mixer stays live)
+        if let Some(job) = ui
+            .active_job
+            .as_ref()
+            .filter(|job| job.kind != humfolio_desktop::async_job::JobTaskKind::PreRenderCache)
+        {
             {
                 let pct = (f64::from(job.progress) * 100.0).clamp(5.0, 100.0);
                 rsx! {
                     div { class: "modal-backdrop",
                         div { class: "modal", role: "dialog", aria_modal: "true", aria_label: "Background Job Progress",
-                            h3 { if zh {"正在提取主旋律…"} else {"Extracting melody…"} }
+                            h3 { "{job.label}…" }
                             div { class: "progress-bar",
                                 div { class: "progress-fill", style: format!("width: {pct:.0}%;") }
                             }
@@ -148,7 +153,6 @@ pub fn render_modals(
                         button {
                             class: if settings.meter == Meter::FourFour { "primary" } else { "" },
                             onclick: move |_| {
-                                overlap_err.set(None);
                                 pending_score.set(Some(settings.with_meter(Meter::FourFour)));
                             },
                             "4/4"
@@ -156,7 +160,6 @@ pub fn render_modals(
                         button {
                             class: if settings.meter == Meter::ThreeFour { "primary" } else { "" },
                             onclick: move |_| {
-                                overlap_err.set(None);
                                 pending_score.set(Some(settings.with_meter(Meter::ThreeFour)));
                             },
                             "3/4"
@@ -169,7 +172,6 @@ pub fn render_modals(
                             value: "{settings.pickup_ticks}",
                             onchange: move |ev| {
                                 if let Ok(ticks) = ev.value().parse::<u64>() {
-                                    overlap_err.set(None);
                                     pending_score.set(Some(ScoreSettings {
                                         pickup_ticks: ticks % settings.meter.bar_ticks(),
                                         ..settings
@@ -195,7 +197,6 @@ pub fn render_modals(
                             button {
                                 class: if settings.key_sig == ks { "primary" } else { "" },
                                 onclick: move |_| {
-                                    overlap_err.set(None);
                                     pending_score.set(Some(ScoreSettings {
                                         key_sig: ks,
                                         ..settings
@@ -205,54 +206,8 @@ pub fn render_modals(
                             }
                         }
                     }
-                    if let Some(ref conflict) = *overlap_err.read() {
-                        div { class: "warn-bar", role: "alert",
-                            strong { if zh {"音符出现重叠"} else {"Overlap conflict: {conflict}"} }
-                            div { class: "controls",
-                                button {
-                                    class: "primary",
-                                    onclick: move |_| {
-                                        match ctrl.write().apply_edit(settings.edit(OverlapResolution::ShortenPrevious)) {
-                                            Ok(_) => {
-                                                overlap_err.set(None);
-                                                pending_score.set(None);
-                                                status_msg.set(String::new());
-                                            }
-                                            Err(e) => status_msg.set(format!("{e}")),
-                                        }
-                                    },
-                                    if zh {"缩短前一个音符"} else {"Shorten Previous Note"}
-                                }
-                                button {
-                                    onclick: move |_| {
-                                        overlap_err.set(None);
-                                        pending_score.set(None);
-                                    },
-                                    if zh {"取消调整"} else {"Abort Rebeat"}
-                                }
-                            }
-                        }
-                    } else {
-                        div { class: "controls",
-                            button {
-                                class: "primary",
-                                onclick: move |_| {
-                                    match ctrl.write().apply_edit(settings.edit(OverlapResolution::PauseOnConflict)) {
-                                        Ok(_) => {
-                                            overlap_err.set(None);
-                                            pending_score.set(None);
-                                            status_msg.set(String::new());
-                                        }
-                                        Err(e) if e.code == ErrorCode::NoteOverlap => {
-                                            overlap_err.set(Some(e.message));
-                                        }
-                                        Err(e) => status_msg.set(format!("{e}")),
-                                    }
-                                },
-                                if zh {"应用"} else {"Apply"}
-                            }
-                            button { onclick: move |_| { overlap_err.set(None); pending_score.set(None); }, if zh {"关闭"} else {"Close"} }
-                        }
+                    rebeat::RebeatActions {
+                        ctrl, status_msg, pending_score, settings, locale: active_locale,
                     }
                 }
             }
@@ -454,12 +409,8 @@ pub fn export_with_dialog(
     {
         let safe_path = AppController::collision_safe_path(&raw_path.with_extension(ext));
         let mut c = ctrl.write();
-        match c.export_artifact(fmt, &safe_path, None) {
-            Ok(p) => status_msg.set(if c.active_locale() == Locale::Zh {
-                format!("已导出到 {}", p.display())
-            } else {
-                format!("Saved to {}", p.display())
-            }),
+        match c.start_export_async(fmt, &safe_path, None) {
+            Ok(()) => status_msg.set(String::new()),
             Err(e) => status_msg.set(format!("{e}")),
         }
     }

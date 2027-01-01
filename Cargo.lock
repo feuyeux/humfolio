@@ -3182,8 +3182,22 @@ version = "0.1.0"
 dependencies = [
  "cpal",
  "humfolio-core",
+ "humfolio-media",
  "ringbuf",
  "serde",
+]
+
+[[package]]
+name = "humfolio-bench"
+version = "0.1.0"
+dependencies = [
+ "humfolio-core",
+ "humfolio-infer",
+ "humfolio-media",
+ "humfolio-score",
+ "humfolio-synth",
+ "serde",
+ "serde_json",
 ]
 
 [[package]]
@@ -3231,6 +3245,7 @@ version = "0.1.0"
 dependencies = [
  "humfolio-core",
  "humfolio-media",
+ "rustfft",
  "serde",
  "serde_json",
  "sha2",
@@ -3272,6 +3287,7 @@ dependencies = [
  "midly",
  "quick-xml 0.41.0",
  "svg2pdf",
+ "unicode-segmentation",
 ]
 
 [[package]]

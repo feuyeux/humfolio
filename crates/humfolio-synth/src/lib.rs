@@ -12,7 +12,9 @@
     reason = "Synthesis sample indices and gain arithmetic stay within validated 48 kHz bounds and non-negative lengths."
 )]
 
+mod cache;
 mod voices;
+pub use cache::StemCache;
 
 use std::fs;
 use std::io::Cursor;
@@ -26,7 +28,9 @@ use humfolio_core::{
 };
 use rustysynth::{SoundFont, Synthesizer, SynthesizerSettings};
 
-use crate::voices::{render_drum_hit, render_pitched_note, role_pan, SynthVoice};
+use crate::voices::{
+    apply_stereo_room, render_drum_hit, render_pitched_note, role_pan, SynthVoice,
+};
 
 /// Output stereo `48 kHz f32` buffer plus loudness & peak diagnostics.
 #[derive(Clone, Debug)]
@@ -174,194 +178,18 @@ pub fn render_arrangement_offline_with_lead(
     steady_bpm_override: Option<u16>,
     lead_timbre: LeadTimbre,
 ) -> Result<RenderedAudio> {
-    if arrangement.melody_id != melody.melody_id() {
-        return Err(HumfolioError::new(
-            ErrorCode::MelodyChanged,
-            "arrangement melodyId mismatch",
-        ));
-    }
-
-    // Hard I-05 guard: PureBacking MUST NEVER accept MelodyGuide tracks or raw vocal audio!
-    if bus == MixBusMode::PureBacking {
-        if vocal_pcm_48k.is_some() {
-            return Err(HumfolioError::new(
-                ErrorCode::ExportFailed,
-                "I-05 violation: raw vocal audio injected into PureBacking export bus",
-            ));
-        }
-        if arrangement
-            .tracks
-            .iter()
-            .any(|t| !t.muted && t.role == TrackRole::MelodyGuide && !t.events.is_empty())
-        {
-            return Err(HumfolioError::new(
-                ErrorCode::ExportFailed,
-                "I-05 violation: MelodyGuide track injected into PureBacking export bus",
-            ));
-        }
-    }
-
-    // Hard I-05 guard: all backing tracks muted -> AUDIO_ALL_MUTED
-    if matches!(bus, MixBusMode::PureBacking | MixBusMode::VocalMix)
-        && !arrangement.has_active_backing_track()
-    {
-        return Err(HumfolioError::new(
-            ErrorCode::AudioAllMuted,
-            "all backing tracks are muted; enable at least one backing track before export",
-        ));
-    }
-
-    if bus == MixBusMode::VocalMix && mode != PlaybackMode::FollowVocal {
-        return Err(HumfolioError::new(
-            ErrorCode::InvalidBeatMap,
-            "VocalMix requires FollowVocal playback mode",
-        ));
-    }
-    // Choose one clock for the whole render. Switching to absolute steady time
-    // at a missing anchor can place note-off before note-on.
-    if mode == PlaybackMode::FollowVocal
-        && !beat_map.is_some_and(|map| covers_follow_vocal(map, melody, Some(arrangement)))
-    {
-        return Err(HumfolioError::new(
-            ErrorCode::InvalidBeatMap,
-            "FollowVocal needs a reliable map covering every note. Realign or use steady tempo.",
-        ));
-    }
-
-    let bpm = steady_bpm_override.unwrap_or(melody.bpm());
-    let tick_to_frame = |tick: u64| -> Result<usize> {
-        let frame = match mode {
-            PlaybackMode::FollowVocal => beat_map.and_then(|map| map.frame_at(tick)),
-            PlaybackMode::SteadyTempo => steady_tick_to_frame(tick, bpm),
-        };
-        frame.and_then(|f| usize::try_from(f).ok()).ok_or_else(|| {
-            HumfolioError::new(
-                ErrorCode::InvalidBeatMap,
-                "event outside the playback clock",
-            )
-        })
-    };
-
-    // Determine total render length with 1.0 s natural release tail (`02 §7.5`)
-    let tail_frames = SAMPLE_RATE as usize;
-    let mut max_end_frame = tick_to_frame(melody.end_tick())?;
-    for tr in &arrangement.tracks {
-        if tr.muted {
-            continue;
-        }
-        for ev in &tr.events {
-            let end_f = tick_to_frame(ev.onset_tick + ev.duration_tick)?;
-            max_end_frame = max_end_frame.max(end_f);
-        }
-    }
-    if bus == MixBusMode::VocalMix {
-        if let Some(vp) = vocal_pcm_48k {
-            let v_frames = vp.len() / vocal_channels.max(1) as usize;
-            max_end_frame = max_end_frame.max(v_frames);
-        }
-    }
-    let total_frames = max_end_frame + tail_frames;
-    let mut stereo = vec![0.0f32; total_frames * 2];
-
-    // Render backing tracks (and optional guide track ONLY in GuideAudition mode)
-    for tr in &arrangement.tracks {
-        if tr.muted || tr.events.is_empty() {
-            continue;
-        }
-        if bus != MixBusMode::GuideAudition && !tr.role.is_backing() {
-            continue;
-        }
-        if let Some(bank) = sf2 {
-            render_track_rustysynth(tr, bank, &tick_to_frame, &mut stereo, None)?;
-        } else {
-            render_track_builtin(tr, &tick_to_frame, &mut stereo, None)?;
-        }
-    }
-
-    // Add guide melody instrument in GuideAudition mode
-    if bus == MixBusMode::GuideAudition {
-        let guide_track = ArrangementTrack {
-            track_id: "guide".into(),
-            name: "Melody Guide".into(),
-            role: TrackRole::MelodyGuide,
-            timbre: None,
-            gain_db: 0.5,
-            muted: false,
-            events: melody
-                .notes()
-                .iter()
-                .map(|n| humfolio_core::TrackEvent {
-                    bar_index: 1,
-                    pitch: n.pitch,
-                    onset_tick: n.onset_tick,
-                    duration_tick: n.duration_tick,
-                    velocity: 98,
-                })
-                .collect(),
-        };
-        if let Some(bank) = sf2 {
-            render_track_rustysynth(
-                &guide_track,
-                bank,
-                &tick_to_frame,
-                &mut stereo,
-                Some(lead_timbre),
-            )?;
-        } else {
-            render_track_builtin(&guide_track, &tick_to_frame, &mut stereo, Some(lead_timbre))?;
-        }
-    }
-
-    // Mix untouched original vocal ONLY in VocalMix mode (`I-02 / I-04 / I-05`)
-    if bus == MixBusMode::VocalMix {
-        if let Some(vp) = vocal_pcm_48k {
-            let vch = vocal_channels.max(1) as usize;
-            let vframes = (vp.len() / vch).min(total_frames);
-            for f in 0..vframes {
-                let l = vp[f * vch];
-                let r = if vch >= 2 { vp[f * vch + 1] } else { l };
-                stereo[f * 2] += l;
-                stereo[f * 2 + 1] += r;
-            }
-        }
-    }
-
-    // Loudness matching, soft limiter (zero clipping > 0.98), non-finite & silence checks (`02 §7.5`)
-    let mut peak = 0.0f32;
-    let mut sum_sq = 0.0f64;
-    for s in &mut stereo {
-        if !s.is_finite() {
-            return Err(HumfolioError::new(
-                ErrorCode::ExportFailed,
-                "synthesizer produced non-finite sample",
-            ));
-        }
-        // Soft saturation limiting above 0.90 to avoid digital hard clipping
-        if s.abs() > 0.90 {
-            *s = s.signum() * (0.90 + 0.08 * ((*s).abs() - 0.90).tanh());
-        }
-        peak = peak.max(s.abs());
-        sum_sq += f64::from(*s) * f64::from(*s);
-    }
-
-    if peak < 1e-5 {
-        return Err(HumfolioError::new(
-            ErrorCode::ExportFailed,
-            "rendered audio is completely silent",
-        ));
-    }
-
-    let rms = (sum_sq / stereo.len() as f64).sqrt() as f32;
-    let rms_db = 20.0 * rms.max(1e-9).log10();
-
-    Ok(RenderedAudio {
-        sample_rate: SAMPLE_RATE,
-        channels: 2,
-        frame_count: total_frames as u64,
-        stereo_interleaved: stereo,
-        peak_abs: peak,
-        rms_db,
-    })
+    StemCache::default().render_offline(
+        melody,
+        arrangement,
+        mode,
+        bus,
+        beat_map,
+        vocal_pcm_48k,
+        vocal_channels,
+        sf2,
+        steady_bpm_override,
+        lead_timbre,
+    )
 }
 
 fn render_track_rustysynth(
@@ -370,6 +198,7 @@ fn render_track_rustysynth(
     tick_to_frame: &impl Fn(u64) -> Result<usize>,
     stereo: &mut [f32],
     lead_timbre: Option<LeadTimbre>,
+    check_cancelled: impl Fn() -> Result<()>,
 ) -> Result<()> {
     let settings = SynthesizerSettings::new(SAMPLE_RATE as i32);
     let mut synth = Synthesizer::new(&bank.sf, &settings).map_err(|e| {
@@ -409,8 +238,8 @@ fn render_track_rustysynth(
     let mut pos = 0usize;
 
     while pos < total_frames {
-        let chunk = block.min(total_frames - pos);
-        while msg_idx < msgs.len() && msgs[msg_idx].0 < pos + chunk {
+        check_cancelled()?;
+        while msg_idx < msgs.len() && msgs[msg_idx].0 <= pos {
             let (_, is_on, pitch, vel) = msgs[msg_idx];
             if is_on {
                 synth.note_on(ch, pitch, vel);
@@ -419,6 +248,10 @@ fn render_track_rustysynth(
             }
             msg_idx += 1;
         }
+        let next = msgs
+            .get(msg_idx)
+            .map_or(total_frames, |m| m.0.min(total_frames));
+        let chunk = block.min(next - pos);
         synth.render(&mut left[..chunk], &mut right[..chunk]);
         for i in 0..chunk {
             stereo[(pos + i) * 2] += left[i] * gain;
@@ -460,7 +293,8 @@ fn render_track_builtin(
         }
 
         let end = tick_to_frame(ev.onset_tick + ev.duration_tick)?.min(total_frames);
-        render_pitched_note(voice, ev.pitch, start, end, amp, pan, stereo);
+        render_pitched_note(voice, ev.pitch, start, end, amp, vel, pan, stereo);
     }
+    apply_stereo_room(track.role, stereo);
     Ok(())
 }

@@ -10,10 +10,14 @@
     reason = "Audio sample indices and YIN pitch arithmetic are bounded non-negative 16 kHz frame quantities; evaluator options are explicit command flags."
 )]
 
+mod accent;
+pub use accent::quantize_clip;
 pub mod evaluator;
 pub mod onnx_tract;
 mod pyin;
+mod review;
 mod segmentation;
+mod spectrum;
 pub mod worker_ipc;
 
 use std::fs;
@@ -161,9 +165,9 @@ impl TranscriptionSensitivity {
 
     pub const fn yin_threshold(self) -> f32 {
         match self {
-            Self::Gentle => 0.14,
-            Self::Balanced => 0.18,
-            Self::Sensitive => 0.24,
+            Self::Gentle => humfolio_core::POLICY.yin_thresholds[0],
+            Self::Balanced => humfolio_core::POLICY.yin_thresholds[1],
+            Self::Sensitive => humfolio_core::POLICY.yin_thresholds[2],
         }
     }
 
@@ -287,12 +291,18 @@ impl LocalYinTranscriber {
 
         let mut raw_notes = Vec::<RawNote>::new();
         let hop_sec = Self::HOP as f64 / Self::FS as f64;
-        for note in segmentation::segment(&smoothed_midi, &tracked.frame_rms, sensitivity) {
+        for note in segmentation::segment(
+            &smoothed_midi,
+            &tracked.frame_rms,
+            &tracked.flux,
+            sensitivity,
+        ) {
             let midi_pitch = note.midi_pitch;
             let mut doubt_reasons = Vec::new();
             if note.vibrato {
                 doubt_reasons.push(DoubtReason::SuspectedVibratoSplit);
-            } else if note.deviation > 0.42 {
+            }
+            if note.deviation > 0.42 || (note.pitch - f32::from(midi_pitch)).abs() >= 0.42 {
                 doubt_reasons.push(DoubtReason::PitchUnstable);
             }
             if note.octave_glitch
@@ -326,6 +336,9 @@ impl LocalYinTranscriber {
             }
         }
 
+        review::refine_edges(&mut raw_notes, clip);
+        // Phrase-level review keeps uncertain events available for listening.
+        humfolio_core::quantize::annotate_acoustic_doubts(&mut raw_notes);
         if raw_notes.is_empty() {
             return Err(HumfolioError::new(
                 ErrorCode::NoVoice,

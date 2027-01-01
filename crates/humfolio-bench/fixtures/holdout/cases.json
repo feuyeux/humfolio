@@ -1,0 +1,7 @@
+[
+ {"id":"test01","pitches":[54,57,60,55,53,58,63,57],"step":28800},
+ {"id":"test02","pitches":[72,72,68,68,68,74,74,69],"step":16000,"vibrato":0.18},
+ {"id":"test03","pitches":[57,61,64,60,56,58,66,63],"beats":3,"pickup":2,"harmonic":1.4},
+ {"id":"test04","pitches":[66,63,69,64,68,61,64,60],"drift":-270,"vibrato":0.32},
+ {"id":"test05","pitches":[]}
+]

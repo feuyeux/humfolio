@@ -595,12 +595,12 @@ fn selection_preview_slices_decoded_audio_before_analyze() {
     let mono: Vec<f32> = (0..total_frames)
         .map(|i| i as f32 / total_frames as f32)
         .collect();
-    app.active_decoded = Some(humfolio_media::DecodedAudio {
+    app.active_decoded = Some(std::sync::Arc::new(humfolio_media::DecodedAudio {
         sample_rate: sr as u64,
         channels: 1,
         interleaved: mono,
         frame_count: total_frames as u64,
-    });
+    }));
     app.active_prepared_clip = None;
     app.trim_start_sec = 2.0;
     app.trim_end_sec = 7.0;
@@ -1078,6 +1078,8 @@ fn free_orchestration_timbres_direct_chords_and_distinct_variations() {
     }
 
     // 3. Live post-generation instrument toggle preserves exact chords
+    // Explicitly select WarmStrings (has Strings, no Drums) before toggling Drums ON.
+    app.switch_arrange_style(Style::WarmStrings, 502).unwrap();
     let snap_before = app.current_snapshot().unwrap();
     let active_arr_id = snap_before
         .project

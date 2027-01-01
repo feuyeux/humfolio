@@ -15,7 +15,7 @@ use std::time::{Duration, Instant};
 use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
 use cpal::{SampleFormat, Stream, StreamConfig};
 use humfolio_core::{ErrorCode, HumfolioError, Result, SAMPLE_RATE};
-use ringbuf::traits::Producer;
+use ringbuf::traits::{Observer, Producer};
 
 use crate::{create_capture_ring, AudioCallbackMetrics, AudioDeviceInfo, RtCaptureNode};
 
@@ -23,6 +23,7 @@ struct InputCallback {
     node: RtCaptureNode,
     channels: usize,
     scratch: Vec<f32>,
+    accepted: Arc<AtomicU64>,
 }
 
 impl InputCallback {
@@ -34,8 +35,15 @@ impl InputCallback {
             for (s, &value) in buf.iter_mut().zip(chunk) {
                 *s = convert(value);
             }
-            written += self.node.producer.push_slice(buf);
+            // An overrun must never rotate interleaved channels on the next block.
+            let frames = buf.len().min(self.node.producer.vacant_len()) / self.channels;
+            written += self
+                .node
+                .producer
+                .push_slice(&buf[..frames * self.channels]);
         }
+        self.accepted
+            .fetch_add((written / self.channels) as u64, Ordering::Release);
         if written < input.len() {
             self.node
                 .telemetry
@@ -81,10 +89,10 @@ pub struct AudioRecorder {
     drainer: Option<JoinHandle<()>>,
     stop_flag: Arc<AtomicBool>,
     stream_lost: Arc<AtomicBool>,
-    stream_error: Arc<Mutex<Option<String>>>,
     live_rms_bits: Arc<AtomicU32>,
     max_rms_bits: Arc<AtomicU32>,
     captured_frames: Arc<AtomicU64>,
+    accepted: Arc<AtomicU64>,
     downbeat: Arc<AtomicU64>,
     live_peaks: Arc<Mutex<VecDeque<(f32, f32)>>>,
     captured: Arc<Mutex<Vec<f32>>>,
@@ -153,7 +161,13 @@ impl AudioRecorder {
         })?;
         let native_sr = u64::from(supported.sample_rate().0);
         let channels = supported.channels();
-        let ch_usize = usize::from(channels.max(1));
+        if native_sr == 0 || channels == 0 || native_sr * u64::from(channels) > 1_000_000 {
+            return Err(HumfolioError::new(
+                ErrorCode::DeviceLost,
+                "invalid input audio format",
+            ));
+        }
+        let ch_usize = usize::from(channels);
         let sample_fmt = supported.sample_format();
         let config: StreamConfig = supported.into();
 
@@ -164,7 +178,6 @@ impl AudioRecorder {
 
         let stop_flag = Arc::new(AtomicBool::new(false));
         let stream_lost = Arc::new(AtomicBool::new(false));
-        let stream_error = Arc::new(Mutex::new(None::<String>));
         let live_rms_bits = Arc::new(AtomicU32::new(0));
         let max_rms_bits = Arc::new(AtomicU32::new(0));
         let captured_frames = Arc::new(AtomicU64::new(0));
@@ -189,6 +202,8 @@ impl AudioRecorder {
             let mut bin_hi = 0.0f32;
             let mut bin_count = 0usize;
             loop {
+                // Acquire the stop marker before taking the final occupancy snapshot.
+                let stopping = d_stop.load(Ordering::Acquire);
                 local.clear();
                 let n = consumer.drain_into(&mut local);
                 if n > 0 {
@@ -232,7 +247,7 @@ impl AudioRecorder {
                             d_frames.store((guard.len() / ch_usize) as u64, Ordering::Relaxed);
                         }
                     }
-                } else if d_stop.load(Ordering::Relaxed) {
+                } else if stopping {
                     if bin_count > 0 {
                         if let Ok(mut peaks) = d_peaks.lock() {
                             if peaks.len() >= 90 {
@@ -243,21 +258,19 @@ impl AudioRecorder {
                     }
                     break;
                 } else {
-                    thread::sleep(Duration::from_millis(5));
+                    thread::park_timeout(Duration::from_millis(5));
                 }
             }
         });
 
         let err_lost = Arc::clone(&stream_lost);
-        let err_msg = Arc::clone(&stream_error);
-        let err_cb = move |err: cpal::StreamError| {
-            if let Ok(mut g) = err_msg.lock() {
-                *g = Some(err.to_string());
-            }
-            err_lost.store(true, Ordering::Relaxed);
+        let err_cb = move |_: cpal::StreamError| {
+            err_lost.store(true, Ordering::Release);
         };
 
+        let accepted = Arc::new(AtomicU64::new(0));
         let mut callback = InputCallback {
+            accepted: Arc::clone(&accepted),
             node: rt_cap,
             channels: ch_usize,
             scratch: vec![0.; 1024 * ch_usize],
@@ -315,10 +328,10 @@ impl AudioRecorder {
             drainer: Some(drainer),
             stop_flag,
             stream_lost,
-            stream_error,
             live_rms_bits,
             max_rms_bits,
             captured_frames,
+            accepted,
             downbeat,
             live_peaks,
             captured,
@@ -357,13 +370,15 @@ impl AudioRecorder {
     }
 
     pub fn last_stream_error(&self) -> Option<String> {
-        self.stream_error.lock().ok().and_then(|g| g.clone())
+        self.is_stream_lost()
+            .then(|| "microphone stream interrupted".into())
     }
 
     /// Mark playback start only once both devices are running. Samples already captured
     /// during output setup stay available to recover a pickup, outside the default trim.
     pub fn mark_count_in(&mut self, click_frames_48k: u64) {
-        let start = self.captured_frames.load(Ordering::Relaxed);
+        // Do not inherit the meter/drainer polling delay (up to 5 ms).
+        let start = self.accepted.load(Ordering::Acquire);
         let duration = convert_frames(click_frames_48k, SAMPLE_RATE, self.native_sr);
         self.downbeat.store(start + duration, Ordering::Relaxed);
     }
@@ -387,101 +402,156 @@ impl AudioRecorder {
         self.dropped_counter.snapshot(0, self.native_sr)
     }
 
-    /// Stop recording, drain tail buffers, immediately release OS input device, and normalize to `48 kHz` (`01 R01 / 02 §7.1`).
-    pub fn stop_and_take(mut self) -> RecordedTake {
-        // 1. Release input device immediately so mic indicator turns off
+    /// Release CPAL immediately; the result can cross threads for the
+    /// remaining drain and zero-phase sample-rate conversion.
+    pub fn stop_capture(mut self) -> CapturedTake {
         self._stream.take();
-        // 2. Signal drainer to flush remaining tail samples and exit
-        self.stop_flag.store(true, Ordering::Relaxed);
-        if let Some(h) = self.drainer.take() {
-            let _ = h.join();
+        self.stop_flag.store(true, Ordering::Release);
+        let drainer = self.drainer.take();
+        if let Some(h) = &drainer {
+            h.thread().unpark();
         }
-        let raw = self
-            .captured
-            .lock()
-            .map(|mut g| std::mem::take(&mut *g))
-            .unwrap_or_default();
-        let ch = usize::from(self.channels.max(1));
-        let pcm_48k = if self.native_sr == SAMPLE_RATE || raw.is_empty() {
-            raw
+        CapturedTake {
+            drainer,
+            captured: Arc::clone(&self.captured),
+            channels: self.channels,
+            native_sr: self.native_sr,
+            device_name: std::mem::take(&mut self.device_name),
+            downbeat_native: self.downbeat.load(Ordering::Relaxed),
+            dropped_samples: self.dropped_counter.dropped_capture.load(Ordering::Relaxed)
+                * u64::from(self.channels),
+            interrupted: self.is_stream_lost(),
+        }
+    }
+
+    pub fn stop_and_take(self) -> RecordedTake {
+        self.stop_capture().normalize()
+    }
+}
+
+#[derive(Debug)]
+pub struct CapturedTake {
+    drainer: Option<JoinHandle<()>>,
+    captured: Arc<Mutex<Vec<f32>>>,
+    channels: u16,
+    native_sr: u64,
+    downbeat_native: u64,
+    device_name: String,
+    dropped_samples: u64,
+    interrupted: bool,
+}
+
+impl CapturedTake {
+    pub fn normalize(self) -> RecordedTake {
+        self.finish(&AtomicBool::new(false)).0
+    }
+
+    pub fn normalize_cancellable(self, cancelled: &AtomicBool) -> Result<RecordedTake> {
+        let (take, error) = self.finish(cancelled);
+        match error {
+            Some(e) => Err(e),
+            None if cancelled.load(Ordering::Acquire) => Err(HumfolioError::new(
+                ErrorCode::InvalidTransition,
+                "capture cancelled",
+            )),
+            None => Ok(take),
+        }
+    }
+
+    fn finish(self, cancelled: &AtomicBool) -> (RecordedTake, Option<HumfolioError>) {
+        let failed = self.drainer.is_some_and(|h| h.join().is_err());
+        let raw = std::mem::take(
+            &mut *self
+                .captured
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner),
+        );
+        let ch = usize::from(self.channels);
+        let (pcm_48k, error) = if self.native_sr == SAMPLE_RATE {
+            (raw, None)
         } else {
-            resample_linear_interleaved(&raw, ch, self.native_sr, SAMPLE_RATE)
+            match humfolio_media::resample_cancellable(
+                &raw,
+                ch,
+                self.native_sr,
+                SAMPLE_RATE,
+                cancelled,
+            ) {
+                Ok(pcm) => (pcm, None),
+                Err(e) => (Vec::new(), Some(e)),
+            }
         };
         let frame_count = (pcm_48k.len() / ch) as u64;
-        let downbeat_frame = convert_frames(
-            self.downbeat.load(Ordering::Relaxed),
-            self.native_sr,
-            SAMPLE_RATE,
+        let downbeat_frame =
+            convert_frames(self.downbeat_native, self.native_sr, SAMPLE_RATE).min(frame_count);
+        // Pre-roll leakage cannot validate an otherwise silent take.
+        let peak_rms = pcm_48k[downbeat_frame as usize * ch..]
+            .chunks(480 * ch)
+            .map(|samples| {
+                (samples.iter().map(|s| s * s).sum::<f32>() / samples.len() as f32).sqrt()
+            })
+            .fold(0., f32::max);
+        let stream_interrupted = self.interrupted || failed || error.is_some();
+        (
+            RecordedTake {
+                pcm_48k,
+                channels: self.channels,
+                native_sample_rate: self.native_sr,
+                frame_count,
+                downbeat_frame,
+                peak_rms,
+                device_name: self.device_name,
+                dropped_samples: self.dropped_samples,
+                stream_interrupted,
+                stream_error: error
+                    .as_ref()
+                    .map(ToString::to_string)
+                    .or_else(|| stream_interrupted.then(|| "microphone stream interrupted".into())),
+            },
+            error,
         )
-        .min(frame_count);
-        let peak_rms = if downbeat_frame == 0 {
-            self.live_peak_rms()
-        } else {
-            // A click leaking into the microphone cannot make an otherwise silent take valid.
-            pcm_48k[downbeat_frame as usize * ch..]
-                .chunks(480 * ch)
-                .map(|samples| {
-                    (samples.iter().map(|s| s * s).sum::<f32>() / samples.len() as f32).sqrt()
-                })
-                .fold(0., f32::max)
-        };
-        let dropped_samples = self.metrics().capture_dropped_frames * ch as u64;
-        let stream_error = self.stream_error.lock().ok().and_then(|g| g.clone());
-        RecordedTake {
-            pcm_48k,
-            channels: self.channels.max(1),
-            native_sample_rate: self.native_sr,
-            frame_count,
-            downbeat_frame,
-            peak_rms,
-            device_name: self.device_name.clone(),
-            dropped_samples,
-            stream_interrupted: self.stream_lost.load(Ordering::Relaxed),
-            stream_error,
-        }
     }
 }
 
 impl Drop for AudioRecorder {
     fn drop(&mut self) {
         self._stream.take();
-        self.stop_flag.store(true, Ordering::Relaxed);
+        self.stop_flag.store(true, Ordering::Release);
         if let Some(h) = self.drainer.take() {
-            let _ = h.join();
+            h.thread().unpark();
+            if h.join().is_err() {
+                self.stream_lost.store(true, Ordering::Relaxed);
+            }
         }
     }
-}
-
-fn resample_linear_interleaved(
-    input: &[f32],
-    channels: usize,
-    src_sr: u64,
-    dst_sr: u64,
-) -> Vec<f32> {
-    let in_frames = input.len() / channels;
-    if in_frames == 0 {
-        return Vec::new();
-    }
-    let out_frames = ((in_frames as f64) * (dst_sr as f64) / (src_sr as f64)).round() as usize;
-    let mut out = Vec::with_capacity(out_frames * channels);
-    let step = (src_sr as f64) / (dst_sr as f64);
-    for f in 0..out_frames {
-        let pos = f as f64 * step;
-        let i0 = (pos.floor() as usize).min(in_frames - 1);
-        let i1 = (i0 + 1).min(in_frames - 1);
-        let frac = (pos - i0 as f64) as f32;
-        for c in 0..channels {
-            let s0 = input[i0 * channels + c];
-            let s1 = input[i1 * channels + c];
-            out.push(s0 * (1.0 - frac) + s1 * frac);
-        }
-    }
-    out
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn interrupted_take_preserves_stereo_pulse_and_count_in() {
+        let mut samples = vec![0.; 44100 * 2];
+        samples[22050 * 2 + 1] = 1.;
+        let take = CapturedTake {
+            drainer: None,
+            captured: Arc::new(Mutex::new(samples)),
+            channels: 2,
+            native_sr: 44100,
+            downbeat_native: 11025,
+            device_name: "test".into(),
+            dropped_samples: 4,
+            interrupted: true,
+        }
+        .normalize();
+        assert!(take.stream_interrupted);
+        assert_eq!(take.dropped_samples, 4);
+        assert_eq!(take.frame_count, 48000);
+        assert_eq!(take.downbeat_frame, 12000);
+        assert_eq!(take.pcm_48k[48000], 0.);
+        assert!(take.pcm_48k[48001] > 0.9);
+    }
 
     #[test]
     fn cap_includes_the_complete_musical_duration_after_the_count_in() {
@@ -500,6 +570,7 @@ mod tests {
     fn input_counts_one_device_callback_even_when_converting_multiple_chunks() {
         let (node, mut reader) = create_capture_ring(4096);
         let mut callback = InputCallback {
+            accepted: Arc::new(AtomicU64::new(0)),
             node,
             channels: 2,
             scratch: vec![0.; 64],
@@ -509,5 +580,6 @@ mod tests {
         assert_eq!(metrics.callbacks_executed, 1);
         assert!((metrics.block_budget_us - 666.667).abs() < 0.001);
         assert_eq!(reader.drain_into(&mut Vec::new()), 256);
+        assert_eq!(callback.accepted.load(Ordering::Acquire), 128);
     }
 }

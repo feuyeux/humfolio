@@ -3,6 +3,9 @@
 //! Acoustic doubt extraction, tempo/meter/downbeat/pickup estimation, DP quantization,
 //! and holdout-onset `BeatMap` residual quality control (`WP-06 / 02 §7.2-7.3`).
 
+mod lattice;
+mod phrase;
+
 use serde::{Deserialize, Serialize};
 
 use crate::{
@@ -176,10 +179,10 @@ pub fn annotate_acoustic_doubts(raw_notes: &mut [RawNote]) {
 
 /// Estimate tempo (50–180 BPM) + half/double-time candidates from IOIs or user taps (`02 §7.3`).
 pub fn estimate_bpm_candidates(raw_notes: &[RawNote], tap_frames: &[u64]) -> (u16, Vec<u16>) {
-    if tap_frames.len() >= 4 {
+    if tap_frames.len() >= 4 && tap_frames.windows(2).all(|p| p[0] < p[1]) {
         let mut diffs: Vec<f64> = tap_frames
             .windows(2)
-            .filter_map(|w| (w[1] > w[0]).then_some((w[1] - w[0]) as f64 / SAMPLE_RATE as f64))
+            .map(|w| (w[1] - w[0]) as f64 / SAMPLE_RATE as f64)
             .collect();
         if !diffs.is_empty() {
             diffs.sort_by(f64::total_cmp);
@@ -279,6 +282,27 @@ pub fn estimate_bpm_candidates(raw_notes: &[RawNote], tap_frames: &[u64]) -> (u1
     } else {
         best_hist
     };
+    // At half time, even a jittered succession of quarter notes fits the
+    // sixteenth grid. Prefer the observed pulse when the full phrase confirms
+    // it. Requiring a supermajority avoids doubling an isolated fast run.
+    let pulse = best_bpm * 2;
+    let best_bpm = if pulse <= MAX_BPM && raw_notes.len() >= 8 {
+        let period = SAMPLE_RATE * 60 / u64::from(pulse);
+        let matching = raw_notes
+            .windows(2)
+            .filter(|p| {
+                let delta = p[1].start_frame.saturating_sub(p[0].start_frame);
+                delta.abs_diff(period) <= period / 8
+            })
+            .count();
+        if matching * 5 >= (raw_notes.len() - 1) * 4 {
+            pulse
+        } else {
+            best_bpm
+        }
+    } else {
+        best_bpm
+    };
     (best_bpm, half_double_candidates(best_bpm))
 }
 
@@ -348,6 +372,22 @@ pub fn quantize_raw_notes(
         ));
     }
 
+    if raw_notes_in.iter().any(|n| {
+        n.end_frame <= n.start_frame
+            || n.end_frame > MAX_CLIP_FRAMES
+            || n.midi_pitch > MAX_MIDI_PITCH
+    }) {
+        return Err(HumfolioError::new(
+            ErrorCode::ClipRange,
+            "invalid raw note bounds or pitch",
+        ));
+    }
+    if opts.tap_frames.len() >= 4 && opts.tap_frames.windows(2).any(|w| w[1] <= w[0]) {
+        return Err(HumfolioError::new(
+            ErrorCode::InvalidBeatMap,
+            "tap frames must increase",
+        ));
+    }
     let mut raw = raw_notes_in.to_vec();
     raw.sort_by_key(|n| n.start_frame);
     annotate_acoustic_doubts(&mut raw);
@@ -379,51 +419,22 @@ pub fn quantize_raw_notes(
     // First note origin (keep pre-first-note silence out of leading whole-bar rests per 02 §7.3)
     let origin_frame = raw[0].start_frame;
 
-    // DP-informed onset snapping: choose grid slot minimizing timing error + excessive syncopation
-    let mut notes: Vec<ScoreNote> = Vec::with_capacity(raw.len());
-    let mut prev_end_tick: u64 = 0;
-
-    for (idx, r) in raw.iter().enumerate() {
-        let rel_start_f = r.start_frame.saturating_sub(origin_frame) as f64;
-        let rel_end_f = r.end_frame.saturating_sub(origin_frame) as f64;
-        let ideal_start_grid = rel_start_f / frames_per_grid;
-        let ideal_end_grid = rel_end_f / frames_per_grid;
-
-        let base_g = ideal_start_grid.round().max(0.0) as u64;
-        let mut best_g = base_g;
-        let mut best_cost = f64::INFINITY;
-        for cand_g in base_g.saturating_sub(1)..=(base_g + 1) {
-            let cand_tick = cand_g * grid_ticks;
-            if cand_tick < prev_end_tick {
-                continue;
-            }
-            let err = (cand_g as f64 - ideal_start_grid).abs();
-            // Mild penalty for off-beat 16th syncopation unless clearly closer
-            let sync_pen = if !cand_tick.is_multiple_of(240) {
-                0.12
-            } else {
-                0.0
-            };
-            let cost = err + sync_pen;
-            if cost < best_cost {
-                best_cost = cost;
-                best_g = cand_g;
-            }
-        }
-        let onset_tick = (best_g * grid_ticks).max(prev_end_tick);
-        let actual_g = onset_tick / grid_ticks;
-        let raw_dur_grids = (ideal_end_grid - actual_g as f64).round().max(1.0) as u64;
-        let mut dur_tick = raw_dur_grids * grid_ticks;
-
-        // Clamp against next note's quantized onset to maintain strict single-voice non-overlap
-        if let Some(next_r) = raw.get(idx + 1) {
-            let next_rel = next_r.start_frame.saturating_sub(origin_frame) as f64;
-            let next_tick = (next_rel / frames_per_grid).round().max(0.0) as u64 * grid_ticks;
-            if next_tick > onset_tick && onset_tick + dur_tick > next_tick {
-                dur_tick = (next_tick - onset_tick).max(grid_ticks);
-            }
-        }
-
+    let corrected = if opts.override_bpm.is_none()
+        && opts.tap_frames.len() < 4
+        && opts.first_downbeat_frame.is_none()
+    {
+        lattice::drift_corrected(&raw, frames_per_grid)
+    } else {
+        None
+    };
+    let grid = corrected.as_deref().unwrap_or(&raw);
+    let path = lattice::solve(grid, frames_per_grid, grid_ticks);
+    let mut notes = Vec::with_capacity(raw.len());
+    for (idx, (r, (actual_g, end))) in raw.iter().zip(path).enumerate() {
+        let ideal_start_grid =
+            (grid[idx].start_frame - grid[0].start_frame) as f64 / frames_per_grid;
+        let onset_tick = actual_g * grid_ticks;
+        let dur_tick = (end - actual_g) * grid_ticks;
         let mut doubts = r.doubt_reasons.clone();
         // Flag potential triplet approximation when timing residual > 32% of grid unit
         let timing_err = (actual_g as f64 - ideal_start_grid).abs();
@@ -431,14 +442,13 @@ pub fn quantize_raw_notes(
             push_unique(&mut doubts, DoubtReason::TripletApproximation);
         }
 
-        prev_end_tick = onset_tick + dur_tick;
         notes.push(ScoreNote {
             event_id: if r.event_id.is_empty() {
                 format!("n{}", idx + 1)
             } else {
                 r.event_id.clone()
             },
-            pitch: r.midi_pitch.min(MAX_MIDI_PITCH),
+            pitch: r.midi_pitch,
             onset_tick,
             duration_tick: dur_tick,
             source_event_ids: vec![r.event_id.clone()],
@@ -526,7 +536,7 @@ fn meter_and_pickup(
     });
     let mut best = (fallback, pickup % fallback.bar_ticks());
     // Ignore contrasts smaller than half the finest (sixteenth-note) grid step.
-    let mut best_score = 0.125;
+    let mut best_score = crate::POLICY.meter_contrast;
     for meter in [Meter::FourFour, Meter::ThreeFour] {
         if fixed_meter.is_some_and(|m| m != meter) {
             continue;
@@ -536,7 +546,8 @@ fn meter_and_pickup(
             if fixed_downbeat.is_some_and(|tick| tick % bar != phase) {
                 continue;
             }
-            let score = downbeat_contrast(notes, bar, phase);
+            let score =
+                downbeat_contrast(notes, bar, phase) + phrase::boundary_contrast(notes, bar, phase);
             if score > best_score {
                 best = (meter, phase);
                 best_score = score;
@@ -642,6 +653,7 @@ pub fn fit_vocal_anchors(
     else {
         return (anchors, None);
     };
+    anchors = phrase::change_points(&anchors);
     anchors.push(BeatAnchor {
         tick: end_tick,
         frame: end_frame,

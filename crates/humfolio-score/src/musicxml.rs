@@ -43,9 +43,14 @@ pub fn export_musicxml(
         }
 
         if idx == 0 {
+            let (sign, line) = if crate::staff_svg::bass_clef(melody) {
+                ("F", 4)
+            } else {
+                ("G", 2)
+            };
             let _ = writeln!(
                 xml,
-                "      <attributes><divisions>{TICKS_PER_QUARTER}</divisions><key><fifths>{}</fifths></key><time><beats>{}</beats><beat-type>{}</beat-type></time><clef><sign>G</sign><line>2</line></clef></attributes>",
+                "      <attributes><divisions>{TICKS_PER_QUARTER}</divisions><key><fifths>{}</fifths></key><time><beats>{}</beats><beat-type>{}</beat-type></time><clef><sign>{sign}</sign><line>{line}</line></clef></attributes>",
                 melody.key_sig().fifths,
                 melody.meter().beats_per_bar(),
                 melody.meter().beat_unit()
@@ -58,17 +63,31 @@ pub fn export_musicxml(
         }
 
         if let Some(ch_list) = chords {
-            if let Some(slot) = ch_list.iter().find(|c| c.bar_index == *bar_no) {
+            for slot in ch_list.iter().filter(|c| c.bar_index == *bar_no) {
+                let start = if *bar_no == 0 {
+                    0
+                } else {
+                    melody.pickup_ticks() + u64::from(*bar_no - 1) * melody.meter().bar_ticks()
+                };
+                let offset = slot.onset_tick.saturating_sub(start);
                 let (step, alter) = pc_to_step_alter(slot.chord.root_pc, prefer_flats);
-                let kind = match slot.chord.quality {
-                    ChordQuality::Major => "major",
-                    ChordQuality::Minor => "minor",
-                    ChordQuality::Diminished => "diminished",
-                    ChordQuality::Sus2 => "suspended-second",
-                    ChordQuality::Sus4 => "suspended-fourth",
-                    ChordQuality::Major7 => "major-seventh",
-                    ChordQuality::Minor7 => "minor-seventh",
-                    ChordQuality::Dominant7 => "dominant",
+                let (kind, degree_xml) = match slot.chord.quality {
+                    ChordQuality::Major => ("major", ""),
+                    ChordQuality::Minor => ("minor", ""),
+                    ChordQuality::Diminished => ("diminished", ""),
+                    ChordQuality::Sus2 => ("suspended-second", ""),
+                    ChordQuality::Sus4 => ("suspended-fourth", ""),
+                    ChordQuality::Add9 => (
+                        "major",
+                        "<degree><degree-value>9</degree-value><degree-type>add</degree-type></degree>",
+                    ),
+                    ChordQuality::Sixth => ("major-sixth", ""),
+                    ChordQuality::Major7 => ("major-seventh", ""),
+                    ChordQuality::Minor7 => ("minor-seventh", ""),
+                    ChordQuality::Dominant7 => ("dominant", ""),
+                    ChordQuality::HalfDim7 => ("half-diminished", ""),
+                    ChordQuality::Major9 => ("major-ninth", ""),
+                    ChordQuality::Minor9 => ("minor-ninth", ""),
                 };
                 let alter_xml = if alter != 0 {
                     format!("<root-alter>{alter}</root-alter>")
@@ -77,7 +96,7 @@ pub fn export_musicxml(
                 };
                 let _ = writeln!(
                     xml,
-                    "      <harmony><root><root-step>{step}</root-step>{alter_xml}</root><kind>{kind}</kind></harmony>"
+                    "      <harmony><root><root-step>{step}</root-step>{alter_xml}</root><kind>{kind}</kind>{degree_xml}<offset>{offset}</offset></harmony>"
                 );
             }
         }

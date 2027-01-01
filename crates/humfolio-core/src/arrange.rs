@@ -4,16 +4,26 @@
 //! variation-aware harmony exploration, local bar re-arrangement with frozen exterior events,
 //! single-bar chord editing, and deterministic seeding (`WP-09 / 02 §7.4`).
 
-use std::collections::{BTreeMap, BTreeSet};
+mod review;
+use std::collections::BTreeSet;
 
-use crate::arrange_patterns::{render_role_bar, BarRenderCtx, MelodyActivity, PhrasePos};
+use crate::arrange_patterns::{
+    render_role_bar, BarRenderCtx, BassPresence, MelodyActivity, PhrasePos,
+};
 use crate::{
     default_instrumentation_for_style, ArrangeDensity, Arrangement, ArrangementTrack,
     BackingTrackSpec, ChordQuality, ChordSlot, ChordSymbol, ErrorCode, HarmonyFlavor,
-    HumfolioError, KeyMode, KeySignature, Melody, Result, Style, TrackTimbre, TICKS_PER_QUARTER,
+    HumfolioError, KeyMode, KeySignature, Melody, Result, Style, TrackRole, TrackTimbre,
+    TICKS_PER_QUARTER,
 };
 
-pub const TEMPLATE_VERSION: &str = "1.2.0";
+pub const TEMPLATE_VERSION: &str = "1.4.0";
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum FreezeMode {
+    FreezeExterior,
+    RenderAll,
+}
 
 /// Parameters controlling arrangement generation and local re-arrangement (`02 §8.4`).
 #[derive(Clone, Debug)]
@@ -105,7 +115,7 @@ pub fn estimate_key_signature(melody: &Melody) -> KeySignature {
 pub fn diatonic_chord_palette(melody: &Melody, flavor: HarmonyFlavor) -> Vec<ChordSymbol> {
     let key = estimate_key_signature(melody);
     let mut palette = build_candidate_chords(key, ArrangeDensity::Full, flavor);
-    // Ensure clean 7ths & sus chords are always offered in the manual picker even in Triads mode
+    // Ensure clean 7ths, add9 & sus color chords are offered even in Triads mode
     if flavor == HarmonyFlavor::Triads {
         for extra in build_candidate_chords(key, ArrangeDensity::Full, HarmonyFlavor::PopColor) {
             if !palette.contains(&extra) {
@@ -113,6 +123,7 @@ pub fn diatonic_chord_palette(melody: &Melody, flavor: HarmonyFlavor) -> Vec<Cho
             }
         }
     }
+    palette.truncate(22);
     palette
 }
 
@@ -183,17 +194,35 @@ pub fn generate_arrangement_with_options(
     let mut candidates = build_candidate_chords(key, options.density, options.harmony_flavor);
     let diatonic_count = candidates.len();
 
-    let parent_chords: BTreeMap<u32, ChordSlot> = params
-        .parent
-        .map(|p| p.chords.iter().map(|c| (c.bar_index, c.clone())).collect())
-        .unwrap_or_default();
+    let parent_chords = params.parent.map_or(&[][..], |p| p.chords.as_slice());
+    let slots_for = |bar| {
+        let a = parent_chords.partition_point(|s| s.bar_index < bar);
+        let b = parent_chords.partition_point(|s| s.bar_index <= bar);
+        &parent_chords[a..b]
+    };
+    if !params.target_bars.is_empty()
+        && params.parent.is_some_and(|p| {
+            p.style != params.style
+                || p.tracks.len() != specs.len()
+                || specs.iter().any(|spec| {
+                    !p.tracks
+                        .iter()
+                        .any(|t| t.role == spec.role && t.effective_timbre() == spec.timbre)
+                })
+        })
+    {
+        return Err(HumfolioError::new(
+            ErrorCode::InvalidTransition,
+            "local changes require matching style and instrumentation",
+        ));
+    }
 
     let n_bars = num_ordinary_bars as usize;
     let mut bar_locked_chord: Vec<Option<ChordSymbol>> = vec![None; n_bars];
     for bar_1 in 1..=num_ordinary_bars {
         let is_locked = fixed_set.contains(&bar_1) || !target_set.contains(&bar_1);
         if is_locked {
-            if let Some(slot) = parent_chords.get(&bar_1) {
+            if let Some(slot) = slots_for(bar_1).first() {
                 bar_locked_chord[(bar_1 - 1) as usize] = Some(slot.chord);
                 if !candidates.contains(&slot.chord) {
                     candidates.push(slot.chord);
@@ -228,6 +257,7 @@ pub fn generate_arrangement_with_options(
                 bar_end,
                 t + 1 == n_bars,
                 key,
+                params.style,
                 options.harmony_flavor,
                 harmony_profile,
                 params.seed,
@@ -243,7 +273,12 @@ pub fn generate_arrangement_with_options(
                     if !dp[t - 1][p_idx].is_finite() {
                         continue;
                     }
-                    let tr = chord_transition(prev_c, cand, key, params.style, harmony_profile);
+                    let previous = if bar_locked_chord[t - 1].is_some() {
+                        slots_for(bar_1 - 1).last().map_or(prev_c, |s| s.chord)
+                    } else {
+                        prev_c
+                    };
+                    let tr = chord_transition(previous, cand, key, params.style, harmony_profile);
                     let sc = dp[t - 1][p_idx] + tr;
                     if sc > best_prev {
                         best_prev = sc;
@@ -274,10 +309,11 @@ pub fn generate_arrangement_with_options(
         let is_fixed = fixed_set.contains(&bar_1);
         let is_frozen = !target_set.contains(&bar_1);
 
-        if (is_fixed || is_frozen) && parent_chords.contains_key(&bar_1) {
-            let mut slot = parent_chords[&bar_1].clone();
-            slot.fixed = is_fixed;
-            chords.push(slot);
+        if (is_fixed || is_frozen) && !slots_for(bar_1).is_empty() {
+            chords.extend(slots_for(bar_1).iter().cloned().map(|mut s| {
+                s.fixed = is_fixed;
+                s
+            }));
             continue;
         }
 
@@ -287,19 +323,47 @@ pub fn generate_arrangement_with_options(
             .max_by(|&a, &b| dp[t][a].total_cmp(&dp[t][b]))
             .map(|i| candidates[i]);
 
-        chords.push(ChordSlot {
+        let slot = ChordSlot {
             bar_index: bar_1,
             onset_tick: bar_start,
             duration_tick: bar_ticks,
             chord: chosen,
             alternative: alt,
             fixed: is_fixed,
-        });
+        };
+        let review = review::Review {
+            melody,
+            palette: &candidates[..diatonic_count],
+            key,
+            style: params.style,
+            profile: harmony_profile,
+        };
+        if !is_fixed && options.density != ArrangeDensity::Sparse {
+            if let Some(pair) = review.split(
+                &slot,
+                chords.last().map(|s| s.chord),
+                chosen_idx.get(t + 1).map(|&i| candidates[i]),
+            ) {
+                chords.extend(pair);
+                continue;
+            }
+        }
+        chords.push(slot);
     }
 
-    let can_freeze_parent_tracks = params
+    let freeze_mode = if params
         .parent
-        .is_some_and(|p| p.style == params.style && !params.target_bars.is_empty());
+        .is_some_and(|p| p.style == params.style && !params.target_bars.is_empty())
+    {
+        FreezeMode::FreezeExterior
+    } else {
+        FreezeMode::RenderAll
+    };
+    let bass_presence = if specs.iter().any(|s| s.role == TrackRole::Bass) {
+        BassPresence::Present
+    } else {
+        BassPresence::Absent
+    };
 
     let tracks = specs
         .iter()
@@ -311,7 +375,8 @@ pub fn generate_arrangement_with_options(
                 params,
                 options.density,
                 &target_set,
-                can_freeze_parent_tracks,
+                freeze_mode,
+                bass_presence,
             )
         })
         .collect();
@@ -397,7 +462,15 @@ pub fn set_bar_chord(
     }
 
     let mut new_chords = parent.chords.clone();
+    // Editing is bar-scoped. Collapse a proposed split into the requested full bar.
     let old_chord = new_chords[slot_pos].chord;
+    new_chords[slot_pos].duration_tick = melody.meter().bar_ticks();
+    if new_chords
+        .get(slot_pos + 1)
+        .is_some_and(|s| s.bar_index == bar_index)
+    {
+        new_chords.remove(slot_pos + 1);
+    }
     new_chords[slot_pos].chord = new_chord;
     if old_chord != new_chord {
         new_chords[slot_pos].alternative = Some(old_chord);
@@ -414,6 +487,12 @@ pub fn set_bar_chord(
         created_at,
     };
 
+    let bass_presence = if parent.tracks.iter().any(|t| t.role == TrackRole::Bass) {
+        BassPresence::Present
+    } else {
+        BassPresence::Absent
+    };
+
     let tracks = parent
         .tracks
         .iter()
@@ -426,7 +505,8 @@ pub fn set_bar_chord(
                 &params,
                 parent.density,
                 &target_set,
-                true,
+                FreezeMode::FreezeExterior,
+                bass_presence,
             )
         })
         .collect();
@@ -478,6 +558,12 @@ pub fn rebuild_arrangement_tracks(
         created_at,
     };
 
+    let bass_presence = if specs.iter().any(|s| s.role == TrackRole::Bass) {
+        BassPresence::Present
+    } else {
+        BassPresence::Absent
+    };
+
     let mut tracks = Vec::with_capacity(specs.len());
     for spec in specs {
         if let Some(existing) = parent.tracks.iter().find(|t| t.role == spec.role) {
@@ -493,7 +579,8 @@ pub fn rebuild_arrangement_tracks(
                 &params,
                 parent.density,
                 &all_bars,
-                false,
+                FreezeMode::RenderAll,
+                bass_presence,
             );
             rebuilt.gain_db = existing.gain_db;
             rebuilt.muted = existing.muted;
@@ -506,7 +593,8 @@ pub fn rebuild_arrangement_tracks(
                 &params,
                 parent.density,
                 &all_bars,
-                false,
+                FreezeMode::RenderAll,
+                bass_presence,
             ));
         }
     }
@@ -572,8 +660,8 @@ fn resolve_instrumentation(
 }
 
 #[expect(
-    clippy::fn_params_excessive_bools,
-    reason = "the internal track builder threads the freeze flag explicitly"
+    clippy::too_many_arguments,
+    reason = "internal track builder threads arrangement context, freeze mode, and bass presence explicitly"
 )]
 fn build_track_with_local_freeze(
     melody: &Melody,
@@ -582,12 +670,13 @@ fn build_track_with_local_freeze(
     params: &ArrangeParams<'_>,
     density: ArrangeDensity,
     target_set: &BTreeSet<u32>,
-    freeze_parent: bool,
+    freeze_mode: FreezeMode,
+    bass_presence: BassPresence,
 ) -> ArrangementTrack {
     let role = spec.role;
     let track_id = role.default_track_id();
     let name = role.default_name();
-    let parent_track = if freeze_parent {
+    let parent_track = if freeze_mode == FreezeMode::FreezeExterior {
         params
             .parent
             .and_then(|p| p.tracks.iter().find(|t| t.role == role))
@@ -596,36 +685,63 @@ fn build_track_with_local_freeze(
     };
 
     let mut events = Vec::new();
-    let total_bars = chords.len() as u32;
+    let total_bars = chords.last().map_or(0, |s| s.bar_index);
 
-    for slot in chords {
+    for (slot_idx, slot) in chords.iter().enumerate() {
         let bar = slot.bar_index;
         // Freeze exterior bars verbatim from parent (`01 R08 / 02 §7.4 / T-S01`)
-        if !target_set.contains(&bar) {
+        if !target_set.contains(&bar) || slot.fixed {
             if let Some(pt) = parent_track {
-                events.extend(pt.events.iter().filter(|e| e.bar_index == bar).cloned());
+                if slot.onset_tick
+                    == melody.pickup_ticks() + u64::from(bar - 1) * melody.meter().bar_ticks()
+                {
+                    events.extend(pt.events.iter().filter(|e| e.bar_index == bar).cloned());
+                }
                 continue;
             }
         }
         let phrase_idx = (bar - 1) / 4;
         let phrase_seed = derive_seed(melody.project_id(), phrase_idx, track_id, params.seed, 0);
         let bar_seed = derive_seed(melody.project_id(), phrase_idx, track_id, params.seed, bar);
-        let phrase_pos = if bar.is_multiple_of(4) || bar == total_bars {
+        let phrase_pos = if bar == total_bars {
+            PhrasePos::FinalCadence
+        } else if bar.is_multiple_of(4) {
             PhrasePos::PhraseEnd
+        } else if bar % 4 == 1 {
+            PhrasePos::PhraseStart
         } else {
             PhrasePos::Inner
         };
 
         let beats = slot.duration_tick / TICKS_PER_QUARTER;
         let notes = melody.notes();
+        let slot_end = slot.onset_tick + slot.duration_tick;
         let first = notes.partition_point(|n| n.onset_tick < slot.onset_tick);
-        let last = notes.partition_point(|n| n.onset_tick < slot.onset_tick + slot.duration_tick);
-        let busy = last - first > beats as usize || melody.bpm() >= 140;
+        let last = notes.partition_point(|n| n.onset_tick < slot_end);
+        let bar_notes = &notes[first..last];
+        let busy = bar_notes.len() > beats as usize || melody.bpm() >= 140;
+        let half_tick = slot.onset_tick + slot.duration_tick / 2;
+        let has_second_half_onset = bar_notes.iter().any(|n| n.onset_tick >= half_tick);
         let activity = if busy {
             MelodyActivity::Busy
+        } else if !has_second_half_onset {
+            MelodyActivity::OpenTail
         } else {
             MelodyActivity::Calm
         };
+        let bar_melody_center = if bar_notes.is_empty() {
+            None
+        } else {
+            let sum: u32 = bar_notes.iter().map(|n| u32::from(n.pitch)).sum();
+            Some((sum / bar_notes.len() as u32) as u8)
+        };
+        let prev_chord = chords[..slot_idx]
+            .iter()
+            .rev()
+            .find(|c| c.bar_index != bar)
+            .map(|c| c.chord);
+        let next_chord = chords.get(slot_idx + 1).map(|c| c.chord);
+
         let acoustic = params.style == Style::AcousticGuitar;
         let eff_density = if busy && density == ArrangeDensity::Balanced && !acoustic {
             ArrangeDensity::Sparse
@@ -640,11 +756,22 @@ fn build_track_with_local_freeze(
             density: eff_density,
             timbre: spec.timbre,
             phrase_pos,
+            phrase_idx,
             activity,
+            bass_presence,
+            prev_chord,
+            next_chord,
+            bar_melody_center,
             phrase_seed,
             bar_seed,
         };
-        events.extend(render_role_bar(role, &ctx));
+        let mut part = render_role_bar(role, &ctx);
+        part.retain_mut(|e| {
+            e.duration_tick = e.duration_tick.min(slot_end.saturating_sub(e.onset_tick));
+            e.duration_tick > 0
+        });
+        review::voice(melody, role, &events, &mut part);
+        events.extend(part);
     }
 
     events.sort_by_key(|e| (e.onset_tick, e.pitch));
@@ -659,12 +786,19 @@ fn build_track_with_local_freeze(
     }
 }
 
+fn push_unique_chord(out: &mut Vec<ChordSymbol>, chord: ChordSymbol) {
+    if !out.contains(&chord) {
+        out.push(chord);
+    }
+}
+
 fn build_candidate_chords(
     key: KeySignature,
     density: ArrangeDensity,
     flavor: HarmonyFlavor,
 ) -> Vec<ChordSymbol> {
     let scale = key.scale_pcs();
+    let tonic = key.tonic_pc;
     let qualities: &[ChordQuality] = match key.mode {
         KeyMode::Major => &[
             ChordQuality::Major,
@@ -685,17 +819,13 @@ fn build_candidate_chords(
             ChordQuality::Major,
         ],
     };
-    let mut out = Vec::with_capacity(18);
+    let mut out = Vec::with_capacity(28);
     for (&pc, &q) in scale.iter().zip(qualities.iter()) {
-        out.push(ChordSymbol::new(pc, q));
+        push_unique_chord(&mut out, ChordSymbol::new(pc, q));
     }
 
-    let include_sevenths = match flavor {
-        HarmonyFlavor::Triads => false,
-        HarmonyFlavor::PopColor => true,
-        HarmonyFlavor::JazzRich => true,
-    };
-    let include_sus = flavor != HarmonyFlavor::Triads && density != ArrangeDensity::Sparse;
+    let include_sevenths = matches!(flavor, HarmonyFlavor::PopColor | HarmonyFlavor::JazzRich);
+    let include_colors = flavor != HarmonyFlavor::Triads && density != ArrangeDensity::Sparse;
 
     if include_sevenths {
         for (degree, &triad) in qualities.iter().enumerate() {
@@ -704,15 +834,76 @@ fn build_candidate_chords(
                 (ChordQuality::Major, 11) => ChordQuality::Major7,
                 (ChordQuality::Major, 10) => ChordQuality::Dominant7,
                 (ChordQuality::Minor, 10) => ChordQuality::Minor7,
+                (ChordQuality::Diminished, 10) => ChordQuality::HalfDim7,
                 _ => continue,
             };
-            out.push(ChordSymbol::new(scale[degree], quality));
+            push_unique_chord(&mut out, ChordSymbol::new(scale[degree], quality));
         }
     }
-    if include_sus {
-        // Tonic & dominant sus2/sus4 add modern pop lift without clashing diatonically
-        out.push(ChordSymbol::new(scale[0], ChordQuality::Sus2));
-        out.push(ChordSymbol::new(scale[4], ChordQuality::Sus4));
+
+    if include_colors {
+        match key.mode {
+            KeyMode::Major => {
+                push_unique_chord(&mut out, ChordSymbol::new(scale[0], ChordQuality::Add9));
+                push_unique_chord(&mut out, ChordSymbol::new(scale[3], ChordQuality::Add9));
+                push_unique_chord(&mut out, ChordSymbol::new(scale[0], ChordQuality::Sus2));
+                push_unique_chord(&mut out, ChordSymbol::new(scale[4], ChordQuality::Sus4));
+                // Modal interchange & secondary dominants
+                push_unique_chord(
+                    &mut out,
+                    ChordSymbol::new((tonic + 5) % 12, ChordQuality::Minor),
+                );
+                push_unique_chord(
+                    &mut out,
+                    ChordSymbol::new((tonic + 10) % 12, ChordQuality::Major),
+                );
+                push_unique_chord(
+                    &mut out,
+                    ChordSymbol::new((tonic + 4) % 12, ChordQuality::Dominant7),
+                );
+                push_unique_chord(
+                    &mut out,
+                    ChordSymbol::new((tonic + 2) % 12, ChordQuality::Dominant7),
+                );
+            }
+            KeyMode::Minor => {
+                push_unique_chord(&mut out, ChordSymbol::new(scale[2], ChordQuality::Add9));
+                push_unique_chord(&mut out, ChordSymbol::new(scale[5], ChordQuality::Add9));
+                push_unique_chord(&mut out, ChordSymbol::new(scale[0], ChordQuality::Sus2));
+                push_unique_chord(&mut out, ChordSymbol::new(scale[4], ChordQuality::Sus4));
+                // Harmonic minor V7 & Dorian IV
+                push_unique_chord(
+                    &mut out,
+                    ChordSymbol::new((tonic + 7) % 12, ChordQuality::Dominant7),
+                );
+                push_unique_chord(
+                    &mut out,
+                    ChordSymbol::new((tonic + 5) % 12, ChordQuality::Major),
+                );
+            }
+        }
+    }
+
+    if flavor == HarmonyFlavor::JazzRich {
+        match key.mode {
+            KeyMode::Major => {
+                push_unique_chord(&mut out, ChordSymbol::new(scale[0], ChordQuality::Major9));
+                push_unique_chord(&mut out, ChordSymbol::new(scale[3], ChordQuality::Major9));
+                push_unique_chord(&mut out, ChordSymbol::new(scale[0], ChordQuality::Sixth));
+                push_unique_chord(&mut out, ChordSymbol::new(scale[1], ChordQuality::Minor9));
+                push_unique_chord(&mut out, ChordSymbol::new(scale[5], ChordQuality::Minor9));
+                push_unique_chord(
+                    &mut out,
+                    ChordSymbol::new((tonic + 9) % 12, ChordQuality::Dominant7),
+                );
+            }
+            KeyMode::Minor => {
+                push_unique_chord(&mut out, ChordSymbol::new(scale[0], ChordQuality::Minor9));
+                push_unique_chord(&mut out, ChordSymbol::new(scale[3], ChordQuality::Minor9));
+                push_unique_chord(&mut out, ChordSymbol::new(scale[2], ChordQuality::Major9));
+                push_unique_chord(&mut out, ChordSymbol::new(scale[5], ChordQuality::Major9));
+            }
+        }
     }
     out
 }
@@ -720,7 +911,7 @@ fn build_candidate_chords(
 #[expect(
     clippy::too_many_arguments,
     clippy::fn_params_excessive_bools,
-    reason = "the fit score needs independent bar, key, flavor, profile, and seed inputs"
+    reason = "the fit score needs independent bar, key, style, flavor, profile, and seed inputs"
 )]
 fn chord_melody_fit(
     melody: &Melody,
@@ -729,14 +920,18 @@ fn chord_melody_fit(
     bar_end: u64,
     is_final_bar: bool,
     key: KeySignature,
+    style: Style,
     flavor: HarmonyFlavor,
     harmony_profile: u8,
     seed: u64,
     bar_index: u32,
 ) -> f64 {
     let chord_pcs = chord.pitch_classes();
+    let scale = key.scale_pcs();
+    let is_diatonic_root = scale.contains(&chord.root_pc);
     let mut strong_fit = 0.0;
     let mut long_fit = 0.0;
+    let mut color_bonus = 0.0;
     let mut clash = 0.0;
 
     for n in melody.notes() {
@@ -754,6 +949,10 @@ fn chord_melody_fit(
                 strong_fit += 1.6 * dur_beats;
             }
             long_fit += dur_beats;
+            let interval = (pc + 12 - chord.root_pc) % 12;
+            if matches!(interval, 2 | 9 | 10 | 11) {
+                color_bonus += 0.22 * dur_beats;
+            }
         } else {
             let has_semitone_rub = chord_pcs
                 .iter()
@@ -775,8 +974,12 @@ fn chord_melody_fit(
         match chord.quality {
             ChordQuality::Major
             | ChordQuality::Minor
+            | ChordQuality::Add9
+            | ChordQuality::Sixth
             | ChordQuality::Major7
-            | ChordQuality::Minor7 => 2.5,
+            | ChordQuality::Minor7
+            | ChordQuality::Major9
+            | ChordQuality::Minor9 => 2.5,
             _ => 0.4,
         }
     } else {
@@ -793,7 +996,12 @@ fn chord_melody_fit(
         (4, _)
             if matches!(
                 chord.quality,
-                ChordQuality::Major7 | ChordQuality::Minor7 | ChordQuality::Sus2
+                ChordQuality::Major7
+                    | ChordQuality::Minor7
+                    | ChordQuality::Major9
+                    | ChordQuality::Minor9
+                    | ChordQuality::Add9
+                    | ChordQuality::Sus2
             ) =>
         {
             0.75
@@ -816,20 +1024,51 @@ fn chord_melody_fit(
         ((raw_hash % 100) as f64) * 0.001
     };
 
-    let tension = match (flavor, chord.quality) {
+    let base_tension = match (flavor, chord.quality) {
         (_, ChordQuality::Diminished) => 1.8,
+        (_, ChordQuality::HalfDim7) => 0.85,
         (_, ChordQuality::Major | ChordQuality::Minor) => 0.0,
         (HarmonyFlavor::Triads, _) => 1.2,
         (HarmonyFlavor::PopColor, ChordQuality::Sus2 | ChordQuality::Sus4) => 0.35,
+        (HarmonyFlavor::PopColor, ChordQuality::Add9 | ChordQuality::Sixth) => 0.18,
         (HarmonyFlavor::PopColor, _) => 0.28,
         (
             HarmonyFlavor::JazzRich,
-            ChordQuality::Major7 | ChordQuality::Minor7 | ChordQuality::Dominant7,
+            ChordQuality::Major7
+            | ChordQuality::Minor7
+            | ChordQuality::Dominant7
+            | ChordQuality::Major9
+            | ChordQuality::Minor9
+            | ChordQuality::Sixth,
         ) => -0.45,
+        (HarmonyFlavor::JazzRich, ChordQuality::Add9) => -0.25,
         (HarmonyFlavor::JazzRich, _) => 0.15,
     };
 
-    strong_fit + long_fit + cadence_fit + profile_bias + exploration - clash - tension
+    let style_color_bias = match (style, chord.quality) {
+        (
+            Style::JazzLounge | Style::CityPop | Style::LofiChill,
+            ChordQuality::Major7
+            | ChordQuality::Minor7
+            | ChordQuality::Major9
+            | ChordQuality::Minor9
+            | ChordQuality::Sixth
+            | ChordQuality::Add9,
+        ) if flavor != HarmonyFlavor::Triads => -0.30,
+        (
+            Style::Cinematic | Style::WarmStrings | Style::PianoBallad,
+            ChordQuality::Add9 | ChordQuality::Sus2 | ChordQuality::Major7 | ChordQuality::Minor7,
+        ) if flavor != HarmonyFlavor::Triads => -0.22,
+        _ => 0.0,
+    };
+
+    let borrowed_tension = if is_diatonic_root { 0.0 } else { 0.55 };
+
+    strong_fit + long_fit + color_bonus + cadence_fit + profile_bias + exploration
+        - clash
+        - base_tension
+        - style_color_bias
+        - borrowed_tension
 }
 
 const fn chord_quality_tag(q: ChordQuality) -> u32 {
@@ -839,9 +1078,14 @@ const fn chord_quality_tag(q: ChordQuality) -> u32 {
         ChordQuality::Diminished => 2,
         ChordQuality::Sus2 => 3,
         ChordQuality::Sus4 => 4,
-        ChordQuality::Major7 => 5,
-        ChordQuality::Minor7 => 6,
-        ChordQuality::Dominant7 => 7,
+        ChordQuality::Add9 => 5,
+        ChordQuality::Sixth => 6,
+        ChordQuality::Major7 => 7,
+        ChordQuality::Minor7 => 8,
+        ChordQuality::Dominant7 => 9,
+        ChordQuality::HalfDim7 => 10,
+        ChordQuality::Major9 => 11,
+        ChordQuality::Minor9 => 12,
     }
 }
 
@@ -852,7 +1096,21 @@ fn style_opening_prior(
     harmony_profile: u8,
 ) -> f64 {
     let rel = (chord.root_pc + 12 - key.tonic_pc) % 12;
+    let rich = matches!(
+        chord.quality,
+        ChordQuality::Major7
+            | ChordQuality::Minor7
+            | ChordQuality::Major9
+            | ChordQuality::Minor9
+            | ChordQuality::Sixth
+            | ChordQuality::Add9
+    );
     let base = match (style, rel) {
+        (Style::CityPop | Style::LofiChill, 5 | 9 | 0) if rich => 1.35,
+        (Style::CityPop | Style::LofiChill, 5 | 9) => 0.85,
+        (Style::JazzLounge, 0 | 2 | 9) if rich => 1.35,
+        (Style::JazzLounge, 0) => 1.1,
+        (Style::Cinematic, 0 | 9 | 5) => 1.25,
         (_, 0) => 1.3,
         (Style::LightPop | Style::AcousticGuitar, 9) => 0.85,
         (Style::PianoBallad | Style::WarmStrings, 5) => 0.65,
@@ -875,6 +1133,10 @@ fn chord_transition(
     harmony_profile: u8,
 ) -> f64 {
     let interval = (next.root_pc + 12 - prev.root_pc) % 12;
+    let scale = key.scale_pcs();
+    let prev_diatonic = scale.contains(&prev.root_pc);
+    let next_diatonic = scale.contains(&next.root_pc);
+
     let bass_leap_cost = match interval {
         0 | 5 | 7 => 0.0,
         2 | 10 | 3 | 9 => 0.2,
@@ -883,23 +1145,61 @@ fn chord_transition(
     let frequent_change_cost = if prev == next {
         if harmony_profile == 5 {
             0.45
+        } else if matches!(style, Style::CityPop | Style::JazzLounge | Style::LofiChill) {
+            0.25
+        } else if style == Style::LightPop {
+            0.15
         } else {
             0.0
         }
     } else if harmony_profile == 5 {
         0.05
-    } else if style == Style::LightPop {
-        0.30
+    } else if matches!(style, Style::LightPop | Style::CityPop | Style::JazzLounge) {
+        0.24
     } else {
-        0.55
+        0.50
     };
+
     let v_to_i_bonus = if prev.root_pc == (key.tonic_pc + 7) % 12 && next.root_pc == key.tonic_pc {
         1.1
     } else {
         0.0
     };
+    let sec_dom_bonus = if prev.quality == ChordQuality::Dominant7 && !prev_diatonic {
+        if interval == 5 && next_diatonic {
+            1.25
+        } else if interval == 1 || interval == 11 {
+            0.2
+        } else {
+            -0.70
+        }
+    } else {
+        0.0
+    };
+    let plagal_borrowed_bonus = if key.mode == KeyMode::Major && next.root_pc == key.tonic_pc {
+        if prev.root_pc == (key.tonic_pc + 5) % 12 && prev.quality == ChordQuality::Minor {
+            1.05
+        } else if prev.root_pc == (key.tonic_pc + 10) % 12 && prev.quality == ChordQuality::Major {
+            0.80
+        } else {
+            0.0
+        }
+    } else {
+        0.0
+    };
+    let prev_rel = (prev.root_pc + 12 - key.tonic_pc) % 12;
+    let next_rel = (next.root_pc + 12 - key.tonic_pc) % 12;
+    let functional_bonus = if key.mode == KeyMode::Major
+        && matches!((prev_rel, next_rel), (2, 7) | (5, 7) | (9, 5) | (4, 9))
+    {
+        0.35
+    } else {
+        0.0
+    };
     let circle_bonus = if interval == 5 { 0.35 } else { 0.0 };
-    v_to_i_bonus + circle_bonus - bass_leap_cost - frequent_change_cost
+    v_to_i_bonus + sec_dom_bonus + plagal_borrowed_bonus + functional_bonus + circle_bonus
+        - bass_leap_cost
+        - frequent_change_cost
 }
 
 fn derive_seed(project_id: &str, phrase_idx: u32, track_id: &str, seed: u64, extra: u32) -> u64 {

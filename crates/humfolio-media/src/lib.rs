@@ -12,10 +12,18 @@
     reason = "Container sample counts and resampler ratios are validated non-negative and bounded by the 50 MiB / 600 s import limits; boolean options are explicit import flags."
 )]
 
+mod compatibility;
+mod mp4;
+mod resample;
+pub use resample::{
+    resample_cancellable, resample_interleaved_linear_phase, resample_mono_linear_phase,
+};
 use std::fs::{self, File};
+use std::sync::atomic::{AtomicBool, Ordering};
+
 use std::io::Cursor;
+use std::io::Seek;
 use std::path::Path;
-use std::process::Command;
 
 use humfolio_core::{
     allowed_clip_frames, ErrorCode, HumfolioError, OriginKind, Result, SourceClip,
@@ -30,6 +38,16 @@ use symphonia::core::formats::FormatOptions;
 use symphonia::core::io::MediaSourceStream;
 use symphonia::core::meta::MetadataOptions;
 use symphonia::core::probe::Hint;
+
+fn check_cancelled(cancelled: &AtomicBool) -> Result<()> {
+    if cancelled.load(Ordering::Acquire) {
+        return Err(HumfolioError::new(
+            ErrorCode::InvalidTransition,
+            "audio import cancelled",
+        ));
+    }
+    Ok(())
+}
 
 /// Quality inspection findings produced for an analysis clip (`02 §7.1`).
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -81,6 +99,15 @@ pub struct WaveformSummary {
 /// Falls back to isolated `ffmpeg` subprocess only if `allow_ffmpeg_fallback` is true and Symphonia
 /// rejects an edge AAC-LC/MP4 container (`02 §7.1`).
 pub fn decode_file_to_48k(path: &Path, allow_ffmpeg_fallback: bool) -> Result<DecodedAudio> {
+    decode_file_to_48k_cancellable(path, allow_ffmpeg_fallback, &AtomicBool::new(false))
+}
+
+pub fn decode_file_to_48k_cancellable(
+    path: &Path,
+    allow_ffmpeg_fallback: bool,
+    cancelled: &AtomicBool,
+) -> Result<DecodedAudio> {
+    check_cancelled(cancelled)?;
     let meta = fs::metadata(path).map_err(|e| {
         HumfolioError::new(
             ErrorCode::UnsupportedAudio,
@@ -108,17 +135,22 @@ pub fn decode_file_to_48k(path: &Path, allow_ffmpeg_fallback: bool) -> Result<De
         .and_then(|e| e.to_str())
         .map(|s| s.to_ascii_lowercase());
 
-    let file = File::open(path).map_err(|e| {
+    let mut file = File::open(path).map_err(|e| {
         HumfolioError::new(
             ErrorCode::UnsupportedAudio,
             format!("cannot open audio file {}: {e}", path.display()),
         )
     })?;
-    let mss = MediaSourceStream::new(Box::new(file), Default::default());
-    match decode_stream_symphonia(mss, ext.as_deref()) {
+    let decode = mp4::edit(&mut file, meta.len()).and_then(|edit| {
+        file.rewind()
+            .map_err(|e| HumfolioError::new(ErrorCode::UnsupportedAudio, e.to_string()))?;
+        let mss = MediaSourceStream::new(Box::new(file), Default::default());
+        decode_stream_symphonia(mss, ext.as_deref(), edit, cancelled)
+    });
+    match decode {
         Ok(audio) => Ok(audio),
         Err(err) if allow_ffmpeg_fallback && err.code == ErrorCode::UnsupportedAudio => {
-            decode_via_ffmpeg_isolated(path)
+            compatibility::decode_via_ffmpeg_isolated(path, cancelled)
         }
         Err(err) => Err(err),
     }
@@ -138,11 +170,17 @@ pub fn decode_bytes_to_48k(bytes: Vec<u8>, extension_hint: Option<&str>) -> Resu
             format!("audio buffer {} bytes exceeds 50 MiB limit", bytes.len()),
         ));
     }
+    let edit = mp4::edit(&mut Cursor::new(&bytes), bytes.len() as u64)?;
     let mss = MediaSourceStream::new(Box::new(Cursor::new(bytes)), Default::default());
-    decode_stream_symphonia(mss, extension_hint)
+    decode_stream_symphonia(mss, extension_hint, edit, &AtomicBool::new(false))
 }
 
-fn decode_stream_symphonia(mss: MediaSourceStream, ext_hint: Option<&str>) -> Result<DecodedAudio> {
+fn decode_stream_symphonia(
+    mss: MediaSourceStream,
+    ext_hint: Option<&str>,
+    edit: Option<mp4::Edit>,
+    cancelled: &AtomicBool,
+) -> Result<DecodedAudio> {
     let mut hint = Hint::new();
     if let Some(ext) = ext_hint {
         hint.with_extension(ext);
@@ -151,7 +189,10 @@ fn decode_stream_symphonia(mss: MediaSourceStream, ext_hint: Option<&str>) -> Re
         .format(
             &hint,
             mss,
-            &FormatOptions::default(),
+            &FormatOptions {
+                enable_gapless: true,
+                ..Default::default()
+            },
             &MetadataOptions::default(),
         )
         .map_err(|e| {
@@ -181,13 +222,18 @@ fn decode_stream_symphonia(mss: MediaSourceStream, ext_hint: Option<&str>) -> Re
         .channels
         .map(|c| c.count() as u16)
         .unwrap_or(1);
-    if src_sr == 0 || channels == 0 {
+    if !(1..=384_000).contains(&src_sr) || channels == 0 {
         return Err(HumfolioError::new(
             ErrorCode::UnsupportedAudio,
-            "invalid zero sample rate or channel count",
+            "unsupported sample rate or channel count",
         ));
     }
     let max_src_frames = MAX_IMPORT_SECONDS.saturating_mul(src_sr);
+    let audible = edit
+        .filter(|_| track.codec_params.codec == symphonia::core::codecs::CODEC_TYPE_AAC)
+        .map(|e| e.interval(src_sr))
+        .transpose()?;
+    let mut decoded_frames = 0u64;
     let mut decoder = symphonia::default::get_codecs()
         .make(&track.codec_params, &DecoderOptions::default())
         .map_err(|e| {
@@ -201,6 +247,7 @@ fn decode_stream_symphonia(mss: MediaSourceStream, ext_hint: Option<&str>) -> Re
     let mut total_src_frames: u64 = 0;
 
     loop {
+        check_cancelled(cancelled)?;
         let packet = match format.next_packet() {
             Ok(pkt) => pkt,
             Err(SymphoniaError::IoError(ref io_err))
@@ -232,17 +279,36 @@ fn decode_stream_symphonia(mss: MediaSourceStream, ext_hint: Option<&str>) -> Re
         if frames == 0 {
             continue;
         }
-        total_src_frames = total_src_frames.saturating_add(frames);
-        if total_src_frames > max_src_frames {
+        if decoded.spec().channels.count() != usize::from(channels)
+            || u64::from(decoded.spec().rate) != src_sr
+        {
+            return Err(HumfolioError::new(
+                ErrorCode::UnsupportedAudio,
+                "unexpected codec format change",
+            ));
+        }
+        let (start, end) = audible.as_ref().map_or((0, frames), |range| {
+            (
+                range.start.saturating_sub(decoded_frames).min(frames),
+                range.end.saturating_sub(decoded_frames).min(frames),
+            )
+        });
+        decoded_frames += frames;
+        total_src_frames += end - start;
+        if total_src_frames > max_src_frames
+            || decoded_frames > max_src_frames + src_sr
+            || total_src_frames * u64::from(channels) > 128 * 1024 * 1024
+        {
             return Err(HumfolioError::new(
                 ErrorCode::ClipRange,
-                format!("source audio exceeds {MAX_IMPORT_SECONDS}s duration limit"),
+                format!("source audio exceeds {MAX_IMPORT_SECONDS}s duration or memory limit"),
             ));
         }
 
         let mut sb = SampleBuffer::<f32>::new(decoded.capacity() as u64, *decoded.spec());
         sb.copy_interleaved_ref(decoded);
-        let samples = sb.samples();
+        let samples = &sb.samples()
+            [(start as usize * usize::from(channels))..(end as usize * usize::from(channels))];
         if samples.iter().any(|s| !s.is_finite()) {
             return Err(HumfolioError::new(
                 ErrorCode::UnsupportedAudio,
@@ -262,78 +328,19 @@ fn decode_stream_symphonia(mss: MediaSourceStream, ext_hint: Option<&str>) -> Re
     let normalized = if src_sr == SAMPLE_RATE {
         raw_interleaved
     } else {
-        resample_interleaved_linear_phase(&raw_interleaved, channels as usize, src_sr, SAMPLE_RATE)
+        resample_cancellable(
+            &raw_interleaved,
+            channels as usize,
+            src_sr,
+            SAMPLE_RATE,
+            cancelled,
+        )?
     };
     let frame_count = (normalized.len() / channels as usize) as u64;
     Ok(DecodedAudio {
         sample_rate: SAMPLE_RATE,
         channels,
         interleaved: normalized,
-        frame_count,
-    })
-}
-
-/// Isolated FFmpeg fallback producing 48 kHz f32 PCM with duration cap (`02 §7.1 / §9`).
-fn decode_via_ffmpeg_isolated(path: &Path) -> Result<DecodedAudio> {
-    let output = Command::new("ffmpeg")
-        .args([
-            "-v",
-            "error",
-            "-nostdin",
-            "-t",
-            &format!("{}", MAX_IMPORT_SECONDS + 1),
-            "-i",
-        ])
-        .arg(path)
-        .args([
-            "-f",
-            "f32le",
-            "-acodec",
-            "pcm_f32le",
-            "-ar",
-            "48000",
-            "-ac",
-            "2",
-            "pipe:1",
-        ])
-        .output()
-        .map_err(|e| {
-            HumfolioError::new(
-                ErrorCode::UnsupportedAudio,
-                format!("ffmpeg fallback unavailable: {e}"),
-            )
-        })?;
-    if !output.status.success() || output.stdout.is_empty() || output.stdout.len() % 8 != 0 {
-        return Err(HumfolioError::new(
-            ErrorCode::UnsupportedAudio,
-            format!(
-                "ffmpeg decode failed: {}",
-                String::from_utf8_lossy(&output.stderr)
-            ),
-        ));
-    }
-    let mut samples = Vec::with_capacity(output.stdout.len() / 4);
-    for &chunk in output.stdout.as_chunks::<4>().0 {
-        let s = f32::from_le_bytes(chunk);
-        if !s.is_finite() {
-            return Err(HumfolioError::new(
-                ErrorCode::UnsupportedAudio,
-                "ffmpeg produced non-finite sample",
-            ));
-        }
-        samples.push(s);
-    }
-    let frame_count = (samples.len() / 2) as u64;
-    if frame_count > MAX_IMPORT_SECONDS * SAMPLE_RATE {
-        return Err(HumfolioError::new(
-            ErrorCode::ClipRange,
-            format!("source audio exceeds {MAX_IMPORT_SECONDS}s limit"),
-        ));
-    }
-    Ok(DecodedAudio {
-        sample_rate: SAMPLE_RATE,
-        channels: 2,
-        interleaved: samples,
         frame_count,
     })
 }
@@ -348,6 +355,33 @@ pub fn prepare_clip_selection(
     origin_kind: OriginKind,
     created_at: u64,
 ) -> Result<PreparedClip> {
+    prepare_clip_selection_cancellable(
+        decoded,
+        project_id,
+        clip_id,
+        start_frame,
+        end_frame,
+        origin_kind,
+        created_at,
+        &AtomicBool::new(false),
+    )
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "preserve the existing selection contract with one worker cancellation token"
+)]
+pub fn prepare_clip_selection_cancellable(
+    decoded: &DecodedAudio,
+    project_id: &str,
+    clip_id: &str,
+    start_frame: u64,
+    end_frame: u64,
+    origin_kind: OriginKind,
+    created_at: u64,
+    cancelled: &AtomicBool,
+) -> Result<PreparedClip> {
+    check_cancelled(cancelled)?;
     if decoded.sample_rate != SAMPLE_RATE {
         return Err(HumfolioError::new(
             ErrorCode::UnsupportedAudio,
@@ -372,14 +406,27 @@ pub fn prepare_clip_selection(
     }
 
     let ch = decoded.channels as usize;
+    if ch == 0
+        || decoded.frame_count.checked_mul(ch as u64) != Some(decoded.interleaved.len() as u64)
+    {
+        return Err(HumfolioError::new(
+            ErrorCode::UnsupportedAudio,
+            "decoded channel/frame count mismatch",
+        ));
+    }
     let s_idx = (start_frame as usize) * ch;
     let e_idx = (end_frame as usize) * ch;
     let clip_pcm_48k = decoded.interleaved[s_idx..e_idx].to_vec();
 
     // Compute immutable clip SHA-256
     let mut hasher = Sha256::new();
-    for &sample in &clip_pcm_48k {
-        hasher.update(sample.to_le_bytes());
+    let mut bytes = [0u8; 4096];
+    for block in clip_pcm_48k.chunks(1024) {
+        check_cancelled(cancelled)?;
+        for (&sample, dst) in block.iter().zip(bytes.as_chunks_mut::<4>().0) {
+            *dst = sample.to_le_bytes();
+        }
+        hasher.update(&bytes[..block.len() * 4]);
     }
     let sha256 = hex_lower(&hasher.finalize());
 
@@ -399,6 +446,7 @@ pub fn prepare_clip_selection(
     // Build mono analysis copy with anti-phase-cancellation channel selection & DC removal
     let (mut mono_48k, selected_channel, phase_cancellation_detected) =
         select_clear_mono(&clip_pcm_48k, ch);
+    check_cancelled(cancelled)?;
     remove_dc(&mut mono_48k);
 
     let quality = inspect_audio_quality(&mono_48k, selected_channel, phase_cancellation_detected)?;
@@ -406,7 +454,7 @@ pub fn prepare_clip_selection(
     // Trim leading silence strictly on analysis copy while recording exact 48 kHz frame offset (`I-02`)
     let trimmed_leading_silence_frames = detect_leading_silence_frames(&mono_48k);
     let trimmed_slice = &mono_48k[trimmed_leading_silence_frames as usize..];
-    let analysis_mono_16k = resample_mono_linear_phase(trimmed_slice, SAMPLE_RATE, 16_000);
+    let analysis_mono_16k = resample_cancellable(trimmed_slice, 1, SAMPLE_RATE, 16_000, cancelled)?;
 
     Ok(PreparedClip {
         source_clip,
@@ -431,8 +479,8 @@ pub fn build_waveform_summary(
             peaks: Vec::new(),
         };
     }
-    let frames_per_bucket = (total_frames / buckets).max(1);
-    let mut peaks = Vec::with_capacity(buckets);
+    let frames_per_bucket = total_frames.div_ceil(buckets);
+    let mut peaks = Vec::with_capacity(buckets.min(total_frames));
     let mut f = 0;
     while f < total_frames {
         let end = (f + frames_per_bucket).min(total_frames);
@@ -553,25 +601,24 @@ fn inspect_audio_quality(
     }
 
     // Short-window (30 ms = 1440 frames) relative voiced-energy & periodicity check
-    // Uses relative threshold against peak so quiet clean singing is NOT falsely rejected (`02 §7.1`).
     let win = 1440usize;
-    let rel_thresh = (peak * 0.06).max(2.0e-4);
+    // Ignore isolated full-scale clicks when setting the voice gate. Use
+    // the sixth strongest 30ms block, the minimum sustained evidence below.
+    let levels: Vec<_> = mono_48k.chunks(win).map(window_rms).collect();
+    let mut ordered = levels.clone();
+    let rank = levels.len().saturating_sub(6);
+    let loud = *ordered.select_nth_unstable_by(rank, f32::total_cmp).1;
+    let rel_thresh = (loud * 0.08).max(1.6e-4);
     let mut active_windows = 0usize;
     let mut total_windows = 0usize;
     let mut max_consecutive_active = 0usize;
     let mut cur_consecutive = 0usize;
     let mut zcr_sum = 0.0f32;
-    for chunk in mono_48k.chunks(win) {
+    for (chunk, w_rms) in mono_48k.chunks(win).zip(levels) {
         if chunk.len() < win / 2 {
             break;
         }
         total_windows += 1;
-        let w_rms = (chunk
-            .iter()
-            .map(|&s| f64::from(s) * f64::from(s))
-            .sum::<f64>()
-            / chunk.len() as f64)
-            .sqrt() as f32;
         if w_rms >= rel_thresh {
             active_windows += 1;
             cur_consecutive += 1;
@@ -605,6 +652,24 @@ fn inspect_audio_quality(
         ));
     }
 
+    // A sustained mains tone can pass a plain RMS/ZCR gate. Reject only
+    // a near-exact 50/60 Hz periodic signal; a voiced C2 remains eligible.
+    if avg_active_zcr < 0.0027
+        && [960, 800].into_iter().any(|lag| {
+            let diff: f64 = mono_48k
+                .iter()
+                .zip(mono_48k.iter().skip(lag))
+                .map(|(a, b)| f64::from(a - b).powi(2))
+                .sum();
+            diff < sum_sq * 0.0001
+        })
+    {
+        return Err(HumfolioError::new(
+            ErrorCode::NoVoice,
+            "only steady mains hum detected",
+        ));
+    }
+
     Ok(AudioQualityReport {
         rms_db,
         peak_abs: peak,
@@ -617,92 +682,41 @@ fn inspect_audio_quality(
     })
 }
 
+fn window_rms(samples: &[f32]) -> f32 {
+    (samples.iter().map(|&s| f64::from(s).powi(2)).sum::<f64>() / samples.len().max(1) as f64)
+        .sqrt() as f32
+}
+
 fn detect_leading_silence_frames(mono_48k: &[f32]) -> u64 {
-    let peak = mono_48k.iter().fold(0.0f32, |acc, &s| acc.max(s.abs()));
-    let thresh = (peak * 0.04).max(2.0e-4);
-    let win = 480usize; // 10 ms
-    for (idx, chunk) in mono_48k.chunks(win).enumerate() {
-        let rms = (chunk
+    const WIN: usize = 480; // 10 ms, always an integral 16 kHz frame offset.
+    let levels: Vec<_> = mono_48k.chunks(WIN).map(window_rms).collect();
+    let mut start: Vec<_> = levels.iter().take(100).copied().collect();
+    start.sort_unstable_by(f32::total_cmp);
+    let floor = start.get(start.len() / 50).copied().unwrap_or(0.);
+    // When the take opens directly on a quiet pickup, the first second
+    // contains no noise-only baseline. Retain this uncertain prefix.
+    if levels
+        .first()
+        .is_some_and(|&r| r >= 1.6e-4 && r >= floor * 0.85)
+        && levels.iter().take(3).all(|&r| r >= 1.6e-4)
+        && mono_48k
             .iter()
-            .map(|&s| f64::from(s) * f64::from(s))
-            .sum::<f64>()
-            / chunk.len().max(1) as f64)
-            .sqrt() as f32;
-        if rms >= thresh {
-            // Keep 20 ms pre-roll so note attack is never clipped
-            return (idx.saturating_sub(2) * win) as u64;
-        }
+            .take(3 * WIN)
+            .zip(mono_48k.iter().skip(1))
+            .filter(|(x, y)| x.is_sign_positive() != y.is_sign_positive())
+            .count()
+            < 90
+    {
+        return 0;
     }
-    0
-}
-
-/// Zero-phase (symmetric windowed-sinc) resampler with zero group delay (`I-02`).
-pub fn resample_mono_linear_phase(input: &[f32], src_sr: u64, dst_sr: u64) -> Vec<f32> {
-    if input.is_empty() || src_sr == dst_sr {
-        return input.to_vec();
-    }
-    let ratio = dst_sr as f64 / src_sr as f64;
-    let out_len = ((input.len() as f64) * ratio).round() as usize;
-    let cutoff = ratio.min(1.0) * 0.92;
-    let half_taps = 12isize;
-    let mut out = Vec::with_capacity(out_len);
-
-    for i in 0..out_len {
-        let src_pos = (i as f64) / ratio;
-        let center = src_pos.floor() as isize;
-        let mut acc = 0.0f64;
-        let mut w_sum = 0.0f64;
-        for k in -half_taps..=half_taps {
-            let idx = center + k;
-            if idx < 0 || idx >= input.len() as isize {
-                continue;
-            }
-            let x = src_pos - idx as f64;
-            // Symmetric Hann-windowed sinc centered at x=0 -> zero group delay!
-            let sinc = if x.abs() < 1e-12 {
-                cutoff
-            } else {
-                let px = std::f64::consts::PI * x;
-                (px * cutoff).sin() / px
-            };
-            let win_arg = (x / (half_taps as f64 + 1.0)).clamp(-1.0, 1.0);
-            let hann = 0.5 * (1.0 + (std::f64::consts::PI * win_arg).cos());
-            let w = sinc * hann;
-            acc += f64::from(input[idx as usize]) * w;
-            w_sum += w;
-        }
-        out.push(if w_sum.abs() > 1e-12 {
-            (acc / w_sum) as f32
-        } else {
-            0.0
-        });
-    }
-    out
-}
-
-fn resample_interleaved_linear_phase(
-    input: &[f32],
-    channels: usize,
-    src_sr: u64,
-    dst_sr: u64,
-) -> Vec<f32> {
-    let frames = input.len() / channels;
-    let mut per_ch = Vec::with_capacity(channels);
-    for c in 0..channels {
-        let mut ch_buf = Vec::with_capacity(frames);
-        for f in 0..frames {
-            ch_buf.push(input[f * channels + c]);
-        }
-        per_ch.push(resample_mono_linear_phase(&ch_buf, src_sr, dst_sr));
-    }
-    let out_frames = per_ch.first().map(|v| v.len()).unwrap_or(0);
-    let mut interleaved = Vec::with_capacity(out_frames * channels);
-    for f in 0..out_frames {
-        for ch_buf in &per_ch {
-            interleaved.push(ch_buf.get(f).copied().unwrap_or(0.0));
-        }
-    }
-    interleaved
+    // A voice present from frame zero is never its own noise floor. In a
+    // low-noise take retain even pickups far below the loudest vowel.
+    let reference = levels.iter().copied().fold(0., f32::max);
+    let gate = (floor * 2.5).min(reference * 0.035).max(1.6e-4);
+    levels
+        .windows(3)
+        .position(|w| w.iter().all(|&r| r >= gate))
+        .map_or(0, |index| (index.saturating_sub(2) * WIN) as u64)
 }
 
 fn hex_lower(bytes: &[u8]) -> String {

@@ -24,21 +24,9 @@ pub(super) struct Segment {
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
-enum SpanEdges {
-    FullRun,
-    RunStartOnly,
-    RunEndOnly,
-    Interior,
-}
-
-impl SpanEdges {
-    const fn at_start(self) -> bool {
-        matches!(self, Self::FullRun | Self::RunStartOnly)
-    }
-
-    const fn at_end(self) -> bool {
-        matches!(self, Self::FullRun | Self::RunEndOnly)
-    }
+enum SpanEnd {
+    Release,
+    Reattack,
 }
 
 fn peak(values: &[f32]) -> f32 {
@@ -217,7 +205,7 @@ fn repair_octaves(track: &mut [f32], energy: &[f32]) -> Vec<usize> {
 fn segment_pitch_dp(
     pitch: &[f32],
     energy: &[f32],
-    edges: SpanEdges,
+    end_kind: SpanEnd,
     preset: TranscriptionSensitivity,
     min_seg: usize,
 ) -> Vec<(usize, usize)> {
@@ -283,23 +271,21 @@ fn segment_pitch_dp(
     }
     spans.reverse();
 
-    // 1. Absorb leading vocal onset scoop into the first sustained note
-    if edges.at_start() {
-        while spans.len() >= 2 {
-            let (s0, e0) = spans[0];
-            let (s1, e1) = spans[1];
-            let next_center = stable_pitch(&pitch[s1..e1], &energy[s1..e1]);
-            if is_onset_scoop(&pitch[s0..e0], next_center) {
-                spans[1].0 = s0;
-                spans.remove(0);
-            } else {
-                break;
-            }
+    // A forced cut is also a fresh syllable. Recheck its leading glide.
+    while spans.len() >= 2 {
+        let (s0, e0) = spans[0];
+        let (s1, e1) = spans[1];
+        let next_center = stable_pitch(&pitch[s1..e1], &energy[s1..e1]);
+        if is_onset_scoop(&pitch[s0..e0], next_center) {
+            spans[1].0 = s0;
+            spans.remove(0);
+        } else {
+            break;
         }
     }
 
     // 1b. Absorb trailing vocal breath-release sag into the preceding sustained note
-    if edges.at_end() {
+    if end_kind == SpanEnd::Release {
         while spans.len() >= 2 {
             let last = spans.len() - 1;
             let (sp, ep) = spans[last - 1];
@@ -388,6 +374,7 @@ fn segment_pitch_dp(
 
 fn segment_voiced_run(
     pitch: &[f32],
+    flux: &[f32],
     energy: &[f32],
     preset: TranscriptionSensitivity,
 ) -> Vec<(usize, usize)> {
@@ -406,8 +393,16 @@ fn segment_voiced_run(
                 continue;
             }
             let dip = attack_strength(energy, i);
-            if dip >= dip_thresh {
-                reattacks.push((dip, i));
+            // Keep shallow re-attacks only with a second independent cue.
+            // Check for a stable unison on either side to avoid splitting glides.
+            let attack = peak(&flux[i.saturating_sub(2)..(i + 4).min(n)]);
+            let unison = (pitch[i - 4] - pitch[i + 4]).abs() < 0.4;
+            if dip >= dip_thresh
+                || (unison
+                    && dip >= 0.45 * dip_thresh
+                    && attack >= humfolio_core::POLICY.spectral_flux)
+            {
+                reattacks.push((dip + attack.min(0.5) * 0.15, i));
             }
         }
     }
@@ -433,58 +428,20 @@ fn segment_voiced_run(
     let mut spans = Vec::new();
     for pair in forced_cuts.windows(2) {
         let (a0, b0) = (pair[0], pair[1]);
-        let edges = match (a0 == 0, b0 == n) {
-            (true, true) => SpanEdges::FullRun,
-            (true, false) => SpanEdges::RunStartOnly,
-            (false, true) => SpanEdges::RunEndOnly,
-            (false, false) => SpanEdges::Interior,
+        let end_kind = if b0 == n {
+            SpanEnd::Release
+        } else {
+            SpanEnd::Reattack
         };
-        for (s, e) in segment_pitch_dp(&pitch[a0..b0], &energy[a0..b0], edges, preset, min_seg) {
+        for (s, e) in segment_pitch_dp(&pitch[a0..b0], &energy[a0..b0], end_kind, preset, min_seg) {
             spans.push((a0 + s, a0 + e));
         }
     }
     spans
 }
 
-/// Estimate the recording's best diatonic scale from confident (non-boundary) notes,
-/// returning `Some(scale_pcs)` only when the melody clearly establishes a key.
-fn estimate_confident_scale(pitches: &[f32], weights: &[f32]) -> Option<[u8; 7]> {
-    let mut pc_w = [0.0_f64; 12];
-    let mut confident_count = 0usize;
-    let mut total_w = 0.0_f64;
-    for (&p, &w) in pitches.iter().zip(weights.iter()) {
-        let frac = (p - p.round()).abs();
-        if frac <= 0.38 {
-            let pc = (p.round().clamp(0.0, 127.0) as usize) % 12;
-            pc_w[pc] += f64::from(w);
-            total_w += f64::from(w);
-            confident_count += 1;
-        }
-    }
-    if confident_count < 4 || total_w <= 1e-6 {
-        return None;
-    }
-
-    let mut best_scale = [0u8; 7];
-    let mut best_in_ratio = 0.0_f64;
-    for tonic in 0..12u8 {
-        for intervals in [[0u8, 2, 4, 5, 7, 9, 11], [0, 2, 3, 5, 7, 8, 10]] {
-            let scale = intervals.map(|d| (tonic + d) % 12);
-            let in_w: f64 = scale.iter().map(|&pc| pc_w[pc as usize]).sum();
-            let ratio = in_w / total_w;
-            if ratio > best_in_ratio {
-                best_in_ratio = ratio;
-                best_scale = scale;
-            }
-        }
-    }
-    (best_in_ratio >= 0.80).then_some(best_scale)
-}
-
-/// Resolve continuous segment pitches into clean MIDI notes using:
-/// 1. Global A4 tuning alignment ONLY when uniform offset across >= 4 notes is strong (`R >= 0.65`)
-/// 2. Consecutive near-unison consistency (`<= 0.38 st`) preventing `.50` cliff flip-flopping
-/// 3. Narrow ±7-cent half-semitone knife-edge tie-break against confident diatonic scale (`I-03` safe).
+/// Second pass: estimate uniform tuning and resolve adjacent unisons.
+/// A key signature must never influence which side of a semitone is heard.
 fn resolve_midi_pitches(segments: &mut [Segment]) {
     if segments.is_empty() {
         return;
@@ -516,29 +473,7 @@ fn resolve_midi_pitches(segments: &mut [Segment]) {
         }
     }
 
-    let pitches: Vec<f32> = segments.iter().map(|s| s.pitch).collect();
-    let confident_scale = estimate_confident_scale(&pitches, &weights);
-
-    let round_pitch = |p: f32| -> u8 {
-        let lo = p.floor();
-        let frac = p - lo;
-        // Narrow ±7-cent knife-edge tie-break ONLY when genuinely 50/50 between floor and ceil
-        if (frac - 0.5).abs() <= 0.07 {
-            if let Some(scale) = confident_scale {
-                let lo_m = lo.clamp(0.0, 127.0) as u8;
-                let hi_m = (lo + 1.0).clamp(0.0, 127.0) as u8;
-                let lo_in = scale.contains(&(lo_m % 12));
-                let hi_in = scale.contains(&(hi_m % 12));
-                if lo_in && !hi_in {
-                    return lo_m;
-                }
-                if hi_in && !lo_in {
-                    return hi_m;
-                }
-            }
-        }
-        p.round().clamp(0.0, 127.0) as u8
-    };
+    let round_pitch = |p: f32| p.round().clamp(0.0, 127.0) as u8;
 
     // 2. Consecutive near-unison consistency
     let mut i = 0;
@@ -580,6 +515,7 @@ fn resolve_midi_pitches(segments: &mut [Segment]) {
 pub(super) fn segment(
     frames: &[Option<f32>],
     energy: &[f32],
+    flux: &[f32],
     preset: TranscriptionSensitivity,
 ) -> Vec<Segment> {
     let mut segments = Vec::new();
@@ -600,7 +536,7 @@ pub(super) fn segment(
         }
         let rms = &energy[start..i];
         let glitches = repair_octaves(&mut pitch, rms);
-        let spans = segment_voiced_run(&pitch, rms, preset);
+        let spans = segment_voiced_run(&pitch, &flux[start..i], rms, preset);
         for (a, b) in spans {
             if b.saturating_sub(a) < preset.min_note_frames().min(6) {
                 continue;

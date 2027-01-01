@@ -11,8 +11,10 @@
 
 pub mod arrange_ops;
 pub mod async_job;
+mod background;
 pub mod export;
 pub mod interactions;
+mod playback;
 pub mod state;
 pub mod workflow;
 

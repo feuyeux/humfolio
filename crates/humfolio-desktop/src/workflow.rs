@@ -4,27 +4,27 @@
 //! generation, single-bar chord swap, mixer control, version switching, and atomic exports.
 
 use std::path::Path;
-use std::sync::atomic::AtomicBool;
+
 use std::sync::Arc;
 
 use humfolio_core::arrange::{
     generate_arrangement_with_options, swap_bar_chord_with_alternative, ArrangeOptions,
     ArrangeParams,
 };
-use humfolio_core::quantize::{quantize_raw_notes, QuantizeOptions};
+use humfolio_core::quantize::QuantizeOptions;
 use humfolio_core::{
     default_instrumentation_for_style, Arrangement, DoubtReason, Draft, EditOp, ErrorCode,
-    HumfolioError, KeySignature, Melody, Meter, OriginKind, RawNote, Result, ScoreNote, Style,
-    TrackRole, SAMPLE_RATE,
+    HumfolioError, KeySignature, Melody, Meter, OriginKind, Result, ScoreNote, Style, TrackRole,
+    SAMPLE_RATE,
 };
-use humfolio_infer::{ModelConfig, WorkerRequest};
+
 use humfolio_media::{
-    build_waveform_summary, decode_file_to_48k, prepare_clip_selection, DecodedAudio, PreparedClip,
+    build_waveform_summary, decode_file_to_48k, prepare_clip_selection, DecodedAudio,
+    WaveformSummary,
 };
 use humfolio_project::ArrangeRequest;
 use uuid::Uuid;
 
-use crate::arrange_ops::arrangement_is_distinct;
 use crate::state::{AppController, StepPage};
 
 pub(crate) fn creation_time() -> u64 {
@@ -37,6 +37,7 @@ impl AppController {
     /// Commit a new source only after capture or decoding has succeeded.
     pub(crate) fn detach_project(&mut self) {
         self.stop_audio();
+        self.stems = Default::default();
         self.active_project_id = None;
         self.active_prepared_clip = None;
         self.session = Default::default();
@@ -96,12 +97,12 @@ impl AppController {
     }
 
     pub fn set_lead_timbre(&mut self, timbre: humfolio_core::LeadTimbre) -> Result<()> {
-        self.stop_audio();
         let p = self.current_snapshot()?.project;
         if p.active_arrangement_id.is_some() {
             self.service.set_lead_timbre(&p.project_id, timbre)?;
         }
         self.lead_timbre = timbre;
+        self.refresh_playback()?;
         Ok(())
     }
 
@@ -137,202 +138,134 @@ impl AppController {
     /// Load an external audio file for trimming preview (keeps previous workspace on error, `01 R02`).
     pub fn load_file_for_trim(&mut self, path: &Path) -> Result<f64> {
         let decoded = decode_file_to_48k(path, true)?;
+        let waveform =
+            build_waveform_summary(&decoded.interleaved, usize::from(decoded.channels), 120);
+        Ok(self.install_import(path, decoded, waveform))
+    }
+
+    pub(crate) fn install_import(
+        &mut self,
+        path: &Path,
+        decoded: DecodedAudio,
+        waveform: WaveformSummary,
+    ) -> f64 {
         self.detach_project();
         self.step = StepPage::Record;
         let dur = decoded.frame_count as f64 / SAMPLE_RATE as f64;
-        self.active_waveform = Some(build_waveform_summary(
-            &decoded.interleaved,
-            usize::from(decoded.channels),
-            120,
-        ));
+        self.active_waveform = Some(waveform);
         self.trim_start_sec = 0.0;
         self.trim_end_sec = dur.min(120.0);
-        self.active_decoded = Some(decoded);
+        self.active_decoded = Some(Arc::new(decoded));
         self.active_prepared_clip = None;
         self.active_source_path = Some(path.to_path_buf());
         self.waveform_source_label = path.file_name().and_then(|s| s.to_str()).map_or_else(
             || format!("audio ({dur:.1}s)"),
             |n| format!("{n} ({dur:.1}s)"),
         );
-        Ok(dur)
+        dur
     }
 
-    fn run_transcription(
-        &mut self,
-        prep: &PreparedClip,
-        source_path: Option<&Path>,
-        project_id: &str,
-        clip_id: &str,
-        start_frame: u64,
-        end_frame: u64,
-    ) -> Result<Vec<RawNote>> {
-        if let (Some(path), Some(client)) = (source_path, self.subprocess_worker.as_mut()) {
-            let req = WorkerRequest {
-                audio_path: path.to_path_buf(),
-                project_id: project_id.to_string(),
-                clip_id: clip_id.to_string(),
-                start_frame,
-                end_frame,
-            };
-            if let Ok(out) = client.transcribe_file(&req) {
-                return Ok(out.raw_notes);
-            }
-        }
-        let cancel = Arc::new(AtomicBool::new(false));
-        let inferred = self
-            .worker
-            .run_isolated(prep.clone(), ModelConfig::default(), cancel)?;
-        Ok(inferred.raw_notes)
-    }
-
-    /// Analyze currently loaded & trimmed clip (`active_decoded[trim_start..trim_end]`).
     pub fn analyze_loaded_selection(&mut self, title: Option<&str>) -> Result<String> {
-        let decoded = self.active_decoded.clone().ok_or_else(|| {
-            HumfolioError::new(
-                ErrorCode::ClipRange,
-                "load or record audio before analyzing",
-            )
-        })?;
-        let start_frame = (self.trim_start_sec.max(0.0) * SAMPLE_RATE as f64).round() as u64;
-        let end_frame = (self.trim_end_sec.max(0.0) * SAMPLE_RATE as f64)
-            .round()
-            .min(decoded.frame_count as f64) as u64;
-        let prj = self.service.create_project(&new_req(), title)?;
-        let pid = prj.project_id.clone();
-        let clip_id = format!("clip_{}", Uuid::new_v4().simple());
-        let prep = prepare_clip_selection(
-            &decoded,
-            &pid,
-            &clip_id,
-            start_frame,
-            end_frame,
-            if self.active_source_path.is_some() {
-                OriginKind::Imported
-            } else {
-                OriginKind::Recorded
-            },
-            1,
-        )?;
-        let clip_bytes = f32_slice_to_bytes(&prep.clip_pcm_48k);
-        let (_, rev2) = self.service.commit_clip(
-            &new_req(),
-            &pid,
-            prj.rev,
-            prep.source_clip.clone(),
-            &clip_bytes,
-        )?;
-        let opts = self.analysis_options();
-        let job = self.service.submit_analyze(
-            &new_req(),
-            &pid,
-            rev2,
-            &clip_id,
-            opts.override_bpm,
-            opts.override_meter,
-        )?;
-        self.service.mark_job_running(&job.job_id, 0.4)?;
-        let src_path = self.active_source_path.clone();
-        let raw_notes = self.run_transcription(
-            &prep,
-            src_path.as_deref(),
-            &pid,
-            &clip_id,
-            start_frame,
-            end_frame,
-        )?;
-        let draft_id = format!("dft_{}", Uuid::new_v4().simple());
-        let q = quantize_raw_notes(&pid, &draft_id, &clip_id, &raw_notes, &opts)?;
-        self.service.complete_analyze_job(&job.job_id, q.draft)?;
-        self.detach_project();
-        self.active_project_id = Some(pid.clone());
-        self.active_prepared_clip = Some(prep);
-        self.step = StepPage::Edit;
-        Ok(pid)
+        self.start_analyze_async(title)?;
+        self.wait_for_background()
     }
 
     /// Load the reproducible 8-bar built-in demo (`03 §1` / `§6`: 6th note `onset=2400, dur=480, pitch=68` flagged).
     pub fn load_builtin_demo(&mut self) -> Result<String> {
+        self.start_demo_async()?;
+        self.wait_for_background()
+    }
+
+    pub fn start_demo_async(&mut self) -> Result<()> {
+        self.require_idle()?;
         let title = self.catalog().demo_title;
         let prj = self.service.create_project(&new_req(), Some(title))?;
         let pid = prj.project_id.clone();
 
-        let total_frames = 20 * SAMPLE_RATE;
-        let mut pcm = vec![0.0f32; total_frames as usize];
-        let notes_spec = demo_notes();
-        for n in &notes_spec {
-            let hz = 440.0
-                * 2.0f64
-                    .powf((f64::from(if n.event_id == "n6" { 67 } else { n.pitch }) - 69.0) / 12.0);
-            let s_f = (n.onset_tick * SAMPLE_RATE * 60 / (480 * 96)) as usize;
-            let e_f = ((n.onset_tick + n.duration_tick) * SAMPLE_RATE * 60 / (480 * 96))
-                .min(total_frames) as usize;
-            for (k, slot) in pcm[s_f..e_f].iter_mut().enumerate() {
-                let t = k as f64 / SAMPLE_RATE as f64;
-                *slot = (0.32 * (std::f64::consts::TAU * hz * t).sin()) as f32;
+        let staging = self.service.clip_staging(&pid)?;
+        self.schedule(crate::async_job::JobTaskKind::Demo, None, move |control| {
+            let total_frames = 20 * SAMPLE_RATE;
+            let mut pcm = vec![0.0f32; total_frames as usize];
+            let notes_spec = demo_notes();
+            for n in &notes_spec {
+                let hz = 440.0
+                    * 2.0f64.powf(
+                        (f64::from(if n.event_id == "n6" { 67 } else { n.pitch }) - 69.0) / 12.0,
+                    );
+                let s_f = (n.onset_tick * SAMPLE_RATE * 60 / (480 * 96)) as usize;
+                let e_f = ((n.onset_tick + n.duration_tick) * SAMPLE_RATE * 60 / (480 * 96))
+                    .min(total_frames) as usize;
+                for (k, slot) in pcm[s_f..e_f].iter_mut().enumerate() {
+                    let t = k as f64 / SAMPLE_RATE as f64;
+                    *slot = (0.32 * (std::f64::consts::TAU * hz * t).sin()) as f32;
+                }
             }
-        }
-        let decoded = DecodedAudio {
-            sample_rate: SAMPLE_RATE,
-            channels: 1,
-            interleaved: pcm,
-            frame_count: total_frames,
-        };
-        self.active_waveform = Some(build_waveform_summary(&decoded.interleaved, 1, 120));
-        self.waveform_source_label = format!("{title} (20.0s)");
-        self.trim_start_sec = 0.0;
-        self.trim_end_sec = 20.0;
-        let prep = prepare_clip_selection(
-            &decoded,
-            &pid,
-            "clip_demo",
-            0,
-            total_frames,
-            OriginKind::Imported,
-            1,
-        )?;
-        self.active_decoded = Some(decoded);
-        self.active_source_path = None;
-        let clip_bytes = f32_slice_to_bytes(&prep.clip_pcm_48k);
-        let (_, rev2) = self.service.commit_clip(
-            &new_req(),
-            &pid,
-            prj.rev,
-            prep.source_clip.clone(),
-            &clip_bytes,
-        )?;
+            let decoded = DecodedAudio {
+                sample_rate: SAMPLE_RATE,
+                channels: 1,
+                interleaved: pcm,
+                frame_count: total_frames,
+            };
+            control.checkpoint(40)?;
+            let waveform = build_waveform_summary(&decoded.interleaved, 1, 120);
+            let prep = prepare_clip_selection(
+                &decoded,
+                &pid,
+                "clip_demo",
+                0,
+                total_frames,
+                OriginKind::Imported,
+                1,
+            )?;
+            let staged = staging.stage(
+                prep.source_clip.clone(),
+                &f32_slice_to_bytes(&prep.clip_pcm_48k),
+            )?;
+            control.checkpoint(90)?;
+            Ok(Box::new(move |app| {
+                let (_, rev2) =
+                    app.service
+                        .commit_staged_clip(&new_req(), &pid, prj.rev, staged)?;
+                let job = app.service.submit_analyze(
+                    &new_req(),
+                    &pid,
+                    rev2,
+                    "clip_demo",
+                    Some(96),
+                    Some(Meter::FourFour),
+                )?;
+                app.service.mark_job_running(&job.job_id, 0.5)?;
+                let draft = Draft {
+                    draft_id: "draft_demo".into(),
+                    project_id: pid.clone(),
+                    draft_rev: 1,
+                    base_melody_id: None,
+                    clip_id: "clip_demo".into(),
+                    meter: Meter::FourFour,
+                    bpm: 96,
+                    key_sig: KeySignature::C_MAJOR,
+                    pickup_ticks: 0,
+                    has_beat_grid: true,
+                    notes: notes_spec,
+                    manual_edit_ids: Vec::new(),
+                };
+                app.service.complete_analyze_job(&job.job_id, draft)?;
 
-        let job = self.service.submit_analyze(
-            &new_req(),
-            &pid,
-            rev2,
-            "clip_demo",
-            Some(96),
-            Some(Meter::FourFour),
-        )?;
-        self.service.mark_job_running(&job.job_id, 0.5)?;
-        let draft = Draft {
-            draft_id: "draft_demo".into(),
-            project_id: pid.clone(),
-            draft_rev: 1,
-            base_melody_id: None,
-            clip_id: "clip_demo".into(),
-            meter: Meter::FourFour,
-            bpm: 96,
-            key_sig: KeySignature::C_MAJOR,
-            pickup_ticks: 0,
-            has_beat_grid: true,
-            notes: notes_spec,
-            manual_edit_ids: Vec::new(),
-        };
-        self.service.complete_analyze_job(&job.job_id, draft)?;
-
-        self.detach_project();
-        self.active_project_id = Some(pid.clone());
-        self.active_prepared_clip = Some(prep);
-        self.selected_bpm = 96;
-        self.select_note("n6");
-        self.step = StepPage::Edit;
-        Ok(pid)
+                app.detach_project();
+                app.active_decoded = Some(Arc::new(decoded));
+                app.active_source_path = None;
+                app.active_waveform = Some(waveform);
+                app.waveform_source_label = format!("{title} (20.0s)");
+                app.trim_start_sec = 0.;
+                app.trim_end_sec = 20.;
+                app.active_project_id = Some(pid.clone());
+                app.active_prepared_clip = Some(Arc::new(prep));
+                app.selected_bpm = 96;
+                app.select_note("n6");
+                app.step = StepPage::Edit;
+                Ok(pid)
+            }))
+        })
     }
 
     /// Import an external audio file (WAV/MP3/M4A), slice `[start_sec, end_sec)`, transcribe & quantize (`A01`).
@@ -343,65 +276,11 @@ impl AppController {
         end_sec: f64,
         opts: &QuantizeOptions,
     ) -> Result<String> {
-        let decoded = decode_file_to_48k(path, true)?;
-        let start_frame = (start_sec.max(0.0) * SAMPLE_RATE as f64).round() as u64;
-        let end_frame = (end_sec.max(0.0) * SAMPLE_RATE as f64)
-            .round()
-            .min(decoded.frame_count as f64) as u64;
-
-        let title = path
-            .file_stem()
-            .and_then(|s| s.to_str())
-            .unwrap_or("Imported");
-        let prj = self.service.create_project(&new_req(), Some(title))?;
-        let pid = prj.project_id.clone();
-        let clip_id = format!("clip_{}", Uuid::new_v4().simple());
-        let prep = prepare_clip_selection(
-            &decoded,
-            &pid,
-            &clip_id,
-            start_frame,
-            end_frame,
-            OriginKind::Imported,
-            1,
-        )?;
-        self.active_waveform = Some(build_waveform_summary(
-            &decoded.interleaved,
-            usize::from(decoded.channels),
-            120,
-        ));
-        self.active_decoded = Some(decoded);
-        self.active_source_path = Some(path.to_path_buf());
-        let clip_bytes = f32_slice_to_bytes(&prep.clip_pcm_48k);
-        let (_, rev2) = self.service.commit_clip(
-            &new_req(),
-            &pid,
-            prj.rev,
-            prep.source_clip.clone(),
-            &clip_bytes,
-        )?;
-
-        let job = self.service.submit_analyze(
-            &new_req(),
-            &pid,
-            rev2,
-            &clip_id,
-            opts.override_bpm,
-            opts.override_meter,
-        )?;
-        self.service.mark_job_running(&job.job_id, 0.3)?;
-
-        let raw_notes =
-            self.run_transcription(&prep, Some(path), &pid, &clip_id, start_frame, end_frame)?;
-        let draft_id = format!("dft_{}", Uuid::new_v4().simple());
-        let q = quantize_raw_notes(&pid, &draft_id, &clip_id, &raw_notes, opts)?;
-        self.service.complete_analyze_job(&job.job_id, q.draft)?;
-
-        self.detach_project();
-        self.active_project_id = Some(pid.clone());
-        self.active_prepared_clip = Some(prep);
-        self.step = StepPage::Edit;
-        Ok(pid)
+        self.load_file_for_trim(path)?;
+        self.trim_start_sec = start_sec;
+        self.trim_end_sec = end_sec;
+        self.analyze_selection(path.file_stem().and_then(|s| s.to_str()), opts.clone())?;
+        self.wait_for_background()
     }
 
     pub fn apply_edit(&mut self, op: EditOp) -> Result<u64> {
@@ -602,168 +481,37 @@ impl AppController {
         Ok(arr)
     }
 
-    /// Re-generate the active arrangement with guaranteed audible/visual variation on unpinned bars,
-    /// keeping custom instrumentation, harmony flavor, density, and pinned bars intact.
     pub fn regenerate_arrangement(&mut self, seed: u64) -> Result<Arrangement> {
-        let snap = self.current_snapshot()?;
-        let pid = snap.project.project_id.clone();
-        let mel_id =
-            snap.project.active_melody_id.clone().ok_or_else(|| {
-                HumfolioError::new(ErrorCode::InvalidTransition, "no locked melody")
-            })?;
-        let mel = snap
-            .melodies
-            .iter()
-            .find(|m| m.melody_id() == mel_id)
-            .cloned()
-            .ok_or_else(|| HumfolioError::new(ErrorCode::InvalidTransition, "melody missing"))?;
-        let parent = snap
-            .project
-            .active_arrangement_id
-            .as_deref()
-            .and_then(|aid| snap.arrangements.iter().find(|a| a.arrangement_id == aid))
-            .cloned();
-        let target_bars = if !self.pinned_bars.is_empty()
-            && parent
-                .as_ref()
-                .is_some_and(|p| p.style == self.active_style)
-        {
-            let total = parent.as_ref().map_or(0usize, |p| p.chords.len());
-            let unpinned: Vec<u32> = (1..=total as u32)
-                .filter(|b| !self.pinned_bars.contains(b))
-                .collect();
-            if unpinned.is_empty() && total > 0 {
-                return Err(HumfolioError::new(
-                    ErrorCode::InvalidTransition,
-                    "All bars are pinned; unpin at least one bar to generate a new variation",
-                ));
-            }
-            unpinned
-        } else {
-            vec![]
-        };
-        let use_parent = if target_bars.is_empty() {
-            None
-        } else {
-            parent.as_ref()
-        };
-
-        // Pick a deterministic seed that produces a genuinely distinct variation from `parent`
-        let mut chosen_seed = seed;
-        if let Some(ref prev_arr) = parent {
-            let opts = ArrangeOptions {
-                density: self.arrange_density,
-                harmony_flavor: self.harmony_flavor,
-                instrumentation: self.custom_instrumentation.clone(),
-            };
-            for attempt in 0..8u64 {
-                let candidate_seed = seed.wrapping_add(attempt.wrapping_mul(0x9e37_79b9_7f4a_7c15));
-                if let Ok(probe) = generate_arrangement_with_options(
-                    &mel,
-                    &ArrangeParams {
-                        arrangement_id: "probe".into(),
-                        style: self.active_style,
-                        seed: candidate_seed,
-                        fixed_bars: self.pinned_bars.clone(),
-                        target_bars: target_bars.clone(),
-                        parent: use_parent,
-                        created_at: 1,
-                    },
-                    &opts,
-                ) {
-                    if arrangement_is_distinct(prev_arr, &probe) {
-                        chosen_seed = candidate_seed;
-                        break;
-                    }
-                }
-            }
-        }
-
-        let arr = self.run_arrange_for_locked(
-            &pid,
-            snap.project.rev,
-            &mel,
-            self.active_style,
-            chosen_seed,
-            self.pinned_bars.clone(),
-            target_bars,
-            use_parent,
-        )?;
-        self.variation_counter = self.variation_counter.saturating_add(1);
-        Ok(arr)
+        self.generate_variant(seed, None)
     }
 
-    /// Re-arrange only `target_bar` while preserving `pinned_bars` and all exterior bars (`01 R08 / T-S01`).
-    pub fn rearrange_single_bar(&mut self, target_bar: u32, seed: u64) -> Result<Arrangement> {
-        if self.pinned_bars.contains(&target_bar) {
-            return Err(HumfolioError::new(
-                ErrorCode::InvalidTransition,
-                "unpin the bar before rearranging",
-            ));
-        }
-        self.stop_audio();
-        let snap = self.current_snapshot()?;
-        let pid = snap.project.project_id.clone();
-        let mel_id =
-            snap.project.active_melody_id.clone().ok_or_else(|| {
-                HumfolioError::new(ErrorCode::InvalidTransition, "no locked melody")
-            })?;
-        let mel = snap
-            .melodies
-            .iter()
-            .find(|m| m.melody_id() == mel_id)
-            .cloned()
-            .ok_or_else(|| HumfolioError::new(ErrorCode::InvalidTransition, "melody missing"))?;
-        let parent = snap
-            .project
-            .active_arrangement_id
-            .as_deref()
-            .and_then(|aid| snap.arrangements.iter().find(|a| a.arrangement_id == aid))
-            .cloned();
-        let mut chosen_seed = seed;
-        if let Some(ref prev_arr) = parent {
-            let opts = ArrangeOptions {
-                density: self.arrange_density,
-                harmony_flavor: self.harmony_flavor,
-                instrumentation: self.custom_instrumentation.clone(),
-            };
-            for attempt in 0..8u64 {
-                let candidate_seed = seed.wrapping_add(attempt.wrapping_mul(0x9e37_79b9_7f4a_7c15));
-                if let Ok(probe) = generate_arrangement_with_options(
-                    &mel,
-                    &ArrangeParams {
-                        arrangement_id: "probe".into(),
-                        style: self.active_style,
-                        seed: candidate_seed,
-                        fixed_bars: self.pinned_bars.clone(),
-                        target_bars: vec![target_bar],
-                        parent: Some(prev_arr),
-                        created_at: 1,
-                    },
-                    &opts,
-                ) {
-                    if arrangement_is_distinct(prev_arr, &probe) {
-                        chosen_seed = candidate_seed;
-                        break;
-                    }
-                }
-            }
-        }
-        self.run_arrange_for_locked(
-            &pid,
-            snap.project.rev,
-            &mel,
+    pub fn rearrange_single_bar(&mut self, bar: u32, seed: u64) -> Result<Arrangement> {
+        self.generate_variant(seed, Some(bar))
+    }
+
+    fn generate_variant(&mut self, seed: u64, bar: Option<u32>) -> Result<Arrangement> {
+        self.start_arrange_async(
             self.active_style,
-            chosen_seed,
-            self.pinned_bars.clone(),
-            vec![target_bar],
-            parent.as_ref(),
-        )
+            seed,
+            bar,
+            self.arrange_density,
+            self.harmony_flavor,
+        )?;
+        let id = self.wait_for_background()?;
+        self.current_snapshot()?
+            .arrangements
+            .into_iter()
+            .find(|a| a.arrangement_id == id)
+            .ok_or_else(|| {
+                HumfolioError::new(
+                    ErrorCode::InvalidTransition,
+                    "missing completed arrangement",
+                )
+            })
     }
 
     /// Swap `bar_no`'s chord with its precomputed `alternative` while freezing all exterior bars (`01 R08 / I-01`).
     pub fn swap_bar_chord(&mut self, bar_no: u32) -> Result<Arrangement> {
-        self.stop_audio();
         if self.pinned_bars.contains(&bar_no) {
             return Err(HumfolioError::new(
                 ErrorCode::InvalidTransition,
@@ -795,6 +543,7 @@ impl AppController {
         let (committed, _) = self
             .service
             .commit_arrangement_variant(&pid, swapped, mel.notes())?;
+        self.refresh_playback()?;
         Ok(committed)
     }
 
@@ -810,7 +559,6 @@ impl AppController {
 
     /// Toggle mute on a backing track inside the active arrangement (`I-01 / I-05`).
     pub fn toggle_backing_track_mute(&mut self, role: TrackRole) -> Result<Arrangement> {
-        self.stop_audio();
         let snap = self.current_snapshot()?;
         let arr_id = snap
             .project
@@ -822,6 +570,7 @@ impl AppController {
         let (arr, _) =
             self.service
                 .toggle_arrangement_track_mute(&snap.project.project_id, arr_id, role)?;
+        self.refresh_playback()?;
         Ok(arr)
     }
 
@@ -831,7 +580,6 @@ impl AppController {
         role: TrackRole,
         delta_db: f32,
     ) -> Result<Arrangement> {
-        self.stop_audio();
         let snap = self.current_snapshot()?;
         let arr_id = snap
             .project
@@ -852,6 +600,7 @@ impl AppController {
             role,
             cur_gain + delta_db,
         )?;
+        self.refresh_playback()?;
         Ok(arr)
     }
 

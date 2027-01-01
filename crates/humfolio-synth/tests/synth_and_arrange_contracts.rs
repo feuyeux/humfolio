@@ -565,3 +565,245 @@ fn all_backing_roles_timbres_and_lead_voices_render_cleanly() {
         }
     }
 }
+
+#[test]
+fn stem_cache_reuses_only_compatible_pcm_and_revalidates_bus() {
+    use humfolio_core::LeadTimbre;
+    use humfolio_synth::StemCache;
+    use std::sync::{atomic::AtomicBool, Arc};
+    let mel = sample_8bar_melody();
+    let mut arr = generate_arrangement(
+        &mel,
+        &ArrangeParams {
+            arrangement_id: "cached".into(),
+            style: Style::LightPop,
+            seed: 17,
+            fixed_bars: vec![],
+            target_bars: vec![],
+            parent: None,
+            created_at: 0,
+        },
+    )
+    .unwrap();
+    arr.tracks.truncate(1);
+    let cache = StemCache::default();
+    let render = |c: &StemCache, a: &humfolio_core::Arrangement, bpm| {
+        c.render_mix(
+            &mel,
+            a,
+            PlaybackMode::SteadyTempo,
+            MixBusMode::PureBacking,
+            None,
+            None,
+            1,
+            None,
+            bpm,
+            LeadTimbre::Piano,
+        )
+    };
+    let first = render(&cache, &arr, None).unwrap().render_interleaved();
+    arr.tracks[0].gain_db -= 6.;
+    let adjusted = render(&cache, &arr, None).unwrap().render_interleaved();
+    assert_ne!(first, adjusted);
+    assert_eq!(cache.hit_count(), 1);
+    let exported = cache
+        .render_offline(
+            &mel,
+            &arr,
+            PlaybackMode::SteadyTempo,
+            MixBusMode::PureBacking,
+            None,
+            None,
+            1,
+            None,
+            None,
+            LeadTimbre::Piano,
+        )
+        .unwrap();
+    assert_eq!(adjusted, exported.stereo_interleaved);
+    assert_eq!(cache.hit_count(), 2);
+    arr.tracks[0].events[0].pitch += 1;
+    assert_ne!(
+        render(&cache, &arr, None).unwrap().render_interleaved(),
+        adjusted
+    );
+    assert_ne!(
+        render(&cache, &arr, Some(114)).unwrap().frames(),
+        adjusted.len() / 2
+    );
+    assert_eq!(cache.hit_count(), 2);
+    arr.tracks[0].muted = true;
+    assert_eq!(
+        render(&cache, &arr, None).unwrap_err().code,
+        ErrorCode::AudioAllMuted
+    );
+    arr.tracks[0].muted = false;
+    let cancelled = cache.with_cancel_token(Arc::new(AtomicBool::new(true)));
+    assert_eq!(
+        render(&cancelled, &arr, None).unwrap_err().code,
+        ErrorCode::InvalidTransition
+    );
+    cache.clear();
+    render(&cache, &arr, None).unwrap();
+    assert_eq!(cache.hit_count(), 0);
+}
+
+#[test]
+fn all_eight_styles_render_distinct_with_expected_bands_and_density_ordering() {
+    use humfolio_core::arrange::{generate_arrangement_with_options, ArrangeOptions};
+    use humfolio_core::{default_instrumentation_for_style, ArrangeDensity, HarmonyFlavor};
+
+    let mel = sample_8bar_melody();
+    let total_events =
+        |a: &humfolio_core::Arrangement| -> usize { a.tracks.iter().map(|t| t.events.len()).sum() };
+
+    let mut signatures = Vec::new();
+    for st in Style::ALL {
+        let expected_roles: Vec<TrackRole> = default_instrumentation_for_style(st)
+            .into_iter()
+            .map(|s| s.role)
+            .collect();
+        let make = |density, seed| {
+            generate_arrangement_with_options(
+                &mel,
+                &ArrangeParams {
+                    arrangement_id: format!("st_{st:?}_{density:?}"),
+                    style: st,
+                    seed,
+                    fixed_bars: vec![],
+                    target_bars: vec![],
+                    parent: None,
+                    created_at: 100,
+                },
+                &ArrangeOptions {
+                    density,
+                    harmony_flavor: HarmonyFlavor::JazzRich,
+                    instrumentation: None,
+                },
+            )
+            .unwrap()
+        };
+
+        let sparse = make(ArrangeDensity::Sparse, 21);
+        let balanced = make(ArrangeDensity::Balanced, 21);
+        let full = make(ArrangeDensity::Full, 21);
+
+        let got_roles: Vec<TrackRole> = balanced.tracks.iter().map(|t| t.role).collect();
+        assert_eq!(got_roles, expected_roles, "unexpected band for {st:?}");
+        assert!(
+            total_events(&sparse) < total_events(&full),
+            "{st:?}: expected sparse ({}) < full ({})",
+            total_events(&sparse),
+            total_events(&full)
+        );
+
+        let audio = render_arrangement_offline(
+            &mel,
+            &full,
+            PlaybackMode::SteadyTempo,
+            MixBusMode::PureBacking,
+            None,
+            None,
+            1,
+            None,
+            None,
+        )
+        .unwrap();
+        assert!(
+            audio.peak_abs > 0.01 && audio.peak_abs <= 0.99,
+            "{st:?}: unexpected peak {}",
+            audio.peak_abs
+        );
+        assert!(audio.stereo_interleaved.iter().all(|s| s.is_finite()));
+
+        if st == Style::JazzLounge {
+            let bass = balanced
+                .tracks
+                .iter()
+                .find(|t| t.role == TrackRole::Bass)
+                .unwrap();
+            let unique_pitches: std::collections::BTreeSet<u8> = bass
+                .events
+                .iter()
+                .filter(|e| e.bar_index <= 4)
+                .map(|e| e.pitch)
+                .collect();
+            assert!(
+                unique_pitches.len() >= 3,
+                "JazzLounge bass should walk >= 3 distinct pitches, got {unique_pitches:?}"
+            );
+        }
+        if st == Style::CityPop {
+            let drums = full
+                .tracks
+                .iter()
+                .find(|t| t.role == TrackRole::Drums)
+                .unwrap();
+            assert!(
+                drums
+                    .events
+                    .iter()
+                    .any(|e| matches!(e.pitch, 45 | 49 | 50 | 54)),
+                "CityPop drums should include expanded kit pieces"
+            );
+            // Verify T-S01 local freeze determinism on CityPop
+            let local = ArrangeParams {
+                arrangement_id: "city_local".into(),
+                style: Style::CityPop,
+                seed: 99,
+                fixed_bars: vec![3],
+                target_bars: vec![4],
+                parent: Some(&full),
+                created_at: 200,
+            };
+            let r1 = generate_arrangement(&mel, &local).unwrap();
+            let r2 = generate_arrangement(&mel, &local).unwrap();
+            assert_eq!(r1, r2);
+            for (tn, to) in r1.tracks.iter().zip(full.tracks.iter()) {
+                let ext_n: Vec<_> = tn.events.iter().filter(|e| e.bar_index != 4).collect();
+                let ext_o: Vec<_> = to.events.iter().filter(|e| e.bar_index != 4).collect();
+                assert_eq!(ext_n, ext_o, "CityPop local freeze mutated exterior bar");
+            }
+        }
+        if st == Style::Cinematic {
+            let harp = balanced
+                .tracks
+                .iter()
+                .find(|t| t.role == TrackRole::Pluck)
+                .unwrap();
+            let bar1_count = harp.events.iter().filter(|e| e.bar_index == 1).count();
+            assert!(
+                bar1_count >= 6,
+                "Cinematic harp should sweep >= 6 notes on phrase start, got {bar1_count}"
+            );
+        }
+
+        type TrackSig = (TrackRole, usize, Vec<(u32, u8, u64)>);
+        let sig: Vec<TrackSig> = balanced
+            .tracks
+            .iter()
+            .map(|t| {
+                (
+                    t.role,
+                    t.events.len(),
+                    t.events
+                        .iter()
+                        .take(8)
+                        .map(|e| (e.bar_index, e.pitch, e.onset_tick))
+                        .collect(),
+                )
+            })
+            .collect();
+        signatures.push((st, sig));
+    }
+
+    for i in 0..signatures.len() {
+        for j in (i + 1)..signatures.len() {
+            assert_ne!(
+                signatures[i].1, signatures[j].1,
+                "{:?} and {:?} generated identical signatures",
+                signatures[i].0, signatures[j].0
+            );
+        }
+    }
+}

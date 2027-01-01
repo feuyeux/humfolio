@@ -6,6 +6,7 @@ license.workspace = true
 
 [dependencies]
 humfolio-core.workspace = true
+humfolio-media.workspace = true
 cpal.workspace = true
 ringbuf.workspace = true
 serde.workspace = true

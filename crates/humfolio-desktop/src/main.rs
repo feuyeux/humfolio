@@ -10,6 +10,7 @@ mod arrange_labels;
 mod arrange_view;
 mod arrange_viz;
 mod brand;
+mod cursor;
 mod modals;
 mod record_view;
 mod styles;
@@ -31,11 +32,19 @@ use styles::APP_CSS;
 use views::{go, icon, render_edit_step, render_export_step, UiSnapshot};
 
 fn main() {
+    if std::env::args_os()
+        .nth(1)
+        .is_some_and(|arg| arg == "--humfolio-infer-worker")
+    {
+        let code = humfolio_infer::worker_ipc::run_worker();
+        std::process::exit(i32::from(code != std::process::ExitCode::SUCCESS));
+    }
     let mut cfg = Config::new()
         .with_window(
             WindowBuilder::new()
                 .with_title(BRAND_NAME)
-                .with_inner_size(dioxus::desktop::tao::dpi::LogicalSize::new(1080., 760.))
+                .with_inner_size(dioxus::desktop::tao::dpi::LogicalSize::new(1360., 840.))
+                .with_min_inner_size(dioxus::desktop::tao::dpi::LogicalSize::new(960., 680.))
                 .with_resizable(true),
         )
         .with_navigation_handler(is_allowed_local_webview_url);
@@ -80,6 +89,9 @@ fn App() -> Element {
         if matches!(event, Event::LoopDestroyed)
             || matches!(event, Event::WindowEvent { window_id: id, event: WindowEvent::CloseRequested, .. } if *id == window_id)
         {
+            if let Err(err) = ctrl.write().cancel_async_job() {
+                eprintln!("Cancel at shutdown: {err}");
+            }
             if let Err(err) = ctrl.write().service_mut().close_temp_session() {
                 eprintln!("Temporary session cleanup failed: {err}");
             }
@@ -93,41 +105,102 @@ fn App() -> Element {
     let mut pending_score = use_signal(|| None::<ScoreSettings>);
     let mut show_tap_beat = use_signal(|| false);
     let show_staff_in_arrange = use_signal(|| false);
-    let show_all_doubts = use_signal(|| false);
-    let show_note_list = use_signal(|| false);
     let mut save_title_input = use_signal(|| "我的哼唱".to_string());
 
-    // Live UI ticker (~12.5 Hz) strictly while recording, playing, or running a background job,
-    // plus one trailing tick when returning to idle so buttons/playhead reset cleanly.
-    use_future(move || async move {
-        let mut was_active = false;
-        loop {
-            tokio::time::sleep(std::time::Duration::from_millis(80)).await;
-            let (active, has_job) = {
-                let c = ctrl.read();
-                (
-                    c.is_recording() || c.is_playing_audio() || c.has_active_job(),
-                    c.has_active_job(),
-                )
-            };
-            if ctrl.read().recording_elapsed_sec() >= 120.0 {
-                let locale = ctrl.read().active_locale();
-                views::report(status_msg, ctrl.write().stop_recording(), locale);
-            }
-            if was_active && !active {
-                ctrl.write().stop_audio();
-            }
-            if has_job {
-                let done = ctrl.write().poll_async_job();
-                if let Some(res) = done {
-                    let locale = ctrl.read().active_locale();
-                    views::report(status_msg, res, locale);
+    let mut frame = use_signal(|| (0.0, None::<u64>));
+    use_context_provider(|| cursor::FrameClock(frame));
+    let layers =
+        use_hook(|| std::rc::Rc::new(std::cell::RefCell::new(cursor::StaticLayers::default())));
+    let viewport = use_hook(|| std::rc::Rc::new(std::cell::Cell::new((0_u64, 1_u64, 0_u64))));
+    let pages = viewport.clone();
+    // Only the cursor and elapsed-time components observe the high-frequency
+    // signal. The score changes page once per eight bars.
+    use_future(move || {
+        let pages = std::rc::Rc::clone(&pages);
+        async move {
+            let mut was_playing = false;
+            let mut last_progress = None;
+            let mut n = 0u8;
+            loop {
+                let active = {
+                    let c = ctrl.peek();
+                    c.has_active_job() || c.is_recording() || c.is_playing_audio()
+                };
+                tokio::time::sleep(std::time::Duration::from_millis(if active {
+                    15
+                } else {
+                    35
+                }))
+                .await;
+                n = n.wrapping_add(1);
+                let (playing, recording, lost, finish_recording, job, done, locale) = {
+                    let c = ctrl.peek();
+                    (
+                        c.is_playing_audio(),
+                        c.is_recording(),
+                        c.playback_device_lost(),
+                        c.recording_elapsed_sec() >= 120. || c.recording_stream_lost(),
+                        c.active_job_view(),
+                        c.job_finished(),
+                        c.active_locale(),
+                    )
+                };
+                if lost {
+                    let err = humfolio_core::HumfolioError::new(
+                        humfolio_core::ErrorCode::DeviceLost,
+                        "Output device disconnected",
+                    );
+                    ctrl.write().stop_audio();
+                    ctrl.write().record_error(&err);
+                    views::report::<()>(status_msg, Err(err), locale);
+                } else if was_playing && !playing {
+                    ctrl.write().stop_audio();
                 }
+                if recording && finish_recording {
+                    views::report(status_msg, ctrl.write().stop_recording_async(), locale);
+                }
+                if playing {
+                    let c = ctrl.peek();
+                    let tick = c.playhead_tick();
+                    frame.set((c.playhead_sec(), tick));
+                    let (a, b, end) = pages.get();
+                    if c.step == StepPage::Edit
+                        && tick.is_some_and(|t| t < end && (t < a || t >= b))
+                    {
+                        live_tick += 1;
+                    }
+                } else if was_playing {
+                    frame.set((0., None));
+                }
+                if (recording || (playing && ctrl.peek().step == StepPage::Record))
+                    && n.is_multiple_of(5)
+                {
+                    live_tick += 1;
+                }
+                if done {
+                    let outcome = ctrl.write().poll_async_job();
+                    if let Some(out) = outcome {
+                        match out {
+                            Ok(path)
+                                if job.as_ref().is_some_and(|j| {
+                                    j.kind == humfolio_desktop::async_job::JobTaskKind::Export
+                                }) =>
+                            {
+                                status_msg.set(if locale == Locale::Zh {
+                                    format!("已导出到 {path}")
+                                } else {
+                                    format!("Saved to {path}")
+                                });
+                            }
+                            result => views::report(status_msg, result, locale),
+                        }
+                    }
+                } else if job != last_progress {
+                    live_tick += 1;
+                }
+                last_progress = job;
+                was_playing = playing;
             }
-            if active || was_active {
-                live_tick += 1;
-            }
-            was_active = active;
         }
     });
     let _tick = *live_tick.read();
@@ -135,6 +208,11 @@ fn App() -> Element {
     let (active_locale, step, title, has_draft, ui) = {
         let c = ctrl.read();
         let snap = c.current_snapshot().ok();
+        let mut cache = layers.borrow_mut();
+        let revision = snap
+            .as_ref()
+            .map(|s| format!("{}-{}", s.project.project_id, s.project.rev))
+            .unwrap_or_default();
         let title = snap.as_ref().map(|s| s.project.title.clone());
         let has_draft = snap
             .as_ref()
@@ -219,17 +297,28 @@ fn App() -> Element {
                 .as_deref()
                 .and_then(|mid| s.melodies.iter().find(|m| m.melody_id() == mid))
         });
+        let timeline_ticks = active_mel
+            .zip(active_arr)
+            .map_or(1, |(mel, arr)| arrange_viz::timeline_ticks(mel, arr));
         let arrange_timeline_svg = match (active_mel, active_arr) {
             (Some(mel), Some(arr))
                 if c.step == StepPage::Arrange && !*show_staff_in_arrange.read() =>
             {
-                render_arrangement_timeline_svg(
-                    mel,
-                    arr,
-                    c.playhead_tick(),
-                    c.selected_bar,
-                    &c.pinned_bars,
-                    active_loc,
+                cache.timeline.get(
+                    format!(
+                        "{revision}-{:?}-{:?}-{:?}",
+                        c.selected_bar, c.pinned_bars, active_loc
+                    ),
+                    || {
+                        render_arrangement_timeline_svg(
+                            mel,
+                            arr,
+                            None,
+                            c.selected_bar,
+                            &c.pinned_bars,
+                            active_loc,
+                        )
+                    },
                 )
             }
             _ => String::new(),
@@ -239,8 +328,10 @@ fn App() -> Element {
                 if c.step == StepPage::Arrange && *show_staff_in_arrange.read() =>
             {
                 let chord_slice = active_arr.map(|a| a.chords.as_slice());
-                humfolio_score::render_staff_svg(mel, chord_slice, &s.project.title, 4)
-                    .unwrap_or_default()
+                cache.staff.get(revision.clone(), || {
+                    humfolio_score::render_staff_svg(mel, chord_slice, &s.project.title, 4)
+                        .unwrap_or_default()
+                })
             }
             _ => String::new(),
         };
@@ -260,14 +351,33 @@ fn App() -> Element {
             c.session.selected_event_id.as_deref(),
             meter,
         );
+        viewport.set((
+            score_range.0,
+            score_range.1,
+            draft_notes
+                .last()
+                .and_then(|note| note.end_tick())
+                .unwrap_or(0),
+        ));
         let ui = UiSnapshot {
+            timeline_ticks,
             score_range,
             audition_source: c.audition_source,
             cat: c.catalog(),
             prefs_view: c.prefs().view,
             show_names: c.prefs().show_note_names,
             svg_markup: if c.step == StepPage::Edit {
-                c.render_current_score_svg(score_range)
+                cache.score.get(
+                    format!(
+                        "{revision}-{:?}-{:?}-{:?}-{:?}-{:?}",
+                        score_range,
+                        c.prefs().view,
+                        c.prefs().show_note_names,
+                        c.session.selected_event_id,
+                        c.multi_selected_ids
+                    ),
+                    || c.render_current_score_svg(score_range),
+                )
             } else {
                 String::new()
             },
@@ -318,7 +428,11 @@ fn App() -> Element {
             selected_instrumentation: c.effective_instrumentation(),
             variation_counter: c.variation_counter,
             chord_palette: if c.step == StepPage::Arrange {
-                c.chord_palette_for_active()
+                cache
+                    .palette
+                    .get(format!("{revision}-{:?}", c.harmony_flavor), || {
+                        c.chord_palette_for_active()
+                    })
             } else {
                 Vec::new()
             },
@@ -343,7 +457,10 @@ fn App() -> Element {
         (c.active_locale(), c.step, title, has_draft, ui)
     };
     let zh = active_locale == Locale::Zh;
-    let busy = ui.is_recording || ui.active_job.is_some();
+    let busy = ui.is_recording
+        || ui.active_job.as_ref().is_some_and(|job| {
+            job.kind != humfolio_desktop::async_job::JobTaskKind::PreRenderCache
+        });
     let has_song = ui.active_arrangement_id.is_some();
     let stages = [
         (
@@ -455,7 +572,7 @@ fn App() -> Element {
                     {render_record_step(ctrl, status_msg, &ui)}
                 }
                 if step == StepPage::Edit {
-                    {render_edit_step(ctrl, status_msg, pending_score, show_all_doubts, show_note_list, &ui)}
+                    {render_edit_step(ctrl, status_msg, pending_score, &ui)}
                 }
                 if step == StepPage::Arrange {
                     {render_arrange_step(ctrl, status_msg, show_tap_beat, show_staff_in_arrange, &ui)}

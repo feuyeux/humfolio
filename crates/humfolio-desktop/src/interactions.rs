@@ -6,15 +6,14 @@ use humfolio_core::quantize::{
     covers_follow_vocal, fit_tapped_anchors, fit_vocal_anchors, QuantizeOptions,
 };
 use humfolio_core::{
-    BeatMap, EditOp, ErrorCode, HumfolioError, JobState, Melody, Meter, OriginKind, PlaybackMode,
-    Result, ScoreNote, SAMPLE_RATE, TICKS_PER_QUARTER,
+    BeatMap, EditOp, ErrorCode, HumfolioError, Meter, PlaybackMode, Result, ScoreNote, SAMPLE_RATE,
+    TICKS_PER_QUARTER,
 };
-use humfolio_media::prepare_clip_selection;
+
 use uuid::Uuid;
 
-use crate::async_job::{spawn_analyze_job, ActiveAsyncJob, AnalyzeJobRequest, JobStatusView};
-use crate::state::{AppController, StepPage};
-use crate::workflow::{f32_slice_to_bytes, new_req};
+use crate::state::AppController;
+use crate::workflow::new_req;
 
 impl AppController {
     /// Live playhead position in score ticks (derived from `AudioPlayer::current_frame_48k()`).
@@ -22,35 +21,8 @@ impl AppController {
         if !self.is_playing_audio() {
             return None;
         }
-        let sec = self.playhead_sec();
-        let bpm = self
-            .current_snapshot()
-            .ok()
-            .and_then(|s| {
-                s.project
-                    .active_melody_id
-                    .as_deref()
-                    .and_then(|mid| s.melodies.iter().find(|m| m.melody_id() == mid))
-                    .map(Melody::bpm)
-                    .or_else(|| {
-                        s.project
-                            .active_draft_id
-                            .as_deref()
-                            .and_then(|did| s.drafts.iter().find(|d| d.draft_id == did))
-                            .map(|d| d.bpm)
-                    })
-            })
-            .unwrap_or(self.selected_bpm)
-            .max(50);
-        Some((sec * f64::from(bpm) * (TICKS_PER_QUARTER as f64) / 60.0).round() as u64)
-    }
-
-    pub fn has_active_job(&self) -> bool {
-        self.active_job.is_some()
-    }
-
-    pub fn active_job_view(&self) -> Option<JobStatusView> {
-        self.active_job.as_ref().map(ActiveAsyncJob::snapshot)
+        let frame = self.player.as_ref()?.current_frame_48k();
+        self.playback_position.tick(frame)
     }
 
     pub(crate) fn count_in_meter(&self) -> Meter {
@@ -75,124 +47,6 @@ impl AppController {
             allow_sixteenth_grid: true,
             ..Default::default()
         }
-    }
-
-    /// Start non-blocking background transcription of the trimmed clip selection (`JobDialog`).
-    pub fn start_analyze_async(&mut self, title: Option<&str>) -> Result<()> {
-        if self.active_job.is_some() {
-            return Err(HumfolioError::new(
-                ErrorCode::InvalidTransition,
-                "another analysis job is already running",
-            ));
-        }
-        let decoded = self.active_decoded.as_ref().ok_or_else(|| {
-            HumfolioError::new(
-                ErrorCode::ClipRange,
-                "load or record audio before analyzing",
-            )
-        })?;
-        let start_frame = (self.trim_start_sec.max(0.0) * SAMPLE_RATE as f64).round() as u64;
-        let end_frame = (self.trim_end_sec.max(0.0) * SAMPLE_RATE as f64)
-            .round()
-            .min(decoded.frame_count as f64) as u64;
-        let prj = self.service.create_project(&new_req(), title)?;
-        let pid = prj.project_id;
-        let clip_id = format!("clip_{}", Uuid::new_v4().simple());
-        let prep = prepare_clip_selection(
-            decoded,
-            &pid,
-            &clip_id,
-            start_frame,
-            end_frame,
-            if self.active_source_path.is_some() {
-                OriginKind::Imported
-            } else {
-                OriginKind::Recorded
-            },
-            1,
-        )?;
-        let clip_bytes = f32_slice_to_bytes(&prep.clip_pcm_48k);
-        let (_, rev2) = self.service.commit_clip(
-            &new_req(),
-            &pid,
-            prj.rev,
-            prep.source_clip.clone(),
-            &clip_bytes,
-        )?;
-        let options = self.analysis_options();
-        let job = self.service.submit_analyze(
-            &new_req(),
-            &pid,
-            rev2,
-            &clip_id,
-            options.override_bpm,
-            options.override_meter,
-        )?;
-        self.service.mark_job_running(&job.job_id, 0.15)?;
-        let draft_id = format!("dft_{}", Uuid::new_v4().simple());
-        let label = format!("Analyzing ({:.1}s)…", prep.source_clip.duration_sec());
-        self.active_job = Some(spawn_analyze_job(AnalyzeJobRequest {
-            label,
-            project_id: pid,
-            job_id: job.job_id,
-            clip_id,
-            draft_id,
-            prep,
-            options,
-            sensitivity: self.transcription_sensitivity,
-        }));
-        Ok(())
-    }
-
-    /// Poll an in-flight background job; commits completed draft atomically when finished.
-    pub fn poll_async_job(&mut self) -> Option<Result<String>> {
-        let result = self.active_job.as_ref()?.try_poll()?;
-        let job = self.active_job.take()?;
-        let completed = result.and_then(|payload| {
-            let event = self
-                .service
-                .complete_analyze_job(&job.job_id, payload.draft)?;
-            if event.state != JobState::Succeeded {
-                return Err(HumfolioError::new(
-                    event.error_code.unwrap_or(ErrorCode::InvalidTransition),
-                    "Analysis was cancelled or superseded",
-                ));
-            }
-            Ok((event.project_id, payload.prep))
-        });
-        match completed {
-            Ok((project_id, prep)) => {
-                self.detach_project();
-                self.active_project_id = Some(project_id.clone());
-                self.active_prepared_clip = Some(prep);
-                self.step = StepPage::Edit;
-                Some(Ok(project_id))
-            }
-            Err(err) => {
-                self.record_error(&err);
-                if let Err(failure) = self.service.fail_job(&job.job_id, err.code) {
-                    self.record_error(&failure);
-                    return Some(Err(failure));
-                }
-                Some(Err(err))
-            }
-        }
-    }
-
-    /// Cancel in the service before dropping the receiver, including any queued result.
-    pub fn cancel_async_job(&mut self) -> Result<()> {
-        if let Some(job) = self.active_job.as_ref() {
-            let record = self.service.cancel_job(&job.job_id)?;
-            if record.state != JobState::Cancelled {
-                return Err(HumfolioError::new(
-                    ErrorCode::InvalidTransition,
-                    "Analysis is no longer cancellable",
-                ));
-            }
-            job.request_cancel();
-            self.active_job = None;
-        }
-        Ok(())
     }
 
     /// Snap the nearest waveform trim handle (`start` or `end`) to `ratio` in `0.0..=1.0`.
@@ -310,7 +164,8 @@ impl AppController {
             .saturating_add(4)
             .max(min_p + 12);
         let pitch_span = f64::from(max_p - min_p).max(12.0);
-        let raw_p = f64::from(max_p) - y_ratio.clamp(0.0, 1.0) * pitch_span;
+        let row = (220. * y_ratio - 12.) / 196.;
+        let raw_p = f64::from(max_p) - row.clamp(0.0, 1.0) * pitch_span;
         let pitch = raw_p.round().clamp(0.0, 127.0) as u8;
         let suffix: String = Uuid::new_v4()
             .simple()

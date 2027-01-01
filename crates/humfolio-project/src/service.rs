@@ -104,6 +104,69 @@ impl LiveProject {
     }
 }
 
+/// Off-thread staging capability. The service re-checks the actual destination on
+/// publication, so switching projects or saving mid-job cannot redirect a write.
+#[derive(Debug)]
+pub struct ClipStaging {
+    project_id: String,
+    directory: PathBuf,
+    fault: WriteFault,
+}
+
+#[derive(Debug)]
+pub struct StagedClip {
+    clip: SourceClip,
+    file: StagedWrite,
+}
+
+impl StagedClip {
+    pub fn pcm_path(&self) -> &Path {
+        self.file.temporary_path()
+    }
+}
+
+impl ClipStaging {
+    pub fn stage(self, clip: SourceClip, pcm_bytes: &[u8]) -> Result<StagedClip> {
+        verify_clip_pcm(&clip, pcm_bytes)?;
+        validate_clip_id(&clip, &self.project_id)?;
+        let target = self.directory.join(format!("{}.f32.pcm", clip.clip_id));
+        Ok(StagedClip {
+            clip,
+            file: StagedWrite::stage(&target, pcm_bytes, self.fault)?,
+        })
+    }
+}
+
+#[derive(Debug)]
+pub struct ExportStaging {
+    path: PathBuf,
+    fault: WriteFault,
+}
+
+#[derive(Debug)]
+pub struct StagedExport(StagedWrite);
+
+impl ExportStaging {
+    pub fn stage(self, bytes: &[u8]) -> Result<StagedExport> {
+        StagedWrite::stage(&self.path, bytes, self.fault).map(StagedExport)
+    }
+}
+
+enum Artifact<'a> {
+    Bytes(&'a Path, &'a [u8]),
+    Staged(StagedExport),
+}
+
+impl Artifact<'_> {
+    fn stage(self, fault: WriteFault) -> Result<StagedWrite> {
+        match self {
+            Self::Bytes(path, bytes) => StagedWrite::stage(path, bytes, fault)
+                .map_err(|e| HumfolioError::new(ErrorCode::ExportFailed, e.message)),
+            Self::Staged(staged) => Ok(staged.0),
+        }
+    }
+}
+
 /// Local command service owning project transactions, job lifecycle, and disk persistence.
 #[expect(
     missing_debug_implementations,
@@ -254,18 +317,59 @@ impl ProjectService {
     ) -> Result<(SourceClip, u64)> {
         self.ensure_not_tombstoned(project_id)?;
         verify_clip_pcm(&clip, pcm_bytes)?;
-        if clip.project_id != project_id
-            || clip.clip_id.is_empty()
-            || !clip
-                .clip_id
-                .chars()
-                .all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-'))
-        {
-            return Err(HumfolioError::new(
-                ErrorCode::InvalidTransition,
-                "invalid project clip identity",
-            ));
-        }
+        self.install_clip(request_id, project_id, base_rev, clip, |path, fault| {
+            atomic_write_bytes(path, pcm_bytes, fault)
+        })
+    }
+
+    pub fn clip_staging(&self, project_id: &str) -> Result<ClipStaging> {
+        let lp = self
+            .live
+            .get(project_id)
+            .ok_or_else(|| HumfolioError::new(ErrorCode::InvalidTransition, "unknown project"))?;
+        let directory = if lp.project.saved {
+            self.data_dir.project_clips_dir(project_id)
+        } else {
+            self.data_dir
+                .tmp_session_dir(&lp.session_id)
+                .join(project_id)
+                .join("clips")
+        };
+        Ok(ClipStaging {
+            project_id: project_id.to_string(),
+            directory,
+            fault: self.write_fault,
+        })
+    }
+
+    pub fn commit_staged_clip(
+        &mut self,
+        request_id: &str,
+        project_id: &str,
+        base_rev: u64,
+        staged: StagedClip,
+    ) -> Result<(SourceClip, u64)> {
+        self.ensure_not_tombstoned(project_id)?;
+        self.install_clip(request_id, project_id, base_rev, staged.clip, |path, _| {
+            if path != staged.file.target() {
+                return Err(HumfolioError::new(
+                    ErrorCode::RequestConflict,
+                    "staged clip target changed",
+                ));
+            }
+            staged.file.commit()
+        })
+    }
+
+    fn install_clip(
+        &mut self,
+        request_id: &str,
+        project_id: &str,
+        base_rev: u64,
+        clip: SourceClip,
+        publish: impl FnOnce(&Path, WriteFault) -> Result<()>,
+    ) -> Result<(SourceClip, u64)> {
+        validate_clip_id(&clip, project_id)?;
         let payload_hash = hash_json(&serde_json::json!({
             "clipId": clip.clip_id,
             "offset": clip.source_offset_frames,
@@ -314,7 +418,7 @@ impl ProjectService {
                 .join("clips")
                 .join(format!("{}.f32.pcm", clip.clip_id))
         };
-        atomic_write_bytes(&clip_path, pcm_bytes, self.write_fault)?;
+        publish(&clip_path, self.write_fault)?;
 
         self.update_project(project_id, |lp| {
             lp.project.status = ProjectStatus::HasClip;
@@ -1076,6 +1180,32 @@ impl ProjectService {
         record: ExportRecord,
         output_bytes: &[u8],
     ) -> Result<JobEvent> {
+        self.finish_export(job_id, record, Some(output_bytes), None)
+    }
+
+    pub fn export_staging(&self, path: &Path) -> ExportStaging {
+        ExportStaging {
+            path: path.to_path_buf(),
+            fault: self.write_fault,
+        }
+    }
+
+    pub fn complete_staged_export(
+        &mut self,
+        job_id: &str,
+        record: ExportRecord,
+        staged: StagedExport,
+    ) -> Result<JobEvent> {
+        self.finish_export(job_id, record, None, Some(staged))
+    }
+
+    fn finish_export(
+        &mut self,
+        job_id: &str,
+        record: ExportRecord,
+        output_bytes: Option<&[u8]>,
+        staged: Option<StagedExport>,
+    ) -> Result<JobEvent> {
         let project_id = self.owner_of_job(job_id)?;
         if self.catalog.is_tombstoned(&project_id)? {
             return Err(HumfolioError::new(
@@ -1130,7 +1260,17 @@ impl ProjectService {
                 "export does not match its submitted request",
             ));
         }
-        let outcome = self.update_with_artifact(&project_id, Some((&target, output_bytes)), |lp| {
+        let artifact = match (output_bytes, staged) {
+            (Some(bytes), None) => Artifact::Bytes(&target, bytes),
+            (None, Some(file)) if file.0.target() == target => Artifact::Staged(file),
+            _ => {
+                return Err(HumfolioError::new(
+                    ErrorCode::RequestConflict,
+                    "staged export target changed",
+                ))
+            }
+        };
+        let outcome = self.update_with_artifact(&project_id, Some(artifact), |lp| {
             let res = serde_json::json!({
                 "exportId": record.export_id,
                 "outputPath": record.output_path,
@@ -1470,6 +1610,13 @@ impl ProjectService {
         self.catalog.list_projects()
     }
 
+    pub fn project_revision(&self, project_id: &str) -> Result<u64> {
+        self.live
+            .get(project_id)
+            .map(|lp| lp.project.rev)
+            .ok_or_else(|| HumfolioError::new(ErrorCode::StaleRev, "project is no longer live"))
+    }
+
     pub fn get_live_snapshot(&self, project_id: &str) -> Result<ProjectSnapshot> {
         let lp = self.live.get(project_id).ok_or_else(|| {
             HumfolioError::new(
@@ -1500,7 +1647,7 @@ impl ProjectService {
     fn update_with_artifact<T>(
         &mut self,
         project_id: &str,
-        artifact: Option<(&Path, &[u8])>,
+        artifact: Option<Artifact<'_>>,
         change: impl FnOnce(&mut LiveProject) -> Result<T>,
     ) -> Result<T> {
         self.ensure_not_tombstoned(project_id)?;
@@ -1513,8 +1660,9 @@ impl ProjectService {
         let mut staged = current.clone();
         let result = change(&mut staged)?;
         if !staged.project.saved {
-            if let Some((path, bytes)) = artifact {
-                atomic_write_bytes(path, bytes, self.write_fault)
+            if let Some(file) = artifact {
+                file.stage(self.write_fault)?
+                    .commit()
                     .map_err(|e| HumfolioError::new(ErrorCode::ExportFailed, e.message))?;
             }
             *current = staged;
@@ -1528,14 +1676,7 @@ impl ProjectService {
             &self.data_dir.project_db_path(project_id),
             &snapshot,
             || current.to_snapshot(),
-            || {
-                artifact
-                    .map(|(path, bytes)| {
-                        StagedWrite::stage(path, bytes, write_fault)
-                            .map_err(|e| HumfolioError::new(ErrorCode::ExportFailed, e.message))
-                    })
-                    .transpose()
-            },
+            || artifact.map(|file| file.stage(write_fault)).transpose(),
             write_fault,
         )?;
         *current = staged;
@@ -1672,4 +1813,20 @@ pub(crate) fn now_secs() -> u64 {
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_secs())
         .unwrap_or(0)
+}
+
+fn validate_clip_id(clip: &SourceClip, project_id: &str) -> Result<()> {
+    if clip.project_id != project_id
+        || clip.clip_id.is_empty()
+        || !clip
+            .clip_id
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-'))
+    {
+        return Err(HumfolioError::new(
+            ErrorCode::InvalidTransition,
+            "invalid project clip identity",
+        ));
+    }
+    Ok(())
 }

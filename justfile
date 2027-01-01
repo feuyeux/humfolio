@@ -24,3 +24,6 @@ audit:
 
 gate:
   ohmyrust gate --strict --receipt
+
+hl-eval split="dev":
+  cargo run --locked --release -p humfolio-bench -- {{split}}

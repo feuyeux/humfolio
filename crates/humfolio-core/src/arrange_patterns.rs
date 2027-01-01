@@ -1,23 +1,45 @@
 #![forbid(unsafe_code)]
 
-//! Variation-driven bar pattern renderers for all 8 backing instrument roles
+//! Variation-driven, style-aware, phrase-dynamic bar pattern renderers for all 8 backing roles
 //! (`Piano`, `Keyboard`, `Guitar`, `Strings`, `Pad`, `Pluck`, `Bass`, `Drums`).
 
 use crate::arrange_rhythm::{render_bass_bar, render_drums_bar, render_pad_bar, render_pluck_bar};
 use crate::{
-    ArrangeDensity, ChordSlot, Meter, Style, TrackEvent, TrackRole, TrackTimbre, TICKS_PER_QUARTER,
+    ArrangeDensity, ChordQuality, ChordSlot, ChordSymbol, Meter, Style, TrackEvent, TrackRole,
+    TrackTimbre, TICKS_PER_QUARTER,
 };
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum PhrasePos {
+    PhraseStart,
     Inner,
     PhraseEnd,
+    FinalCadence,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum MelodyActivity {
+    OpenTail,
     Calm,
     Busy,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum BassPresence {
+    Present,
+    Absent,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum VoicingSpread {
+    Close,
+    Open,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum StrumDir {
+    Down,
+    Up,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -28,7 +50,14 @@ pub(crate) struct BarRenderCtx<'a> {
     pub density: ArrangeDensity,
     pub timbre: TrackTimbre,
     pub phrase_pos: PhrasePos,
+    pub phrase_idx: u32,
     pub activity: MelodyActivity,
+    pub bass_presence: BassPresence,
+    #[expect(dead_code, reason = "reserved for forward voice-leading context")]
+    pub prev_chord: Option<ChordSymbol>,
+    pub next_chord: Option<ChordSymbol>,
+    #[expect(dead_code, reason = "reserved for register-aware answering motifs")]
+    pub bar_melody_center: Option<u8>,
     pub phrase_seed: u64,
     pub bar_seed: u64,
 }
@@ -48,8 +77,53 @@ pub(crate) fn render_role_bar(role: TrackRole, ctx: &BarRenderCtx<'_>) -> Vec<Tr
     }
 }
 
-pub(crate) fn close_voicing(slot: &ChordSlot, base_lo: u8, inversion: usize) -> Vec<u8> {
-    let pcs = slot.chord.pitch_classes();
+/// Smooth leading approach pitch (diatonic/chromatic half-step) toward `next_root`.
+pub(crate) fn approach_pitch(cur_root: u8, next_root: u8, base_oct: u8) -> u8 {
+    let cur = i16::from(base_oct + (cur_root % 12));
+    let mut nxt = i16::from(base_oct + (next_root % 12));
+    if nxt - cur > 6 {
+        nxt -= 12;
+    } else if cur - nxt > 6 {
+        nxt += 12;
+    }
+    let appr = if nxt > cur {
+        nxt - 1
+    } else if nxt < cur {
+        nxt + 1
+    } else {
+        cur + 7
+    };
+    let lo = i16::from(base_oct.saturating_sub(2));
+    let hi = i16::from(base_oct.saturating_add(15));
+    appr.clamp(lo, hi) as u8
+}
+
+/// Dynamic velocity arc across 4-bar phrases (builds gently on phrase 2+, resolves on cadence).
+pub(crate) const fn phrase_lift(phrase_idx: u32, pos: PhrasePos) -> i16 {
+    match pos {
+        PhrasePos::FinalCadence => -4,
+        PhrasePos::PhraseStart if phrase_idx >= 1 => 6,
+        PhrasePos::Inner if phrase_idx >= 1 => 4,
+        PhrasePos::PhraseEnd => 2,
+        PhrasePos::PhraseStart | PhrasePos::Inner => 0,
+    }
+}
+
+/// Build a chord voicing up to 4 voices, preserving color tones (3rd, 7th, 9th) on 5-note chords.
+pub(crate) fn chord_voicing(
+    slot: &ChordSlot,
+    base_lo: u8,
+    inversion: usize,
+    spread: VoicingSpread,
+) -> Vec<u8> {
+    let raw_pcs = slot.chord.pitch_classes();
+    let pcs: Vec<u8> = match slot.chord.quality {
+        // Drop the 5th first on 5-note 9th chords so 3rd, 7th, and 9th always ring cleanly.
+        ChordQuality::Major9 | ChordQuality::Minor9 if raw_pcs.len() >= 5 => {
+            vec![raw_pcs[0], raw_pcs[1], raw_pcs[2], raw_pcs[4]]
+        }
+        _ => raw_pcs.into_iter().take(4).collect(),
+    };
     let mut notes: Vec<u8> = pcs
         .iter()
         .enumerate()
@@ -73,6 +147,10 @@ pub(crate) fn close_voicing(slot: &ChordSlot, base_lo: u8, inversion: usize) -> 
         }
         notes.sort_unstable();
     }
+    if spread == VoicingSpread::Open && notes.len() >= 3 && notes[1] + 12 <= 79 {
+        notes[1] += 12;
+        notes.sort_unstable();
+    }
     notes
 }
 
@@ -82,30 +160,213 @@ pub(crate) fn clamped_vel(base: i16, seed: u64, spread: u64, lo: i16, hi: i16) -
     (base + jitter).clamp(lo, hi) as u8
 }
 
-/// Piano: 4 distinct accompaniment patterns (ballad arpeggio, undulating broken chord,
-/// warm block pulse, syncopated 3-3-2 / lyrical waltz).
+fn push_event(
+    ev: &mut Vec<TrackEvent>,
+    slot: &ChordSlot,
+    bar_ticks: u64,
+    pitch: u8,
+    off: u64,
+    dur: u64,
+    velocity: u8,
+) {
+    if off < bar_ticks && dur > 0 {
+        ev.push(TrackEvent {
+            bar_index: slot.bar_index,
+            pitch,
+            onset_tick: slot.onset_tick + off,
+            duration_tick: dur.min(bar_ticks - off),
+            velocity,
+        });
+    }
+}
+
+/// Piano: style-specific voicings (`PianoBallad`, `JazzLounge`, `Cinematic`, plus 4 pop variants)
+/// with bass-awareness, phrase lift dynamics, approach notes, and `OpenTail` answering motifs.
 fn render_piano_bar(ctx: &BarRenderCtx<'_>) -> Vec<TrackEvent> {
     let slot = ctx.slot;
     let bar_ticks = ctx.meter.bar_ticks();
     let variant = (ctx.phrase_seed % 4) as usize;
     let inv = ((ctx.phrase_seed / 4) % 3) as usize;
-    let voicing = close_voicing(slot, 48, inv);
+    let spread = if matches!(ctx.style, Style::PianoBallad | Style::Cinematic) {
+        VoicingSpread::Open
+    } else {
+        VoicingSpread::Close
+    };
+    let voicing = chord_voicing(slot, 48, inv, spread);
     let root_bass = 36 + slot.chord.root_pc;
     let pcs = slot.chord.pitch_classes();
     let fifth_interval = pcs.get(2).map_or(7, |&p| (p + 12 - pcs[0]) % 12);
     let fifth_bass = root_bass + fifth_interval;
+    let lift = phrase_lift(ctx.phrase_idx, ctx.phrase_pos);
+    let vel = |b: i16| clamped_vel(b + lift, ctx.bar_seed, 7, 40, 108);
     let mut ev = Vec::new();
-    let vel = |b: i16| clamped_vel(b, ctx.bar_seed, 7, 42, 106);
 
-    // Left hand bass foundation
-    ev.push(TrackEvent {
-        bar_index: slot.bar_index,
-        pitch: root_bass,
-        onset_tick: slot.onset_tick,
-        duration_tick: bar_ticks.min(960),
-        velocity: vel(74),
-    });
-    if ctx.density == ArrangeDensity::Full
+    // Final cadence: warm rolled studio chord with sustained bass
+    if ctx.phrase_pos == PhrasePos::FinalCadence {
+        if ctx.bass_presence == BassPresence::Absent || ctx.style == Style::Cinematic {
+            push_event(&mut ev, slot, bar_ticks, root_bass, 0, bar_ticks, vel(72));
+            if ctx.phrase_idx >= 1 && ctx.style == Style::Cinematic {
+                push_event(
+                    &mut ev,
+                    slot,
+                    bar_ticks,
+                    root_bass + 12,
+                    0,
+                    bar_ticks,
+                    vel(60),
+                );
+            }
+        }
+        let roll_step = if ctx.style == Style::Cinematic {
+            100u64
+        } else {
+            85u64
+        };
+        for (i, &p) in voicing.iter().take(4).enumerate() {
+            let off = (i as u64) * roll_step;
+            push_event(
+                &mut ev,
+                slot,
+                bar_ticks,
+                p,
+                off,
+                bar_ticks.saturating_sub(off),
+                vel(if i == 0 { 66 } else { 58 }),
+            );
+        }
+        return ev;
+    }
+
+    // Style-specific Piano: JazzLounge syncopated comping
+    if ctx.style == Style::JazzLounge {
+        let j_voicing = chord_voicing(slot, 55, inv, VoicingSpread::Close);
+        if ctx.bass_presence == BassPresence::Absent {
+            push_event(
+                &mut ev,
+                slot,
+                bar_ticks,
+                root_bass,
+                0,
+                bar_ticks.min(960),
+                vel(68),
+            );
+        }
+        let hits: &[(u64, u64)] = match (ctx.meter, ctx.phrase_pos, ctx.density, variant % 2) {
+            (Meter::FourFour, PhrasePos::PhraseEnd, _, _) => &[(0, 480), (720, 360), (1440, 360)],
+            (Meter::FourFour, _, ArrangeDensity::Sparse, _) => &[(0, 720), (1200, 360)],
+            (Meter::FourFour, _, ArrangeDensity::Full, 0) => {
+                &[(0, 360), (720, 240), (1200, 360), (1680, 240)]
+            }
+            (Meter::FourFour, _, ArrangeDensity::Full, _) => {
+                &[(240, 240), (720, 360), (1200, 240), (1680, 240)]
+            }
+            (Meter::FourFour, _, ArrangeDensity::Balanced, 0) => {
+                &[(0, 360), (720, 240), (1680, 240)]
+            }
+            (Meter::FourFour, _, ArrangeDensity::Balanced, _) => &[(0, 480), (1200, 360)],
+            (Meter::ThreeFour, _, ArrangeDensity::Sparse, _) => &[(0, 720)],
+            (Meter::ThreeFour, _, ArrangeDensity::Full, _) => &[(0, 360), (720, 240), (1200, 240)],
+            (Meter::ThreeFour, _, _, _) => &[(0, 480), (720, 360)],
+        };
+        for &(off, dur) in hits {
+            for (vi, &p) in j_voicing.iter().take(4).enumerate() {
+                push_event(
+                    &mut ev,
+                    slot,
+                    bar_ticks,
+                    p,
+                    off,
+                    dur,
+                    vel(if off == 0 { 68 } else { 58 + (vi as i16) * 2 }),
+                );
+            }
+        }
+        return ev;
+    }
+
+    // Style-specific Piano: Cinematic wide rising swells
+    if ctx.style == Style::Cinematic {
+        push_event(&mut ev, slot, bar_ticks, root_bass, 0, bar_ticks, vel(76));
+        if ctx.density != ArrangeDensity::Sparse {
+            push_event(
+                &mut ev,
+                slot,
+                bar_ticks,
+                root_bass + 12,
+                0,
+                bar_ticks.min(960),
+                vel(64),
+            );
+        }
+        if ctx.density == ArrangeDensity::Sparse {
+            for (i, &p) in voicing.iter().take(3).enumerate() {
+                push_event(
+                    &mut ev,
+                    slot,
+                    bar_ticks,
+                    p,
+                    (i as u64) * 120,
+                    bar_ticks,
+                    vel(60),
+                );
+            }
+            return ev;
+        }
+        let step_dur = if ctx.density == ArrangeDensity::Full {
+            240u64
+        } else {
+            480u64
+        };
+        let mut idx = 0usize;
+        while (idx as u64) * step_dur < bar_ticks {
+            let off = (idx as u64) * step_dur;
+            let p = voicing[idx % voicing.len()];
+            let p_out = if idx >= voicing.len() && p + 12 <= 79 {
+                p + 12
+            } else {
+                p
+            };
+            push_event(
+                &mut ev,
+                slot,
+                bar_ticks,
+                p_out,
+                off,
+                (step_dur * 2).min(bar_ticks - off),
+                vel(if idx == 0 {
+                    68
+                } else {
+                    58 + (idx as i16 % 3) * 3
+                }),
+            );
+            idx += 1;
+        }
+        return ev;
+    }
+
+    // Left-hand foundation (fuller 1-5-8-10 ballad arpeggio when no Bass track is present)
+    push_event(
+        &mut ev,
+        slot,
+        bar_ticks,
+        root_bass,
+        0,
+        bar_ticks.min(960),
+        vel(74),
+    );
+    if ctx.style == Style::PianoBallad
+        && ctx.bass_presence == BassPresence::Absent
+        && ctx.density != ArrangeDensity::Sparse
+        && bar_ticks >= 1440
+    {
+        let third_interval = pcs.get(1).map_or(4, |&p| (p + 12 - pcs[0]) % 12);
+        let tenth = (root_bass + 12 + third_interval).min(64);
+        push_event(&mut ev, slot, bar_ticks, fifth_bass, 480, 480, vel(60));
+        push_event(&mut ev, slot, bar_ticks, root_bass + 12, 960, 480, vel(63));
+        if ctx.density == ArrangeDensity::Full && bar_ticks >= 1920 {
+            push_event(&mut ev, slot, bar_ticks, tenth, 1440, 480, vel(58));
+        }
+    } else if ctx.density == ArrangeDensity::Full
         || (ctx.density == ArrangeDensity::Balanced && variant >= 2)
     {
         let lh_off = match ctx.meter {
@@ -113,20 +374,24 @@ fn render_piano_bar(ctx: &BarRenderCtx<'_>) -> Vec<TrackEvent> {
             Meter::FourFour => 960u64,
             Meter::ThreeFour => 480u64,
         };
-        let lh_dur = (bar_ticks.saturating_sub(lh_off)).min(960);
-        if lh_dur > 0 {
-            ev.push(TrackEvent {
-                bar_index: slot.bar_index,
-                pitch: if variant == 2 {
-                    root_bass + 12
-                } else {
-                    fifth_bass
-                },
-                onset_tick: slot.onset_tick + lh_off,
-                duration_tick: lh_dur,
-                velocity: vel(62),
-            });
-        }
+        let lh_pitch = if ctx.phrase_pos == PhrasePos::PhraseEnd {
+            ctx.next_chord.map_or(fifth_bass, |n| {
+                approach_pitch(slot.chord.root_pc, n.root_pc, 36)
+            })
+        } else if variant == 2 {
+            root_bass + 12
+        } else {
+            fifth_bass
+        };
+        push_event(
+            &mut ev,
+            slot,
+            bar_ticks,
+            lh_pitch,
+            lh_off,
+            bar_ticks.saturating_sub(lh_off).min(960),
+            vel(62),
+        );
     }
 
     // Phrase end or Sparse: distinct rolled/spread voicing variants
@@ -134,36 +399,38 @@ fn render_piano_bar(ctx: &BarRenderCtx<'_>) -> Vec<TrackEvent> {
         let roll_step = match variant {
             0 => 120u64,
             1 => 60u64,
-            2 => 0u64, // warm simultaneous block chord
+            2 => 0u64,
             _ => 180u64,
         };
         for (i, &p) in voicing.iter().take(4).enumerate() {
-            let offset = (i as u64) * roll_step;
-            if offset < bar_ticks {
-                ev.push(TrackEvent {
-                    bar_index: slot.bar_index,
-                    pitch: p,
-                    onset_tick: slot.onset_tick + offset,
-                    duration_tick: bar_ticks.saturating_sub(offset).min(1440),
-                    velocity: vel(if i == 0 { 66 } else { 60 }),
-                });
-            }
+            let off = (i as u64) * roll_step;
+            push_event(
+                &mut ev,
+                slot,
+                bar_ticks,
+                p,
+                off,
+                bar_ticks.saturating_sub(off).min(1440),
+                vel(if i == 0 { 66 } else { 60 }),
+            );
         }
-        if ctx.density == ArrangeDensity::Sparse && variant == 3 && bar_ticks >= 1440 {
-            if let Some(&top) = voicing.last() {
-                ev.push(TrackEvent {
-                    bar_index: slot.bar_index,
-                    pitch: top,
-                    onset_tick: slot.onset_tick + 960,
-                    duration_tick: 480,
-                    velocity: vel(54),
-                });
+        // Subtle 2-note answering motif during vocal breath on PhraseEnd
+        if ctx.activity == MelodyActivity::OpenTail
+            && ctx.density != ArrangeDensity::Sparse
+            && bar_ticks >= 1680
+        {
+            if let (Some(&top), Some(&prev_top)) =
+                (voicing.last(), voicing.get(voicing.len().saturating_sub(2)))
+            {
+                let ans_hi = if top + 12 <= 79 { top + 12 } else { top };
+                push_event(&mut ev, slot, bar_ticks, prev_top, 1200, 240, vel(56));
+                push_event(&mut ev, slot, bar_ticks, ans_hi, 1440, 360, vel(60));
             }
         }
         return ev;
     }
 
-    // Variant 2: Warm rhythmic block-chord comping (pop ballad feel)
+    // Variant 2: Warm rhythmic block-chord comping
     if variant == 2 {
         let hits: &[(u64, u64)] = match (ctx.meter, ctx.density) {
             (Meter::FourFour, ArrangeDensity::Full) => {
@@ -177,13 +444,15 @@ fn render_piano_bar(ctx: &BarRenderCtx<'_>) -> Vec<TrackEvent> {
         };
         for &(off, dur) in hits {
             for (vi, &p) in voicing.iter().take(3).enumerate() {
-                ev.push(TrackEvent {
-                    bar_index: slot.bar_index,
-                    pitch: p,
-                    onset_tick: slot.onset_tick + off,
-                    duration_tick: dur.min(bar_ticks.saturating_sub(off)),
-                    velocity: vel(if off == 0 { 68 } else { 57 + (vi as i16) * 2 }),
-                });
+                push_event(
+                    &mut ev,
+                    slot,
+                    bar_ticks,
+                    p,
+                    off,
+                    dur,
+                    vel(if off == 0 { 68 } else { 57 + (vi as i16) * 2 }),
+                );
             }
         }
         return ev;
@@ -207,19 +476,17 @@ fn render_piano_bar(ctx: &BarRenderCtx<'_>) -> Vec<TrackEvent> {
             (Meter::ThreeFour, _) => &[(0, 480, 0), (480, 480, 1), (960, 480, 2)],
         };
         for &(off, dur, top_idx) in hits {
-            if off >= bar_ticks {
-                continue;
-            }
-            let d = dur.min(bar_ticks - off);
             for (vi, &p) in voicing.iter().take(3).enumerate() {
                 if vi == 0 || vi == top_idx % voicing.len().min(3) {
-                    ev.push(TrackEvent {
-                        bar_index: slot.bar_index,
-                        pitch: p,
-                        onset_tick: slot.onset_tick + off,
-                        duration_tick: d,
-                        velocity: vel(if off == 0 { 70 } else { 60 }),
-                    });
+                    push_event(
+                        &mut ev,
+                        slot,
+                        bar_ticks,
+                        p,
+                        off,
+                        dur,
+                        vel(if off == 0 { 70 } else { 60 }),
+                    );
                 }
             }
         }
@@ -239,40 +506,151 @@ fn render_piano_bar(ctx: &BarRenderCtx<'_>) -> Vec<TrackEvent> {
         if vi >= voicing.len() && p + 12 <= 79 {
             p += 12;
         }
-        let onset = slot.onset_tick + (idx as u64) * step_dur;
-        if onset + step_dur <= slot.onset_tick + bar_ticks {
-            ev.push(TrackEvent {
-                bar_index: slot.bar_index,
-                pitch: p,
-                onset_tick: onset,
-                duration_tick: if ctx.density == ArrangeDensity::Full {
-                    step_dur * 2
-                } else {
-                    step_dur
-                }
-                .min(bar_ticks - (idx as u64) * step_dur),
-                velocity: vel(if idx == 0 { 72 } else { 58 }),
-            });
+        let off = (idx as u64) * step_dur;
+        if off + step_dur <= bar_ticks {
+            let d = if ctx.density == ArrangeDensity::Full {
+                step_dur * 2
+            } else {
+                step_dur
+            };
+            push_event(
+                &mut ev,
+                slot,
+                bar_ticks,
+                p,
+                off,
+                d,
+                vel(if idx == 0 { 72 } else { 58 }),
+            );
+        }
+    }
+    if ctx.activity == MelodyActivity::OpenTail
+        && ctx.density != ArrangeDensity::Sparse
+        && bar_ticks >= 1680
+    {
+        if let Some(&top) = voicing.last() {
+            let ans = if top + 12 <= 79 { top + 12 } else { top };
+            push_event(&mut ev, slot, bar_ticks, ans, 1440, 360, vel(56));
         }
     }
     ev
 }
 
-/// Keyboard (Rhodes EP / FM EP / Warm Organ): 4 distinct comping grooves & voicing inversions.
+/// Keyboard (Rhodes EP / FM EP / Warm Organ): style-specific grooves (`CityPop`, `LofiChill`,
+/// `JazzLounge`, plus 4 LightPop variants) with micro-rolled EP warmth.
 fn render_keyboard_bar(ctx: &BarRenderCtx<'_>) -> Vec<TrackEvent> {
     let slot = ctx.slot;
     let bar_ticks = ctx.meter.bar_ticks();
     let variant = (ctx.phrase_seed % 4) as usize;
     let inv = ((ctx.phrase_seed / 4) % 3) as usize;
-    let voicing = close_voicing(slot, 54, inv);
-    let mut ev = Vec::new();
-    let vel = |b: i16| clamped_vel(b, ctx.bar_seed, 7, 46, 104);
-
-    // WarmOrgan leans slightly smoother and more sustained
+    let voicing = chord_voicing(slot, 54, inv, VoicingSpread::Close);
+    let lift = phrase_lift(ctx.phrase_idx, ctx.phrase_pos);
+    let vel = |b: i16| clamped_vel(b + lift, ctx.bar_seed, 7, 44, 106);
     let is_organ = ctx.timbre == TrackTimbre::WarmOrgan;
+    let is_rhodes = ctx.timbre == TrackTimbre::RhodesEp;
+    let mut ev = Vec::new();
 
+    if ctx.phrase_pos == PhrasePos::FinalCadence {
+        let roll = if is_rhodes || ctx.style == Style::LofiChill {
+            32u64
+        } else {
+            0u64
+        };
+        for (i, &p) in voicing.iter().enumerate() {
+            let off = (i as u64) * roll;
+            push_event(&mut ev, slot, bar_ticks, p, off, bar_ticks, vel(66));
+        }
+        return ev;
+    }
+
+    // Style-specific Keyboard: CityPop groovy 16th-syncopated FM EP stabs
+    if ctx.style == Style::CityPop {
+        let hits: &[(u64, u64)] = match (ctx.meter, ctx.density) {
+            (Meter::FourFour, ArrangeDensity::Sparse) => &[(0, 480), (960, 480)],
+            (Meter::FourFour, ArrangeDensity::Balanced) => {
+                &[(0, 240), (360, 240), (720, 240), (1200, 360)]
+            }
+            (Meter::FourFour, ArrangeDensity::Full) => &[
+                (0, 240),
+                (360, 180),
+                (720, 240),
+                (1080, 180),
+                (1320, 180),
+                (1680, 240),
+            ],
+            (Meter::ThreeFour, ArrangeDensity::Sparse) => &[(0, 480)],
+            (Meter::ThreeFour, ArrangeDensity::Balanced) => &[(0, 240), (360, 240), (960, 360)],
+            (Meter::ThreeFour, ArrangeDensity::Full) => {
+                &[(0, 240), (360, 180), (720, 240), (1080, 240)]
+            }
+        };
+        for &(off, dur) in hits {
+            for &p in &voicing {
+                push_event(
+                    &mut ev,
+                    slot,
+                    bar_ticks,
+                    p,
+                    off,
+                    dur,
+                    vel(if off == 0 { 74 } else { 64 }),
+                );
+            }
+        }
+        if ctx.activity == MelodyActivity::OpenTail
+            && ctx.density != ArrangeDensity::Sparse
+            && bar_ticks >= 1680
+            && voicing.len() >= 2
+        {
+            for &p in voicing.iter().rev().take(2) {
+                push_event(&mut ev, slot, bar_ticks, p, 1440, 240, vel(62));
+            }
+        }
+        return ev;
+    }
+
+    // Style-specific Keyboard: LofiChill micro-rolled warm Rhodes chords
+    if ctx.style == Style::LofiChill {
+        let chord_hits: &[(u64, u64)] = match ctx.density {
+            ArrangeDensity::Sparse => &[(0, 1440)],
+            ArrangeDensity::Balanced => &[(0, 960), (960, 720)],
+            ArrangeDensity::Full => &[(0, 720), (840, 480), (1440, 420)],
+        };
+        for &(off, dur) in chord_hits {
+            for (i, &p) in voicing.iter().enumerate() {
+                let roll = (i as u64) * 32;
+                push_event(
+                    &mut ev,
+                    slot,
+                    bar_ticks,
+                    p,
+                    off + roll,
+                    dur,
+                    vel(if off == 0 { 68 } else { 58 }),
+                );
+            }
+        }
+        return ev;
+    }
+
+    // Style-specific Keyboard: JazzLounge mellow offbeat Rhodes pads
+    if ctx.style == Style::JazzLounge {
+        let hits: &[(u64, u64)] = match ctx.density {
+            ArrangeDensity::Sparse => &[(0, 1200)],
+            ArrangeDensity::Balanced => &[(240, 600), (1200, 480)],
+            ArrangeDensity::Full => &[(0, 480), (720, 360), (1200, 480)],
+        };
+        for &(off, dur) in hits {
+            for (i, &p) in voicing.iter().take(4).enumerate() {
+                let roll = (i as u64) * 20;
+                push_event(&mut ev, slot, bar_ticks, p, off + roll, dur, vel(58));
+            }
+        }
+        return ev;
+    }
+
+    // Default / LightPop: 4 distinct comping grooves with Sparse < Balanced < Full density
     let hits: &[(u64, u64)] = match (ctx.meter, ctx.phrase_pos, ctx.density, variant) {
-        // Phrase ends breathe cleanly with 2 variants
         (Meter::FourFour, PhrasePos::PhraseEnd, ArrangeDensity::Sparse, _) => &[(0, 960)],
         (Meter::FourFour, PhrasePos::PhraseEnd, ArrangeDensity::Full, 0 | 2) => {
             &[(0, 960), (960, 480), (1440, 480)]
@@ -287,33 +665,24 @@ fn render_keyboard_bar(ctx: &BarRenderCtx<'_>) -> Vec<TrackEvent> {
         }
         (Meter::ThreeFour, PhrasePos::PhraseEnd, _, _) => &[(0, 720)],
 
-        // 4/4 Sparse (always 1-2 hits)
-        (Meter::FourFour, PhrasePos::Inner, ArrangeDensity::Sparse, 0) => &[(0, 960), (960, 480)],
-        (Meter::FourFour, PhrasePos::Inner, ArrangeDensity::Sparse, 1) => &[(0, 720), (1200, 480)],
-        (Meter::FourFour, PhrasePos::Inner, ArrangeDensity::Sparse, 2) => &[(0, 1440)],
-        (Meter::FourFour, PhrasePos::Inner, ArrangeDensity::Sparse, _) => {
-            &[(240, 720), (1200, 480)]
-        }
+        (Meter::FourFour, _, ArrangeDensity::Sparse, 0) => &[(0, 960), (960, 480)],
+        (Meter::FourFour, _, ArrangeDensity::Sparse, 1) => &[(0, 720), (1200, 480)],
+        (Meter::FourFour, _, ArrangeDensity::Sparse, 2) => &[(0, 1440)],
+        (Meter::FourFour, _, ArrangeDensity::Sparse, _) => &[(240, 720), (1200, 480)],
 
-        // 4/4 Balanced (3-4 hits, 4 distinct grooves)
-        (Meter::FourFour, PhrasePos::Inner, ArrangeDensity::Balanced, 0) => {
-            &[(0, 360), (720, 240), (1200, 480)]
-        }
-        (Meter::FourFour, PhrasePos::Inner, ArrangeDensity::Balanced, 1) => {
+        (Meter::FourFour, _, ArrangeDensity::Balanced, 0) => &[(0, 360), (720, 240), (1200, 480)],
+        (Meter::FourFour, _, ArrangeDensity::Balanced, 1) => {
             &[(0, 480), (480, 240), (960, 480), (1440, 240)]
         }
-        (Meter::FourFour, PhrasePos::Inner, ArrangeDensity::Balanced, 2) => {
-            &[(0, 720), (960, 360), (1440, 360)]
-        }
-        (Meter::FourFour, PhrasePos::Inner, ArrangeDensity::Balanced, _) => {
+        (Meter::FourFour, _, ArrangeDensity::Balanced, 2) => &[(0, 720), (960, 360), (1440, 360)],
+        (Meter::FourFour, _, ArrangeDensity::Balanced, _) => {
             &[(240, 240), (720, 240), (1200, 240), (1680, 240)]
         }
 
-        // 4/4 Full (5-6 hits, always strictly denser than Sparse)
-        (Meter::FourFour, PhrasePos::Inner, ArrangeDensity::Full, 0) => {
+        (Meter::FourFour, _, ArrangeDensity::Full, 0) => {
             &[(0, 360), (480, 240), (720, 240), (1200, 360), (1680, 240)]
         }
-        (Meter::FourFour, PhrasePos::Inner, ArrangeDensity::Full, 1) => &[
+        (Meter::FourFour, _, ArrangeDensity::Full, 1) => &[
             (0, 240),
             (480, 240),
             (720, 240),
@@ -321,10 +690,10 @@ fn render_keyboard_bar(ctx: &BarRenderCtx<'_>) -> Vec<TrackEvent> {
             (1440, 240),
             (1680, 240),
         ],
-        (Meter::FourFour, PhrasePos::Inner, ArrangeDensity::Full, 2) => {
+        (Meter::FourFour, _, ArrangeDensity::Full, 2) => {
             &[(0, 480), (480, 240), (960, 240), (1200, 240), (1440, 480)]
         }
-        (Meter::FourFour, PhrasePos::Inner, ArrangeDensity::Full, _) => &[
+        (Meter::FourFour, _, ArrangeDensity::Full, _) => &[
             (0, 240),
             (240, 240),
             (720, 240),
@@ -333,52 +702,41 @@ fn render_keyboard_bar(ctx: &BarRenderCtx<'_>) -> Vec<TrackEvent> {
             (1680, 240),
         ],
 
-        // 3/4 patterns
-        (Meter::ThreeFour, PhrasePos::Inner, ArrangeDensity::Sparse, 0 | 2) => &[(0, 960)],
-        (Meter::ThreeFour, PhrasePos::Inner, ArrangeDensity::Sparse, _) => &[(0, 480), (960, 480)],
-        (Meter::ThreeFour, PhrasePos::Inner, ArrangeDensity::Balanced, 0 | 1) => {
-            &[(0, 360), (720, 480)]
-        }
-        (Meter::ThreeFour, PhrasePos::Inner, ArrangeDensity::Balanced, _) => {
-            &[(0, 480), (480, 360), (960, 360)]
-        }
-        (Meter::ThreeFour, PhrasePos::Inner, ArrangeDensity::Full, 0 | 2) => {
-            &[(0, 360), (480, 360), (960, 360)]
-        }
-        (Meter::ThreeFour, PhrasePos::Inner, ArrangeDensity::Full, _) => {
+        (Meter::ThreeFour, _, ArrangeDensity::Sparse, 0 | 2) => &[(0, 960)],
+        (Meter::ThreeFour, _, ArrangeDensity::Sparse, _) => &[(0, 480), (960, 480)],
+        (Meter::ThreeFour, _, ArrangeDensity::Balanced, 0 | 1) => &[(0, 360), (720, 480)],
+        (Meter::ThreeFour, _, ArrangeDensity::Balanced, _) => &[(0, 480), (480, 360), (960, 360)],
+        (Meter::ThreeFour, _, ArrangeDensity::Full, 0 | 2) => &[(0, 360), (480, 360), (960, 360)],
+        (Meter::ThreeFour, _, ArrangeDensity::Full, _) => {
             &[(0, 240), (480, 240), (720, 240), (960, 240), (1200, 240)]
         }
     };
 
     for &(off, dur) in hits {
-        if off >= bar_ticks {
-            continue;
-        }
-        let clipped_dur = if is_organ {
-            (dur + 120).min(bar_ticks - off)
-        } else {
-            dur.min(bar_ticks - off)
-        };
-        for &p in &voicing {
-            ev.push(TrackEvent {
-                bar_index: slot.bar_index,
-                pitch: p,
-                onset_tick: slot.onset_tick + off,
-                duration_tick: clipped_dur,
-                velocity: vel(if off == 0 { 74 } else { 66 }),
-            });
+        let base_dur = if is_organ { dur + 120 } else { dur };
+        let roll = if is_rhodes && off == 0 { 16u64 } else { 0u64 };
+        for (i, &p) in voicing.iter().enumerate() {
+            push_event(
+                &mut ev,
+                slot,
+                bar_ticks,
+                p,
+                off + (i as u64) * roll,
+                base_dur,
+                vel(if off == 0 { 74 } else { 66 }),
+            );
         }
     }
     ev
 }
 
-/// Guitar (Steel / Nylon / Clean Electric): 4 distinct techniques
-/// (fingerpicking, Travis-roll, acoustic strum, syncopated broken chord).
+/// Guitar: funky CityPop 16th staccato chops, Lofi nylon fingerstyle, and Travis-picking / strum.
 fn render_guitar_bar(ctx: &BarRenderCtx<'_>) -> Vec<TrackEvent> {
     let slot = ctx.slot;
     let bar_ticks = ctx.meter.bar_ticks();
     let beat = TICKS_PER_QUARTER;
     let variant = (ctx.phrase_seed % 4) as usize;
+    let lift = phrase_lift(ctx.phrase_idx, ctx.phrase_pos);
     let mut voices: Vec<u8> = slot
         .chord
         .pitch_classes()
@@ -388,61 +746,175 @@ fn render_guitar_bar(ctx: &BarRenderCtx<'_>) -> Vec<TrackEvent> {
     voices.sort_unstable();
     let top = voices.len().saturating_sub(1);
     let mid = 1.min(top);
-    let vel = |b: i16| clamped_vel(b, ctx.bar_seed, 5, 44, 96);
+    let vel = |b: i16| clamped_vel(b + lift, ctx.bar_seed, 5, 42, 98);
 
-    // Variant 2: Rhythmic acoustic strumming (slight 20-tick strum roll across strings)
-    if variant == 2 && ctx.density != ArrangeDensity::Sparse {
-        let strums: &[(u64, u64, bool)] = match (ctx.meter, ctx.phrase_pos, ctx.density) {
-            (Meter::FourFour, PhrasePos::PhraseEnd, _) => &[(0, 960, true), (960, 720, true)],
-            (Meter::FourFour, PhrasePos::Inner, ArrangeDensity::Full) => &[
-                (0, 480, true),
-                (480, 240, true),
-                (720, 240, false),
-                (1200, 240, false),
-                (1440, 240, true),
-                (1680, 240, false),
-            ],
-            (Meter::FourFour, PhrasePos::Inner, _) => &[
-                (0, 480, true),
-                (720, 240, false),
-                (960, 480, true),
-                (1440, 360, false),
-            ],
-            (Meter::ThreeFour, PhrasePos::PhraseEnd, _) => &[(0, 960, true)],
-            (Meter::ThreeFour, PhrasePos::Inner, ArrangeDensity::Full) => &[
-                (0, 480, true),
-                (480, 240, true),
-                (720, 240, false),
-                (960, 480, true),
-            ],
-            (Meter::ThreeFour, PhrasePos::Inner, _) => {
-                &[(0, 480, true), (480, 480, false), (960, 480, true)]
+    // Final cadence: gentle rolled chord
+    if ctx.phrase_pos == PhrasePos::FinalCadence {
+        let mut ev = Vec::new();
+        for (i, &p) in voices.iter().enumerate() {
+            push_event(
+                &mut ev,
+                slot,
+                bar_ticks,
+                p,
+                (i as u64) * 28,
+                bar_ticks,
+                vel(64),
+            );
+        }
+        return ev;
+    }
+
+    // CityPop / CleanElectric funky offbeat 16th chops
+    if ctx.style == Style::CityPop
+        || (ctx.timbre == TrackTimbre::CleanElectric && ctx.style == Style::LightPop)
+    {
+        let chops: &[(u64, u64, StrumDir)] = match (ctx.meter, ctx.density) {
+            (Meter::FourFour, ArrangeDensity::Sparse) => {
+                &[(480, 120, StrumDir::Down), (1440, 120, StrumDir::Up)]
             }
+            (Meter::FourFour, ArrangeDensity::Balanced) => &[
+                (240, 110, StrumDir::Up),
+                (480, 130, StrumDir::Down),
+                (1080, 110, StrumDir::Up),
+                (1440, 130, StrumDir::Down),
+            ],
+            (Meter::FourFour, ArrangeDensity::Full) => &[
+                (240, 100, StrumDir::Up),
+                (480, 120, StrumDir::Down),
+                (720, 100, StrumDir::Up),
+                (1080, 100, StrumDir::Up),
+                (1440, 120, StrumDir::Down),
+                (1680, 100, StrumDir::Up),
+            ],
+            (Meter::ThreeFour, ArrangeDensity::Sparse) => &[(480, 120, StrumDir::Down)],
+            (Meter::ThreeFour, ArrangeDensity::Balanced) => {
+                &[(480, 120, StrumDir::Down), (960, 110, StrumDir::Up)]
+            }
+            (Meter::ThreeFour, ArrangeDensity::Full) => &[
+                (240, 100, StrumDir::Up),
+                (480, 120, StrumDir::Down),
+                (960, 120, StrumDir::Down),
+                (1200, 100, StrumDir::Up),
+            ],
+        };
+        let mut ev = Vec::new();
+        for &(off, dur, dir) in chops {
+            let n = voices.len().min(3);
+            for i in 0..n {
+                let p = match dir {
+                    StrumDir::Down => voices[voices.len().saturating_sub(n) + i],
+                    StrumDir::Up => voices[voices.len().saturating_sub(1 + i)],
+                };
+                push_event(
+                    &mut ev,
+                    slot,
+                    bar_ticks,
+                    p,
+                    off + (i as u64) * 10,
+                    dur,
+                    vel(if dir == StrumDir::Down { 66 } else { 54 }),
+                );
+            }
+        }
+        return ev;
+    }
+
+    // LofiChill / Nylon classical gentle rolled fingerstyle dyads
+    if ctx.style == Style::LofiChill || ctx.timbre == TrackTimbre::NylonGuitar {
+        let mut ev = Vec::new();
+        let bass_p = voices[0].saturating_sub(12).max(40);
+        push_event(
+            &mut ev,
+            slot,
+            bar_ticks,
+            bass_p,
+            0,
+            bar_ticks.min(960),
+            vel(62),
+        );
+        let hits: &[(u64, u64)] = match ctx.density {
+            ArrangeDensity::Sparse => &[(0, 960)],
+            ArrangeDensity::Balanced => &[(240, 480), (960, 480), (1440, 360)],
+            ArrangeDensity::Full => &[(240, 360), (480, 360), (960, 480), (1200, 240), (1440, 360)],
+        };
+        for &(off, dur) in hits {
+            push_event(&mut ev, slot, bar_ticks, voices[mid], off, dur, vel(56));
+            push_event(
+                &mut ev,
+                slot,
+                bar_ticks,
+                voices[top],
+                off + 24,
+                dur,
+                vel(52),
+            );
+        }
+        return ev;
+    }
+
+    // Variant 2: Rhythmic acoustic strumming (down/up roll with accented backbeats)
+    if variant == 2 && ctx.density != ArrangeDensity::Sparse {
+        let strums: &[(u64, u64, StrumDir)] = match (ctx.meter, ctx.phrase_pos, ctx.density) {
+            (Meter::FourFour, PhrasePos::PhraseEnd, _) => {
+                &[(0, 960, StrumDir::Down), (960, 720, StrumDir::Down)]
+            }
+            (Meter::FourFour, _, ArrangeDensity::Full) => &[
+                (0, 480, StrumDir::Down),
+                (480, 240, StrumDir::Down),
+                (720, 240, StrumDir::Up),
+                (1200, 240, StrumDir::Up),
+                (1440, 240, StrumDir::Down),
+                (1680, 240, StrumDir::Up),
+            ],
+            (Meter::FourFour, _, _) => &[
+                (0, 480, StrumDir::Down),
+                (720, 240, StrumDir::Up),
+                (960, 480, StrumDir::Down),
+                (1440, 360, StrumDir::Up),
+            ],
+            (Meter::ThreeFour, PhrasePos::PhraseEnd, _) => &[(0, 960, StrumDir::Down)],
+            (Meter::ThreeFour, _, ArrangeDensity::Full) => &[
+                (0, 480, StrumDir::Down),
+                (480, 240, StrumDir::Down),
+                (720, 240, StrumDir::Up),
+                (960, 480, StrumDir::Down),
+            ],
+            (Meter::ThreeFour, _, _) => &[
+                (0, 480, StrumDir::Down),
+                (480, 480, StrumDir::Up),
+                (960, 480, StrumDir::Down),
+            ],
         };
         let mut events = Vec::new();
-        for &(off, dur, down) in strums {
-            if off >= bar_ticks {
-                continue;
-            }
+        for &(off, dur, dir) in strums {
             let n = voices.len();
+            let accent: i16 = if off == 480 || off == 1440 { 6 } else { 0 };
             for i in 0..n {
-                let pitch = if down { voices[i] } else { voices[n - 1 - i] };
+                let pitch = match dir {
+                    StrumDir::Down => voices[i],
+                    StrumDir::Up => voices[n - 1 - i],
+                };
                 let roll = (i as u64) * 18;
-                if off + roll < bar_ticks {
-                    events.push(TrackEvent {
-                        bar_index: slot.bar_index,
-                        pitch,
-                        onset_tick: slot.onset_tick + off + roll,
-                        duration_tick: dur.min(bar_ticks - (off + roll)),
-                        velocity: vel(if down { 67 } else { 56 }),
-                    });
-                }
+                push_event(
+                    &mut events,
+                    slot,
+                    bar_ticks,
+                    pitch,
+                    off + roll,
+                    dur,
+                    vel(if dir == StrumDir::Down {
+                        67 + accent
+                    } else {
+                        55
+                    }),
+                );
             }
         }
         return events;
     }
 
-    // Fingerpicking / Travis-roll / Syncopated pluck patterns in eighth-note steps
+    // Authentic alternating-bass Travis picking / syncopated fingerpicking
     let busy = ctx.activity == MelodyActivity::Busy;
     let phrase_end = ctx.phrase_pos == PhrasePos::PhraseEnd;
     let pattern: &[(u64, usize)] = match (ctx.density, phrase_end, variant) {
@@ -492,7 +964,7 @@ fn render_guitar_bar(ctx: &BarRenderCtx<'_>) -> Vec<TrackEvent> {
         ],
     };
 
-    let mut events = Vec::with_capacity(pattern.len());
+    let mut events = Vec::with_capacity(pattern.len() + 1);
     for (idx, &(step, vi)) in pattern.iter().enumerate() {
         let off = step * beat / 2;
         if off >= bar_ticks {
@@ -503,62 +975,188 @@ fn render_guitar_bar(ctx: &BarRenderCtx<'_>) -> Vec<TrackEvent> {
             .map_or(bar_ticks, |&(next, _)| next * beat / 2)
             .min(bar_ticks);
         let space = next_off.saturating_sub(off).max(120);
-        events.push(TrackEvent {
-            bar_index: slot.bar_index,
-            pitch: voices[vi.min(top)],
-            onset_tick: slot.onset_tick + off,
-            duration_tick: (space.min(beat * 3 / 2) * 7 / 8).min(bar_ticks - off),
-            velocity: vel(if idx == 0 { 67 } else { 58 }),
-        });
+        // Alternating thumb bass on beat 3 (step 4)
+        let pitch = if step == 4 && vi == 0 && voices.len() >= 3 {
+            voices[2].saturating_sub(12).max(40)
+        } else {
+            voices[vi.min(top)]
+        };
+        push_event(
+            &mut events,
+            slot,
+            bar_ticks,
+            pitch,
+            off,
+            space.min(beat * 3 / 2) * 7 / 8,
+            vel(if idx == 0 { 67 } else { 58 }),
+        );
+    }
+    if ctx.activity == MelodyActivity::OpenTail
+        && ctx.density != ArrangeDensity::Sparse
+        && bar_ticks >= 1680
+    {
+        push_event(
+            &mut events,
+            slot,
+            bar_ticks,
+            voices[top],
+            1680,
+            220,
+            vel(54),
+        );
     }
     events
 }
 
-/// Strings (Ensemble / Slow Strings / Pizzicato): 4 orchestral textures.
+/// Strings: true 3-layer orchestral writing (`Cinematic`/`WarmStrings`), chamber pizzicato,
+/// and smooth voice-led swells.
 fn render_strings_bar(ctx: &BarRenderCtx<'_>) -> Vec<TrackEvent> {
     let slot = ctx.slot;
     let bar_ticks = ctx.meter.bar_ticks();
     let variant = (ctx.phrase_seed % 4) as usize;
     let pcs = slot.chord.pitch_classes();
-    let vel = |b: i16| clamped_vel(b, ctx.bar_seed, 5, 36, 92);
+    let lift = phrase_lift(ctx.phrase_idx, ctx.phrase_pos);
+    let vel = |b: i16| clamped_vel(b + lift, ctx.bar_seed, 5, 36, 94);
     let base_vel = match ctx.density {
         ArrangeDensity::Sparse => 48,
         ArrangeDensity::Balanced => 58,
         ArrangeDensity::Full => 66,
     };
-
     let mut ev = Vec::new();
 
-    // Pizzicato timbre OR variant 3 (in non-sparse) renders rhythmic plucked strings
+    if ctx.phrase_pos == PhrasePos::FinalCadence && ctx.timbre != TrackTimbre::PizzicatoStrings {
+        let voicing = chord_voicing(slot, 55, 0, VoicingSpread::Open);
+        push_event(
+            &mut ev,
+            slot,
+            bar_ticks,
+            48 + slot.chord.root_pc,
+            0,
+            bar_ticks,
+            vel(base_vel),
+        );
+        for &p in voicing.iter().take(3) {
+            push_event(&mut ev, slot, bar_ticks, p, 0, bar_ticks, vel(base_vel - 2));
+        }
+        return ev;
+    }
+
+    // Pizzicato chamber counterpoint
     if ctx.timbre == TrackTimbre::PizzicatoStrings
         || (variant == 3
             && ctx.density != ArrangeDensity::Sparse
             && ctx.timbre != TrackTimbre::SlowStrings)
     {
-        let voicing = close_voicing(slot, 55, variant);
+        let voicing = chord_voicing(slot, 55, variant, VoicingSpread::Close);
         let beat = TICKS_PER_QUARTER;
         let beats = bar_ticks / beat;
         for b in 0..beats {
             let off = b * beat;
-            let pitch = voicing[(b as usize) % voicing.len()];
-            ev.push(TrackEvent {
-                bar_index: slot.bar_index,
+            let pitch = if b == 0 {
+                48 + slot.chord.root_pc
+            } else {
+                voicing[(b as usize) % voicing.len()]
+            };
+            push_event(
+                &mut ev,
+                slot,
+                bar_ticks,
                 pitch,
-                onset_tick: slot.onset_tick + off,
-                duration_tick: 200.min(bar_ticks - off),
-                velocity: vel(if b == 0 { base_vel + 8 } else { base_vel }),
-            });
+                off,
+                200,
+                vel(if b == 0 { base_vel + 8 } else { base_vel }),
+            );
             if ctx.density == ArrangeDensity::Full && b % 2 == 1 {
                 let hi_p = voicing[((b as usize) + 1) % voicing.len()];
-                if off + 240 < bar_ticks {
-                    ev.push(TrackEvent {
-                        bar_index: slot.bar_index,
-                        pitch: hi_p,
-                        onset_tick: slot.onset_tick + off + 240,
-                        duration_tick: 180.min(bar_ticks - off - 240),
-                        velocity: vel(base_vel - 4),
-                    });
-                }
+                push_event(
+                    &mut ev,
+                    slot,
+                    bar_ticks,
+                    hi_p,
+                    off + 240,
+                    180,
+                    vel(base_vel - 4),
+                );
+            }
+        }
+        if ctx.phrase_pos == PhrasePos::PhraseEnd && bar_ticks >= 1920 {
+            if let Some(&top) = voicing.last() {
+                push_event(&mut ev, slot, bar_ticks, top, 1680, 180, vel(base_vel + 2));
+            }
+        }
+        return ev;
+    }
+
+    // True 3-layer orchestral writing for Cinematic & WarmStrings
+    if matches!(ctx.style, Style::Cinematic | Style::WarmStrings) && bar_ticks >= 960 {
+        let half = bar_ticks / 2;
+        let root_cello = 48 + slot.chord.root_pc;
+        let third_pc = pcs.get(1).copied().unwrap_or(slot.chord.root_pc);
+        let fifth_pc = pcs.get(2).copied().unwrap_or(third_pc);
+        let color_pc = pcs.get(3).copied().unwrap_or(fifth_pc);
+
+        // Layer 1: Cello root anchor (stepping to fifth/approach at PhraseEnd)
+        if ctx.phrase_pos == PhrasePos::PhraseEnd && ctx.density != ArrangeDensity::Sparse {
+            let end_p = ctx.next_chord.map_or(root_cello, |n| {
+                approach_pitch(slot.chord.root_pc, n.root_pc, 48)
+            });
+            push_event(&mut ev, slot, bar_ticks, root_cello, 0, half, vel(base_vel));
+            push_event(
+                &mut ev,
+                slot,
+                bar_ticks,
+                end_p,
+                half,
+                bar_ticks - half,
+                vel(base_vel + 2),
+            );
+        } else {
+            push_event(
+                &mut ev,
+                slot,
+                bar_ticks,
+                root_cello,
+                0,
+                bar_ticks,
+                vel(base_vel - 2),
+            );
+        }
+
+        // Layer 2: Warm middle viola chord voice
+        push_event(
+            &mut ev,
+            slot,
+            bar_ticks,
+            55 + ((fifth_pc + 5) % 12),
+            0,
+            bar_ticks,
+            vel(base_vel - 4),
+        );
+
+        // Layer 3: Moving upper violin counter-line (octave lift on phrase 2+)
+        if ctx.density != ArrangeDensity::Sparse {
+            let v_lo = 60 + third_pc;
+            let v_hi = 60 + color_pc;
+            push_event(&mut ev, slot, bar_ticks, v_lo, 0, half, vel(base_vel + 2));
+            push_event(
+                &mut ev,
+                slot,
+                bar_ticks,
+                v_hi,
+                half,
+                bar_ticks - half,
+                vel(base_vel + 5),
+            );
+            if ctx.phrase_idx >= 1 && ctx.density == ArrangeDensity::Full && v_hi + 12 <= 81 {
+                push_event(
+                    &mut ev,
+                    slot,
+                    bar_ticks,
+                    v_hi + 12,
+                    half,
+                    bar_ticks - half,
+                    vel(base_vel),
+                );
             }
         }
         return ev;
@@ -579,20 +1177,16 @@ fn render_strings_bar(ctx: &BarRenderCtx<'_>) -> Vec<TrackEvent> {
             } else {
                 p1
             };
-            ev.push(TrackEvent {
-                bar_index: slot.bar_index,
-                pitch: p1,
-                onset_tick: slot.onset_tick,
-                duration_tick: half,
-                velocity: vel(base_vel),
-            });
-            ev.push(TrackEvent {
-                bar_index: slot.bar_index,
-                pitch: p2,
-                onset_tick: slot.onset_tick + half,
-                duration_tick: bar_ticks - half,
-                velocity: vel(base_vel + 4),
-            });
+            push_event(&mut ev, slot, bar_ticks, p1, 0, half, vel(base_vel));
+            push_event(
+                &mut ev,
+                slot,
+                bar_ticks,
+                p2,
+                half,
+                bar_ticks - half,
+                vel(base_vel + 4),
+            );
         }
         return ev;
     }
@@ -600,30 +1194,36 @@ fn render_strings_bar(ctx: &BarRenderCtx<'_>) -> Vec<TrackEvent> {
     // Variant 2: Cello root anchor + upper moving voice
     if variant == 2 && bar_ticks >= 960 {
         let root_cello = 48 + slot.chord.root_pc;
-        ev.push(TrackEvent {
-            bar_index: slot.bar_index,
-            pitch: root_cello,
-            onset_tick: slot.onset_tick,
-            duration_tick: bar_ticks,
-            velocity: vel(base_vel - 2),
-        });
+        push_event(
+            &mut ev,
+            slot,
+            bar_ticks,
+            root_cello,
+            0,
+            bar_ticks,
+            vel(base_vel - 2),
+        );
         let third_pc = pcs.get(1).copied().unwrap_or(slot.chord.root_pc);
         let fifth_pc = pcs.get(2).copied().unwrap_or(third_pc);
         let half = bar_ticks / 2;
-        ev.push(TrackEvent {
-            bar_index: slot.bar_index,
-            pitch: 60 + ((third_pc + 12) % 12),
-            onset_tick: slot.onset_tick,
-            duration_tick: half,
-            velocity: vel(base_vel + 2),
-        });
-        ev.push(TrackEvent {
-            bar_index: slot.bar_index,
-            pitch: 60 + ((fifth_pc + 12) % 12),
-            onset_tick: slot.onset_tick + half,
-            duration_tick: bar_ticks - half,
-            velocity: vel(base_vel),
-        });
+        push_event(
+            &mut ev,
+            slot,
+            bar_ticks,
+            60 + (third_pc % 12),
+            0,
+            half,
+            vel(base_vel + 2),
+        );
+        push_event(
+            &mut ev,
+            slot,
+            bar_ticks,
+            60 + (fifth_pc % 12),
+            half,
+            bar_ticks - half,
+            vel(base_vel),
+        );
         return ev;
     }
 
@@ -635,23 +1235,19 @@ fn render_strings_bar(ctx: &BarRenderCtx<'_>) -> Vec<TrackEvent> {
     };
     for &pc in pcs.iter().take(voices) {
         let pitch = 55 + ((pc + 5) % 12);
-        ev.push(TrackEvent {
-            bar_index: slot.bar_index,
-            pitch,
-            onset_tick: slot.onset_tick,
-            duration_tick: bar_ticks,
-            velocity: vel(base_vel),
-        });
+        push_event(&mut ev, slot, bar_ticks, pitch, 0, bar_ticks, vel(base_vel));
     }
     if ctx.density == ArrangeDensity::Full {
         if let Some(&root_pc) = pcs.first() {
-            ev.push(TrackEvent {
-                bar_index: slot.bar_index,
-                pitch: 48 + root_pc,
-                onset_tick: slot.onset_tick,
-                duration_tick: bar_ticks,
-                velocity: vel(base_vel - 6),
-            });
+            push_event(
+                &mut ev,
+                slot,
+                bar_ticks,
+                48 + root_pc,
+                0,
+                bar_ticks,
+                vel(base_vel - 6),
+            );
         }
     }
     ev

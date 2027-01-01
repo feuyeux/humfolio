@@ -20,30 +20,20 @@ pub fn render_arrangement_timeline_svg(
     locale: Locale,
 ) -> String {
     let is_zh = locale == Locale::Zh;
-    let total_bars = arrangement.chords.len().max(1);
-    let bar_ticks = melody.meter().bar_ticks().max(1);
-    let total_ticks = arrangement
-        .chords
-        .last()
-        .map_or(bar_ticks * total_bars as u64, |c| {
-            c.onset_tick + c.duration_tick
-        })
-        .max(melody.end_tick())
-        .max(bar_ticks);
-
+    let total_ticks = timeline_ticks(melody, arrangement);
     let label_w = 112.0_f64;
     let grid_w = 780.0_f64;
     let width = label_w + grid_w + 16.0;
-    let header_h = 34.0_f64;
-    let lane_h = 30.0_f64;
-    let lane_gap = 4.0_f64;
+    let header_h = 28.0_f64;
+    let lane_h = 24.0_f64;
+    let lane_gap = 3.0_f64;
     let backing_tracks: Vec<_> = arrangement
         .tracks
         .iter()
         .filter(|t| t.role.is_backing())
         .collect();
     let lane_count = 1 + backing_tracks.len();
-    let height = header_h + (lane_count as f64) * (lane_h + lane_gap) + 12.0;
+    let height = header_h + (lane_count as f64) * (lane_h + lane_gap) + 8.0;
 
     let mut svg = String::with_capacity(4096);
     let _ = writeln!(
@@ -85,17 +75,20 @@ pub fn render_arrangement_timeline_svg(
             r##"<line x1="{x0:.1}" y1="4" x2="{x0:.1}" y2="{y2:.1}" stroke="#cbd5e1" stroke-width="1"/>"##,
             y2 = height - 8.0
         );
+        if bw < 38.0 {
+            continue;
+        }
         let chord_txt = xml_escape(&slot.chord.display_name(false));
         let pin_tag = if is_pin { " *" } else { "" };
         let _ = writeln!(
             svg,
-            r##"<text x="{tx:.1}" y="15" font-size="10" fill="#64748b">{b}{pin_tag}</text>"##,
+            r##"<text x="{tx:.1}" y="12" font-size="9.5" fill="#64748b">{b}{pin_tag}</text>"##,
             tx = x0 + 4.0,
             b = slot.bar_index
         );
         let _ = writeln!(
             svg,
-            r##"<text x="{tx:.1}" y="28" font-size="11" font-weight="700" fill="#183b53">{chord_txt}</text>"##,
+            r##"<text x="{tx:.1}" y="23" font-size="10.5" font-weight="700" fill="#183b53">{chord_txt}</text>"##,
             tx = x0 + 4.0
         );
     }
@@ -106,8 +99,8 @@ pub fn render_arrangement_timeline_svg(
     let mel_label = if is_zh { "主旋律" } else { "Melody" };
     let _ = writeln!(
         svg,
-        r##"<text x="10" y="{ty:.1}" font-size="11" font-weight="700" fill="#6d28d9">{mel_label}</text>"##,
-        ty = y0 + lane_h * 0.66
+        r##"<text x="10" y="{ty:.1}" font-size="10.5" font-weight="700" fill="#6d28d9">{mel_label}</text>"##,
+        ty = y0 + lane_h * 0.68
     );
     let (min_mp, max_mp) = pitch_bounds(melody.notes().iter().map(|n| n.pitch), 55, 76);
     for n in melody.notes() {
@@ -140,8 +133,8 @@ pub fn render_arrangement_timeline_svg(
         ));
         let _ = writeln!(
             svg,
-            r#"<text x="10" y="{ty:.1}" font-size="11" font-weight="600" fill="{text_color}">{label}</text>"#,
-            ty = ly + lane_h * 0.66
+            r#"<text x="10" y="{ty:.1}" font-size="10.5" font-weight="600" fill="{text_color}">{label}</text>"#,
+            ty = ly + lane_h * 0.68
         );
         let opacity = if tr.muted { "0.28" } else { "0.90" };
         if tr.role == TrackRole::Drums {
@@ -149,14 +142,14 @@ pub fn render_arrangement_timeline_svg(
                 let ex = x_for_tick(ev.onset_tick);
                 let ew = (x_for_tick(ev.onset_tick + ev.duration_tick) - ex).clamp(2.5, 8.0);
                 let row = match ev.pitch {
-                    36 => ly + lane_h - 8.0,
-                    37..=39 => ly + lane_h * 0.50,
-                    47 => ly + lane_h * 0.32,
-                    _ => ly + 4.0,
+                    36 => ly + lane_h - 6.0,
+                    45 | 47 | 50 => ly + lane_h * 0.62,
+                    37..=39 => ly + lane_h * 0.44,
+                    _ => ly + 3.0,
                 };
                 let _ = writeln!(
                     svg,
-                    r#"<rect x="{ex:.1}" y="{row:.1}" width="{ew:.1}" height="4" rx="1" fill="{color}" opacity="{opacity}"/>"#
+                    r#"<rect x="{ex:.1}" y="{row:.1}" width="{ew:.1}" height="3.5" rx="1" fill="{color}" opacity="{opacity}"/>"#
                 );
             }
         } else {
@@ -213,7 +206,7 @@ fn pitch_bounds(iter: impl Iterator<Item = u8>, fallback_lo: u8, fallback_hi: u8
 fn note_y(lane_y: f64, lane_h: f64, pitch: u8, lo: u8, hi: u8) -> f64 {
     let span = f64::from(hi.saturating_sub(lo)).max(1.0);
     let norm = (f64::from(pitch.saturating_sub(lo)) / span).clamp(0.0, 1.0);
-    let usable = (lane_h - 9.0).max(4.0);
+    let usable = (lane_h - 8.0).max(4.0);
     lane_y + 2.0 + (1.0 - norm) * usable
 }
 
@@ -260,4 +253,14 @@ fn xml_escape(s: &str) -> String {
         }
     }
     out
+}
+
+pub fn timeline_ticks(melody: &Melody, arrangement: &Arrangement) -> u64 {
+    let bar_ticks = melody.meter().bar_ticks().max(1);
+    arrangement
+        .chords
+        .last()
+        .map_or(bar_ticks, |c| c.onset_tick + c.duration_tick)
+        .max(melody.end_tick())
+        .max(bar_ticks)
 }

@@ -48,7 +48,7 @@ impl AppController {
                 "MelodyGuide cannot be added as a backing instrument",
             ));
         }
-        self.stop_audio();
+
         let mut specs = self.effective_instrumentation();
         if let Some(pos) = specs.iter().position(|s| s.role == role) {
             if specs.len() <= 1 {
@@ -82,7 +82,7 @@ impl AppController {
                 "selected timbre does not match instrument role",
             ));
         }
-        self.stop_audio();
+
         let mut specs = self.effective_instrumentation();
         if let Some(slot) = specs.iter_mut().find(|s| s.role == role) {
             slot.timbre = timbre;
@@ -104,12 +104,12 @@ impl AppController {
     ) -> Result<Option<Arrangement>> {
         let rebuilt = self.rebuild_active_tracks(&specs)?;
         self.custom_instrumentation = Some(specs);
+        self.refresh_playback()?;
         Ok(rebuilt)
     }
 
     /// Solo or un-solo a backing track inside the active arrangement (`I-01 / I-05`).
     pub fn toggle_backing_track_solo(&mut self, role: TrackRole) -> Result<Arrangement> {
-        self.stop_audio();
         let snap = self.current_snapshot()?;
         let arr_id = snap
             .project
@@ -121,6 +121,7 @@ impl AppController {
         let (arr, _) =
             self.service
                 .toggle_arrangement_track_solo(&snap.project.project_id, arr_id, role)?;
+        self.refresh_playback()?;
         Ok(arr)
     }
 
@@ -152,7 +153,6 @@ impl AppController {
 
     /// Set a single unpinned bar directly to any chosen chord (freezing all exterior bars verbatim).
     pub fn set_bar_chord(&mut self, bar_no: u32, chord: ChordSymbol) -> Result<Arrangement> {
-        self.stop_audio();
         if self.pinned_bars.contains(&bar_no) {
             return Err(HumfolioError::new(
                 ErrorCode::InvalidTransition,
@@ -191,6 +191,7 @@ impl AppController {
             updated,
             mel.notes(),
         )?;
+        self.refresh_playback()?;
         Ok(committed)
     }
 

@@ -15,11 +15,13 @@
     reason = "Audio frame and channel arithmetic is non-negative and bounded by validated 48 kHz block sizes; boolean device options are explicit command flags."
 )]
 
+mod mix;
+pub use mix::PlaybackMix;
 pub mod player;
 pub mod recorder;
 
 pub use player::AudioPlayer;
-pub use recorder::{list_input_devices, AudioRecorder, RecordedTake};
+pub use recorder::{list_input_devices, AudioRecorder, CapturedTake, RecordedTake};
 
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;

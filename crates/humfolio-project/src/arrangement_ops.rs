@@ -46,11 +46,12 @@ impl ProjectService {
                 .ok_or_else(|| {
                     HumfolioError::new(ErrorCode::InvalidTransition, "no active arrangement")
                 })?;
-            let slot = arr
-                .chords
-                .iter_mut()
-                .find(|slot| slot.bar_index == bar)
-                .ok_or_else(|| HumfolioError::new(ErrorCode::InvalidTransition, "unknown bar"))?;
+            if !arr.chords.iter().any(|slot| slot.bar_index == bar) {
+                return Err(HumfolioError::new(
+                    ErrorCode::InvalidTransition,
+                    "unknown bar",
+                ));
+            }
             let pinned = !arr.fixed_bars.contains(&bar);
             if pinned {
                 arr.fixed_bars.push(bar);
@@ -58,7 +59,9 @@ impl ProjectService {
             } else {
                 arr.fixed_bars.retain(|b| *b != bar);
             }
-            slot.fixed = pinned;
+            for slot in arr.chords.iter_mut().filter(|slot| slot.bar_index == bar) {
+                slot.fixed = pinned;
+            }
             lp.project.rev += 1;
             lp.project.updated_at = now_secs();
             Ok(arr.fixed_bars.clone())

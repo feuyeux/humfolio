@@ -207,3 +207,94 @@ fn real_m4a_aac_and_mp3_decode_alignment() {
         assert!(prep_mp3.quality.voiced_ratio > 0.5);
     }
 }
+
+#[test]
+fn aac_edit_list_pulses_align_at_both_rates_and_bitrates() {
+    if Command::new("ffmpeg").arg("-version").output().is_err() {
+        eprintln!("SKIP encoder unavailable; AAC calibration remains unverified");
+        return;
+    }
+    let tmp = TempDir::new().unwrap();
+    let wav = tmp.path().join("calibration.wav");
+    let file = tmp.path().join("pulse.m4a");
+    for rate in [44100u32, 48000] {
+        let mut pcm = vec![0.; rate as usize * 3];
+        for center in [rate / 4, 5 * rate / 2] {
+            for j in 0..=24 {
+                pcm[center as usize + j - 12] = 0.8 * (-((j as f32 - 12.) / 3.).powi(2)).exp();
+            }
+        }
+        std::fs::write(&wav, make_wav_16bit(rate, &pcm)).unwrap();
+        for mode in [["-b:a", "128k"], ["-q:a", "2"]] {
+            let status = Command::new("ffmpeg")
+                .args(["-y", "-v", "error", "-i"])
+                .arg(&wav)
+                .args(["-c:a", "aac"])
+                .args(mode)
+                .arg(&file)
+                .status()
+                .unwrap();
+            assert!(status.success());
+            // Require the in-process decoder and also exercise the byte path.
+            let decoded = if mode[0] == "-q:a" {
+                decode_bytes_to_48k(std::fs::read(&file).unwrap(), None).unwrap()
+            } else {
+                decode_file_to_48k(&file, false).unwrap()
+            };
+            assert!(decoded.frame_count.abs_diff(144_000) < 48);
+            for expected in [12_000usize, 120_000] {
+                let range = expected - 4096..expected + 4096;
+                let found = range
+                    .max_by(|&a, &b| {
+                        decoded.interleaved[a]
+                            .abs()
+                            .total_cmp(&decoded.interleaved[b].abs())
+                    })
+                    .unwrap();
+                eprintln!("{rate} {mode:?} pulse at frame {expected}, measured {found}");
+                assert!(decoded.interleaved[found].abs() > 0.1);
+                assert!(found.abs_diff(expected) < 48);
+            }
+        }
+    }
+}
+
+#[test]
+fn preserves_quiet_pickup_despite_loud_later_note_and_isolated_click() {
+    let mut pcm = synth_sine(48_000, 5., 220., 0.004);
+    pcm[..24_000].fill(0.);
+    pcm[1800] = 1.;
+    let loud = synth_sine(48_000, 4., 440., 0.8);
+    pcm[48_000..].copy_from_slice(&loud);
+    let decoded = decode_bytes_to_48k(make_wav_16bit(48_000, &pcm), None).unwrap();
+    let prepared =
+        prepare_clip_selection(&decoded, "p", "c", 0, 240_000, OriginKind::Imported, 0).unwrap();
+    assert_eq!(prepared.trimmed_leading_silence_frames, 23_040);
+    assert_eq!(prepared.clip_pcm_48k, decoded.interleaved);
+}
+
+#[test]
+fn cancelled_import_does_not_open_or_fallback() {
+    let cancelled = std::sync::atomic::AtomicBool::new(true);
+    let err =
+        humfolio_media::decode_file_to_48k_cancellable(Path::new("never-opened"), true, &cancelled)
+            .unwrap_err();
+    assert_eq!(err.code, ErrorCode::InvalidTransition);
+}
+
+#[test]
+fn rejects_mains_hum_but_preserves_low_singing() {
+    for hz in [50., 60., 65.406] {
+        let audio = decode_bytes_to_48k(
+            make_wav_16bit(48_000, &synth_sine(48_000, 5., hz, 0.03)),
+            None,
+        )
+        .unwrap();
+        let result = prepare_clip_selection(&audio, "p", "c", 0, 240_000, OriginKind::Imported, 0);
+        if hz < 64. {
+            assert_eq!(result.unwrap_err().code, ErrorCode::NoVoice);
+        } else {
+            assert_eq!(result.unwrap().trimmed_leading_silence_frames, 0);
+        }
+    }
+}

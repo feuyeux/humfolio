@@ -18,6 +18,14 @@ pub fn style_label(style: Style, locale: Locale) -> &'static str {
         (Style::AcousticGuitar, false) => "Acoustic Guitar",
         (Style::WarmStrings, true) => "弦乐抒情",
         (Style::WarmStrings, false) => "Warm Strings",
+        (Style::CityPop, true) => "都市流行",
+        (Style::CityPop, false) => "City Pop",
+        (Style::JazzLounge, true) => "爵士小酒馆",
+        (Style::JazzLounge, false) => "Jazz Lounge",
+        (Style::Cinematic, true) => "史诗交响",
+        (Style::Cinematic, false) => "Cinematic",
+        (Style::LofiChill, true) => "氛围 Lo-Fi",
+        (Style::LofiChill, false) => "Dreamy Lo-Fi",
     }
 }
 
