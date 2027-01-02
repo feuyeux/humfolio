@@ -313,7 +313,7 @@ impl StemCache {
                 name: "Melody Guide".into(),
                 role: TrackRole::MelodyGuide,
                 timbre: None,
-                gain_db: 0.5,
+                gain_db: 2.5,
                 muted: false,
                 events: melody
                     .notes()
@@ -323,7 +323,7 @@ impl StemCache {
                         pitch: n.pitch,
                         onset_tick: n.onset_tick,
                         duration_tick: n.duration_tick,
-                        velocity: 98,
+                        velocity: 108,
                     })
                     .collect(),
             };

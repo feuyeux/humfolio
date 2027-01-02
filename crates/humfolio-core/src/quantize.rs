@@ -258,10 +258,9 @@ pub fn estimate_bpm_candidates(raw_notes: &[RawNote], tap_frames: &[u64]) -> (u1
         let mut cands = Vec::new();
         for p in peaks {
             let p16 = p as u16;
-            // A few milliseconds of onset jitter can put the interval peak
-            // one BPM off. Check its neighbors against the full phrase before
-            // that drift moves later accents into another subdivision.
-            cands.extend((p16 - 1).max(MIN_BPM)..=(p16 + 1).min(MAX_BPM));
+            // Expressive vocal phrasing can pull the raw IOI histogram peak several BPM away
+            // from the phrase's true pulse. Search a +/- 6 BPM neighborhood around each strong peak.
+            cands.extend(p16.saturating_sub(6).max(MIN_BPM)..=(p16 + 6).min(MAX_BPM));
             if p16 * 2 <= MAX_BPM {
                 cands.push(p16 * 2);
             }
@@ -307,41 +306,69 @@ pub fn estimate_bpm_candidates(raw_notes: &[RawNote], tap_frames: &[u64]) -> (u1
 }
 
 fn score_bpm_grid_fit(raw_notes: &[RawNote], bpm: u16, norm_hist: f64) -> f64 {
-    let origin = raw_notes[0].start_frame as f64;
     let grid_frames = (SAMPLE_RATE as f64) * 15.0 / f64::from(bpm); // 16th-note grid
-    let mut best_fit = f64::NEG_INFINITY;
-    for p in 0..8 {
-        let phase = (f64::from(p) / 8.0 - 0.5) * grid_frames;
-        let mut err_sq = 0.0_f64;
-        let mut strong = 0.0_f64;
-        let mut collisions = 0usize;
-        let mut prev_slot: Option<i64> = None;
-        for r in raw_notes {
-            let rel = (r.start_frame as f64 - origin + phase) / grid_frames;
-            let slot = rel.round() as i64;
-            let err = rel - slot as f64;
-            err_sq += err * err;
-            if prev_slot == Some(slot) {
-                collisions += 1;
-            }
-            prev_slot = Some(slot);
-            if slot.rem_euclid(4) == 0 {
-                strong += 0.34;
-            } else if slot.rem_euclid(2) == 0 {
-                strong += 0.22;
-            }
-        }
-        let n = raw_notes.len() as f64;
-        let rmse = (err_sq / n).sqrt();
-        let oct = (f64::from(bpm) / 116.0).log2();
-        let prior = -0.35 * oct * oct;
-        let fit =
-            -2.1 * rmse + (strong / n) - 0.70 * (collisions as f64) + 0.55 * norm_hist + prior;
-        if fit > best_fit {
-            best_fit = fit;
+                                                                    // Split on vocal breath pauses (> 0.55 s) when scoring grid alignment so expressive
+                                                                    // free-time breaths between sung phrases do not pull the tempo away from the true pulse.
+    let breath_gap = (SAMPLE_RATE as f64 * 0.55) as u64;
+    let mut phrases: Vec<&[RawNote]> = Vec::new();
+    let mut start = 0usize;
+    for i in 1..raw_notes.len() {
+        if raw_notes[i]
+            .start_frame
+            .saturating_sub(raw_notes[i - 1].end_frame)
+            > breath_gap
+        {
+            phrases.push(&raw_notes[start..i]);
+            start = i;
         }
     }
-    best_fit
+    phrases.push(&raw_notes[start..]);
+
+    let mut total_err_sq = 0.0_f64;
+    let mut total_strong = 0.0_f64;
+    let mut total_collisions = 0usize;
+    for phrase in phrases {
+        let origin = phrase[0].start_frame as f64;
+        let mut best_p_score = f64::NEG_INFINITY;
+        let mut best_tuple = (0.0_f64, 0.0_f64, 0usize);
+        for p in 0..8 {
+            let phase = (f64::from(p) / 8.0 - 0.5) * grid_frames;
+            let mut err_sq = 0.0_f64;
+            let mut strong = 0.0_f64;
+            let mut collisions = 0usize;
+            let mut prev_slot: Option<i64> = None;
+            for r in phrase {
+                let rel = (r.start_frame as f64 - origin + phase) / grid_frames;
+                let slot = rel.round() as i64;
+                let err = rel - slot as f64;
+                err_sq += err * err;
+                if prev_slot == Some(slot) {
+                    collisions += 1;
+                }
+                prev_slot = Some(slot);
+                if slot.rem_euclid(4) == 0 {
+                    strong += 0.42;
+                } else if slot.rem_euclid(2) == 0 {
+                    strong += 0.30;
+                }
+            }
+            let pn = phrase.len() as f64;
+            let p_score = -2.1 * (err_sq / pn).sqrt() + (strong / pn) - 0.70 * (collisions as f64);
+            if p_score > best_p_score {
+                best_p_score = p_score;
+                best_tuple = (err_sq, strong, collisions);
+            }
+        }
+        total_err_sq += best_tuple.0;
+        total_strong += best_tuple.1;
+        total_collisions += best_tuple.2;
+    }
+
+    let n = raw_notes.len() as f64;
+    let rmse = (total_err_sq / n).sqrt();
+    let oct = (f64::from(bpm) / 112.0).log2();
+    let prior = -0.20 * oct * oct;
+    -2.1 * rmse + (total_strong / n) - 0.70 * (total_collisions as f64) + 0.45 * norm_hist + prior
 }
 
 fn half_double_candidates(bpm: u16) -> Vec<u16> {
@@ -537,12 +564,19 @@ fn meter_and_pickup(
     let mut best = (fallback, pickup % fallback.bar_ticks());
     // Ignore contrasts smaller than half the finest (sixteenth-note) grid step.
     let mut best_score = crate::POLICY.meter_contrast;
+    // Automatic pickup detection only considers eighth-note (240-tick) or coarser boundaries;
+    // odd sixteenth-note pickups are only honored when the user explicitly sets beat one.
+    let phase_step = if fixed_downbeat.is_some() {
+        grid as usize
+    } else {
+        (TICKS_PER_QUARTER / 2).max(grid) as usize
+    };
     for meter in [Meter::FourFour, Meter::ThreeFour] {
         if fixed_meter.is_some_and(|m| m != meter) {
             continue;
         }
         let bar = meter.bar_ticks();
-        for phase in (0..bar).step_by(grid as usize) {
+        for phase in (0..bar).step_by(phase_step) {
             if fixed_downbeat.is_some_and(|tick| tick % bar != phase) {
                 continue;
             }

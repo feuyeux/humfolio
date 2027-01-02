@@ -25,7 +25,7 @@ pub fn quantize_clip(
             continue;
         }
         let bar = meter.bar_ticks();
-        for phase in (0..bar).step_by(120) {
+        for phase in (0..bar).step_by(240) {
             let mut strong = Vec::new();
             let mut weak = Vec::new();
             for (n, &rms) in q.draft.notes.iter().zip(&levels) {

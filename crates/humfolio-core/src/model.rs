@@ -960,8 +960,10 @@ impl TrackRole {
             (Style::LofiChill, Self::Pluck) => -5.5,
             (Style::LofiChill, Self::Drums) => -4.2,
 
-            (Style::AcousticGuitar, Self::Bass) => -6.5,
-            (Style::AcousticGuitar, Self::Strings) => -9.5,
+            (Style::AcousticGuitar, Self::Bass) => -5.0,
+            (Style::AcousticGuitar, Self::Strings) => -7.0,
+            (Style::AcousticGuitar, Self::Guitar) => -1.5,
+            (Style::PianoBallad, Self::Piano) => 2.5,
             (_, Self::Drums) => -3.0,
             (_, Self::Bass) => -2.2,
             (_, Self::Strings) => -4.5,

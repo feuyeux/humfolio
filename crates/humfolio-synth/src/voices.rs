@@ -118,15 +118,16 @@ pub(crate) fn render_pitched_note(
     let sr_f = SAMPLE_RATE as f64;
     let brightness = (0.55 + 0.55 * f64::from(vel_norm)).clamp(0.45, 1.15);
 
+    let pitch_norm = ((f64::from(pitch) - 36.0) / 48.0).clamp(0.0, 1.0);
     let (attack, release, sustain_decay) = match voice {
-        SynthVoice::GrandPiano => (320usize, sr / 4, 1.6),
-        SynthVoice::BrightPiano => (200, sr / 4, 1.8),
-        SynthVoice::RhodesEp => (280, sr / 5, 1.3),
-        SynthVoice::FmEp => (160, sr / 4, 1.9),
+        SynthVoice::GrandPiano => (180usize, sr / 3, 0.95 + 1.35 * pitch_norm),
+        SynthVoice::BrightPiano => (140, sr / 3, 1.05 + 1.45 * pitch_norm),
+        SynthVoice::RhodesEp => (240, sr / 4, 1.1 + 0.5 * pitch_norm),
+        SynthVoice::FmEp => (150, sr / 4, 1.6 + 0.6 * pitch_norm),
         SynthVoice::WarmOrgan => (480, sr / 10, 0.08),
-        SynthVoice::SteelGuitar => (170, sr / 3, 2.7),
-        SynthVoice::NylonGuitar => (220, sr / 3, 2.4),
-        SynthVoice::CleanElectric => (240, sr / 3, 2.0),
+        SynthVoice::SteelGuitar => (140, sr / 3, 2.2 + 0.8 * pitch_norm),
+        SynthVoice::NylonGuitar => (180, sr / 3, 2.0 + 0.7 * pitch_norm),
+        SynthVoice::CleanElectric => (200, sr / 3, 1.7 + 0.6 * pitch_norm),
         SynthVoice::StringEnsemble => (sr * 18 / 100, sr * 9 / 20, 0.14),
         SynthVoice::SlowStrings => (sr * 30 / 100, sr * 11 / 20, 0.10),
         SynthVoice::PizzicatoStrings => (120, sr / 5, 5.2),
@@ -136,8 +137,8 @@ pub(crate) fn render_pitched_note(
         SynthVoice::OrchestralHarp => (130, sr * 7 / 10, 2.5),
         SynthVoice::Celesta => (100, sr / 2, 3.1),
         SynthVoice::Marimba => (80, sr / 6, 5.8),
-        SynthVoice::FingerBass => (260, sr / 10, 2.0),
-        SynthVoice::AcousticBass => (220, sr / 8, 3.2),
+        SynthVoice::FingerBass => (240, sr / 10, 1.8),
+        SynthVoice::AcousticBass => (200, sr / 8, 2.8),
         SynthVoice::SynthBass => (160, sr / 12, 1.4),
         SynthVoice::SoloViolin => (sr * 9 / 100, sr / 5, 0.12),
         SynthVoice::Flute => (sr * 45 / 1000, sr / 7, 0.14),
@@ -154,51 +155,92 @@ pub(crate) fn render_pitched_note(
         let k = f - start;
         let t = k as f64 / sr_f;
         let env = if k < attack {
-            k as f64 / attack.max(1) as f64
+            let x = k as f64 / attack.max(1) as f64;
+            x * (2.0 - x)
         } else if k < note_len {
-            (-sustain_decay * (k - attack) as f64 / sr_f).exp()
+            let dt = (k - attack) as f64 / sr_f;
+            // Two-stage acoustic decay: crisp initial prompt sound settling into warm sustain
+            if matches!(voice, SynthVoice::GrandPiano | SynthVoice::BrightPiano) {
+                0.38 * (-sustain_decay * 2.6 * dt).exp() + 0.62 * (-sustain_decay * 0.72 * dt).exp()
+            } else {
+                (-sustain_decay * dt).exp()
+            }
         } else {
             let rel_k = (k - note_len) as f64;
-            let base_e = (-sustain_decay * note_len.saturating_sub(attack) as f64 / sr_f).exp();
-            base_e * (1.0 - rel_k / release.max(1) as f64).max(0.0)
+            let dt = note_len.saturating_sub(attack) as f64 / sr_f;
+            let base_e = if matches!(voice, SynthVoice::GrandPiano | SynthVoice::BrightPiano) {
+                0.38 * (-sustain_decay * 2.6 * dt).exp() + 0.62 * (-sustain_decay * 0.72 * dt).exp()
+            } else {
+                (-sustain_decay * dt).exp()
+            };
+            let rel_frac = (1.0 - rel_k / release.max(1) as f64).max(0.0);
+            base_e * rel_frac * rel_frac
         };
         let phase = TAU * freq * t;
-        let sample = synth_sample(voice, freq, phase, t, brightness, &mut rng) * env;
+        let sample = synth_sample(voice, freq, pitch_norm, phase, t, brightness, &mut rng) * env;
         let out = sample as f32 * amp;
         stereo[f * 2] += out * pan_l;
         stereo[f * 2 + 1] += out * pan_r;
     }
 }
 
+fn piano_sample(freq: f64, pitch_norm: f64, t: f64, b_scale: f64, rng: &mut u32) -> f64 {
+    // Real piano soundboards radiate harmonics 2..6 strongly in the bass/baritone range
+    // while upper octaves are fundamental-dominant with brisk harmonic roll-off.
+    let low_richness = 1.0 - pitch_norm;
+    let inharm = 0.00018 + 0.00032 * pitch_norm;
+    let weights: [f64; 7] = [
+        0.24 + 0.28 * pitch_norm,
+        0.34 - 0.06 * pitch_norm,
+        0.22 * (0.45 + 0.75 * low_richness),
+        0.14 * (0.30 + 0.90 * low_richness),
+        0.085 * (0.20 + 0.95 * low_richness),
+        0.050 * (0.12 + 1.00 * low_richness),
+        0.028 * (0.05 + 1.00 * low_richness),
+    ];
+    let mut sum = 0.0;
+    for (idx, &w) in weights.iter().enumerate() {
+        let n = (idx + 1) as f64;
+        let f_n = freq * n * (1.0 + 0.5 * inharm * n * n);
+        if f_n > 7_500.0 {
+            break;
+        }
+        let decay = if idx == 0 {
+            1.0
+        } else {
+            (-(1.1 + 1.05 * n * (0.7 + 0.6 * pitch_norm)) * t).exp() * b_scale
+        };
+        let p = TAU * f_n * t;
+        let s = if idx < 2 {
+            // Subtle trichord unison warmth on fundamental & 2nd partial
+            0.70 * p.sin() + 0.30 * (TAU * (f_n * 1.00055) * t).sin()
+        } else {
+            p.sin()
+        };
+        sum += w * decay * s;
+    }
+    // Brief felt hammer attack thump (< 15 ms) for crisp note articulation
+    if t < 0.04 {
+        *rng = rng.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+        let noise = (f64::from(*rng >> 16) / 32768.0) - 1.0;
+        let hammer_env = (-95.0 * t).exp() * 0.075 * b_scale;
+        sum += hammer_env * (0.65 * noise + 0.35 * (TAU * (freq * 3.1 + 220.0) * t).sin());
+    }
+    sum * 1.12
+}
+
 fn synth_sample(
     voice: SynthVoice,
     freq: f64,
+    pitch_norm: f64,
     phase: f64,
     t: f64,
     brightness: f64,
     rng: &mut u32,
 ) -> f64 {
     match voice {
-        SynthVoice::GrandPiano => {
-            let h = (-4.0 * t).exp();
-            let unison = (TAU * (freq * 1.0008) * t).sin();
-            let hammer = (-58.0 * t).exp() * 0.10 * brightness;
-            0.46 * phase.sin()
-                + 0.16 * unison
-                + 0.24 * (2.0 * phase).sin() * h * brightness
-                + 0.11 * (3.0 * phase).sin() * h * h * brightness
-                + 0.05 * (4.0 * phase).sin() * h * h * brightness
-                + hammer * (5.0 * phase).sin()
-        }
-        SynthVoice::BrightPiano => {
-            let h = (-3.0 * t).exp();
-            let hammer = (-48.0 * t).exp() * 0.13 * brightness;
-            0.50 * phase.sin()
-                + 0.26 * (2.0 * phase).sin() * h * brightness
-                + 0.15 * (3.0 * phase).sin() * h * brightness
-                + 0.09 * (4.0 * phase).sin() * h * h * brightness
-                + hammer * (6.0 * phase).sin()
-        }
+        SynthVoice::GrandPiano => piano_sample(freq, pitch_norm, t, brightness, rng),
+        SynthVoice::BrightPiano => piano_sample(freq, pitch_norm, t, brightness * 1.18, rng),
         SynthVoice::RhodesEp => {
             let trem = 0.85 + 0.15 * (TAU * 4.5 * t).sin();
             let tine = (-5.8 * t).exp();
@@ -226,13 +268,22 @@ fn synth_sample(
                 * 0.82
         }
         SynthVoice::SteelGuitar => {
-            let b1 = (-3.2 * t).exp();
-            let b2 = (-7.0 * t).exp();
-            0.54 * phase.sin()
-                + 0.26 * (2.0 * phase).sin() * b1 * brightness
-                + 0.16 * (3.0 * phase).sin() * b2 * brightness
-                + 0.10 * (4.0 * phase).sin() * b2 * b2 * brightness
+            let b1 = (-2.6 * t).exp();
+            let b2 = (-5.8 * t).exp();
+            let pick = if t < 0.02 {
+                *rng = rng.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+                let n = (f64::from(*rng >> 16) / 32768.0) - 1.0;
+                (-110.0 * t).exp() * 0.06 * brightness * n
+            } else {
+                0.0
+            };
+            (0.46 * phase.sin()
+                + 0.30 * (2.0 * phase).sin() * b1 * brightness
+                + 0.18 * (3.0 * phase).sin() * b2 * brightness
+                + 0.11 * (4.0 * phase).sin() * b2 * b2 * brightness
                 + 0.06 * (5.0 * phase).sin() * b2 * b2 * brightness
+                + pick)
+                * 1.25
         }
         SynthVoice::NylonGuitar => {
             let b1 = (-3.8 * t).exp();
@@ -541,7 +592,10 @@ pub(crate) fn apply_stereo_room(role: TrackRole, stereo: &mut [f32]) {
     let mut l2 = vec![0.0f32; 1987];
     let mut r1 = vec![0.0f32; 1451];
     let mut r2 = vec![0.0f32; 2113];
+    let mut ap_l = vec![0.0f32; 227];
+    let mut ap_r = vec![0.0f32; 347];
     let (mut i_l1, mut i_l2, mut i_r1, mut i_r2) = (0usize, 0usize, 0usize, 0usize);
+    let (mut i_apl, mut i_apr) = (0usize, 0usize);
     let (mut lp_l1, mut lp_l2, mut lp_r1, mut lp_r2) = (0.0f32, 0.0f32, 0.0f32, 0.0f32);
 
     let frames = stereo.len() / 2;
@@ -554,13 +608,21 @@ pub(crate) fn apply_stereo_room(role: TrackRole, stereo: &mut [f32]) {
         let d_r1 = r1[i_r1];
         let d_r2 = r2[i_r2];
 
-        lp_l1 = 0.62 * lp_l1 + 0.38 * d_l1;
-        lp_l2 = 0.62 * lp_l2 + 0.38 * d_l2;
-        lp_r1 = 0.62 * lp_r1 + 0.38 * d_r1;
-        lp_r2 = 0.62 * lp_r2 + 0.38 * d_r2;
+        lp_l1 = 0.66 * lp_l1 + 0.34 * d_l1;
+        lp_l2 = 0.66 * lp_l2 + 0.34 * d_l2;
+        lp_r1 = 0.66 * lp_r1 + 0.34 * d_r1;
+        lp_r2 = 0.66 * lp_r2 + 0.34 * d_r2;
 
-        let wet_l = 0.5 * (lp_l1 + lp_l2);
-        let wet_r = 0.5 * (lp_r1 + lp_r2);
+        let raw_l = 0.5 * (lp_l1 + lp_l2);
+        let raw_r = 0.5 * (lp_r1 + lp_r2);
+
+        // 1-stage Schroeder allpass diffusion smooths comb resonances into a warm room tail
+        let z_l = ap_l[i_apl];
+        let wet_l = -0.5 * raw_l + z_l;
+        ap_l[i_apl] = raw_l + 0.5 * wet_l;
+        let z_r = ap_r[i_apr];
+        let wet_r = -0.5 * raw_r + z_r;
+        ap_r[i_apr] = raw_r + 0.5 * wet_r;
 
         l1[i_l1] = in_l + feedback * (lp_l1 + cross * lp_r1);
         l2[i_l2] = in_l + feedback * (lp_l2 + cross * lp_r2);
@@ -571,6 +633,8 @@ pub(crate) fn apply_stereo_room(role: TrackRole, stereo: &mut [f32]) {
         i_l2 = (i_l2 + 1) % l2.len();
         i_r1 = (i_r1 + 1) % r1.len();
         i_r2 = (i_r2 + 1) % r2.len();
+        i_apl = (i_apl + 1) % ap_l.len();
+        i_apr = (i_apr + 1) % ap_r.len();
 
         let out_l = in_l * dry + wet_l * wet;
         let out_r = in_r * dry + wet_r * wet;

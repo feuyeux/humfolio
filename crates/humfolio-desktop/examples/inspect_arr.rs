@@ -171,6 +171,82 @@ fn main() -> std::result::Result<(), Box<dyn std::error::Error>> {
         )?;
         println!("{bus:?} peak {} rms {}", render.peak_abs, render.rms_db);
     }
+
+    let names = [
+        "C", "C#", "D", "D#", "E", "F", "F#", "G", "G#", "A", "A#", "B",
+    ];
+    println!(
+        "pickup {} bar_ticks {} melody notes:",
+        mel.pickup_ticks(),
+        mel.meter().bar_ticks()
+    );
+    let mut prev_end = mel.pickup_ticks();
+    for n in mel.notes() {
+        println!(
+            "  {:4} {:3} gap{:4} dur{:4} {}",
+            n.onset_tick,
+            names[(n.pitch % 12) as usize],
+            n.onset_tick.saturating_sub(prev_end),
+            n.duration_tick,
+            n.pitch
+        );
+        prev_end = n.onset_tick + n.duration_tick;
+    }
+    let styles = [Style::PianoBallad, Style::LightPop, Style::AcousticGuitar];
+    for st in styles {
+        let a = generate_arrangement(
+            &mel,
+            &ArrangeParams {
+                style: st,
+                seed: 2,
+                arrangement_id: format!("{:?}", st),
+                fixed_bars: vec![],
+                target_bars: vec![],
+                parent: None,
+                created_at: 0,
+            },
+        )?;
+        println!("=== {:?} key {:?} ===", st, estimate_key_signature(&mel));
+        for c in &a.chords {
+            println!(
+                "slot bar {} on {} dur {} {}",
+                c.bar_index,
+                c.onset_tick,
+                c.duration_tick,
+                c.chord.display_name(false)
+            );
+        }
+        for tr in &a.tracks {
+            println!(
+                "{:?} vel {}..{} gain {}",
+                tr.role,
+                tr.events.iter().map(|e| e.velocity).min().unwrap_or(0),
+                tr.events.iter().map(|e| e.velocity).max().unwrap_or(0),
+                tr.gain_db
+            );
+            for c in &a.chords {
+                let evs: Vec<_> = tr
+                    .events
+                    .iter()
+                    .filter(|e| {
+                        e.onset_tick >= c.onset_tick
+                            && e.onset_tick < c.onset_tick + c.duration_tick
+                    })
+                    .collect();
+                let mut line = format!("  b{}+{}: ", c.bar_index, c.onset_tick);
+                for e in evs {
+                    line += &format!(
+                        "{}+{}(v{}) ",
+                        e.onset_tick - c.onset_tick,
+                        e.pitch,
+                        e.velocity
+                    );
+                }
+                println!("{}", line);
+            }
+        }
+    }
+
     let lead = render_melody_only_offline(
         &mel,
         PlaybackMode::SteadyTempo,

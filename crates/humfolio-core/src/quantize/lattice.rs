@@ -17,8 +17,35 @@ fn release_cost(start: u64, next: u64, ideal: f64) -> (u64, f64) {
 }
 
 pub(super) fn solve(raw: &[RawNote], frames_per_grid: f64, grid_ticks: u64) -> Vec<(u64, u64)> {
+    if raw.len() <= 1 || grid_ticks >= 240 {
+        return solve_with_phase(raw, frames_per_grid, grid_ticks, 0.0).0;
+    }
+    // Search small global phase adjustments (within +/- 0.75 grid units, keeping raw[0] at slot 0)
+    // so slight timing offset on the very first syllable does not push an entire eighth-note phrase
+    // onto odd sixteenth-note (.25 / .75) offbeats.
+    let mut best_path = Vec::new();
+    let mut best_cost = f64::INFINITY;
+    for step in -3i32..=3 {
+        let phase = f64::from(step) * 0.25;
+        let (path, cost) = solve_with_phase(raw, frames_per_grid, grid_ticks, phase);
+        // Tiny preference for zero phase shift when costs tie (keeps exact synthetic alignments)
+        let total = cost + 0.04 * phase * phase;
+        if total < best_cost {
+            best_cost = total;
+            best_path = path;
+        }
+    }
+    best_path
+}
+
+fn solve_with_phase(
+    raw: &[RawNote],
+    frames_per_grid: f64,
+    grid_ticks: u64,
+    phase_shift: f64,
+) -> (Vec<(u64, u64)>, f64) {
     let origin = raw[0].start_frame;
-    let slot = |frame: u64| (frame - origin) as f64 / frames_per_grid;
+    let slot = |frame: u64| ((frame - origin) as f64 / frames_per_grid + phase_shift).max(0.0);
     let mut layers = vec![vec![State {
         slot: 0,
         cost: 0.0,
@@ -31,6 +58,11 @@ pub(super) fn solve(raw: &[RawNote], frames_per_grid: f64, grid_ticks: u64) -> V
         let previous = &layers[i];
         // Always include a reachable slot for very dense consecutive attacks.
         let earliest = previous[0].slot + 1;
+        let prev_gap = (pair[1].start_frame - pair[0].start_frame) as f64 / frames_per_grid;
+        let next_gap = raw.get(i + 2).map_or(2.0, |n| {
+            (n.start_frame - pair[1].start_frame) as f64 / frames_per_grid
+        });
+        let slow_context = prev_gap >= 1.65 && next_gap >= 1.65;
         let mut next = Vec::with_capacity(5);
         for candidate in base.saturating_sub(2).max(earliest)..=(base + 2).max(earliest) {
             let mut best = State {
@@ -41,6 +73,8 @@ pub(super) fn solve(raw: &[RawNote], frames_per_grid: f64, grid_ticks: u64) -> V
             };
             let sync = if (candidate * grid_ticks).is_multiple_of(240) {
                 0.0
+            } else if slow_context {
+                POLICY.quantize_sync_cost * 3.0
             } else {
                 POLICY.quantize_sync_cost
             };
@@ -89,7 +123,7 @@ pub(super) fn solve(raw: &[RawNote], frames_per_grid: f64, grid_ticks: u64) -> V
         state = s.previous;
     }
     path.reverse();
-    path
+    (path, best_cost)
 }
 
 /// Fit a smoothly accelerating/decelerating pulse only when all intervals

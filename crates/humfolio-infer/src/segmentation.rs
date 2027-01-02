@@ -21,6 +21,7 @@ pub(super) struct Segment {
     pub deviation: f32,
     pub vibrato: bool,
     pub octave_glitch: bool,
+    reattack_before: bool,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -55,7 +56,7 @@ fn weighted_median(vals: &[f32], weights: &[f32]) -> f32 {
 }
 
 /// Stability- and energy-weighted plateau pitch estimator: strongly downweights onset scoops,
-/// legato glides, and weak breath tails so notes reflect the steady vocal plateau.
+/// legato glides, loud consonant bursts, and weak breath tails so notes reflect the steady vocal plateau.
 fn stable_pitch(pitch: &[f32], energy: &[f32]) -> f32 {
     let n = pitch.len();
     if n == 0 {
@@ -65,6 +66,8 @@ fn stable_pitch(pitch: &[f32], energy: &[f32]) -> f32 {
         return pitch.iter().sum::<f32>() / n as f32;
     }
     let margin = (n / 10).clamp(1, 4).min((n - 1) / 2);
+    let peak_rms = peak(&energy[margin..(n - margin).min(energy.len())]).max(1e-4);
+    let tail_start = margin + ((n - 2 * margin) * 65 / 100);
     let mut vals = Vec::with_capacity(n - 2 * margin);
     let mut weights = Vec::with_capacity(n - 2 * margin);
     for k in margin..(n - margin) {
@@ -72,7 +75,18 @@ fn stable_pitch(pitch: &[f32], energy: &[f32]) -> f32 {
         let next = pitch[(k + 1).min(n - 1)];
         let slope = 0.5 * (next - prev);
         let rms = energy.get(k).copied().unwrap_or(0.05).max(1e-4);
-        let w = (rms * rms) / (1.0 + (slope.abs() / 0.12).powi(2));
+        let rel_rms = (rms / peak_rms).clamp(0.05, 1.0);
+        // Linear energy weighting prevents a brief loud syllable attack from overriding
+        // a longer steady vowel plateau, while downweighting fading release tails.
+        let mut energy_w = if rel_rms < 0.35 {
+            rel_rms * 0.4
+        } else {
+            rel_rms
+        };
+        if k >= tail_start && rel_rms < 0.72 {
+            energy_w *= 0.35;
+        }
+        let w = energy_w / (1.0 + (slope.abs() / 0.10).powi(2));
         vals.push(pitch[k]);
         weights.push(w);
     }
@@ -83,7 +97,7 @@ fn stable_pitch(pitch: &[f32], energy: &[f32]) -> f32 {
 /// rather than a distinct held note.
 fn is_onset_scoop(seg_pitch: &[f32], next_center: f32) -> bool {
     let n = seg_pitch.len();
-    if n > 20 {
+    if n > 13 {
         return false;
     }
     if n < 4 {
@@ -101,9 +115,9 @@ fn is_onset_scoop(seg_pitch: &[f32], next_center: f32) -> bool {
     let end_p = seg_pitch[(n - edge)..].iter().sum::<f32>() / edge as f32;
     let start_dist = (next_center - start_p).abs();
     let end_dist = (next_center - end_p).abs();
-    let moves_toward_next = end_dist + 0.55 < start_dist && end_dist < start_dist * 0.62;
+    let moves_toward_next = end_dist + 0.35 < start_dist && end_dist < start_dist * 0.65;
     let flat_ratio = flat_frames as f32 / n as f32;
-    flat_frames < 4 || (moves_toward_next && flat_frames <= 7 && flat_ratio < 0.44)
+    flat_frames < 4 || (moves_toward_next && flat_frames <= 6 && flat_ratio < 0.48)
 }
 
 /// Detect whether a short interior fragment is a monotonic portamento bridge between two
@@ -148,7 +162,7 @@ fn is_release_tail(
     prev_energy: &[f32],
 ) -> bool {
     let n = tail_pitch.len();
-    if n > 14 || prev_energy.is_empty() || tail_energy.is_empty() {
+    if n > 18 || prev_energy.is_empty() || tail_energy.is_empty() {
         return false;
     }
     if n < 3 {
@@ -156,7 +170,7 @@ fn is_release_tail(
     }
     let prev_rms = prev_energy.iter().sum::<f32>() / prev_energy.len() as f32;
     let tail_rms = tail_energy.iter().sum::<f32>() / tail_energy.len() as f32;
-    if prev_rms <= 1e-6 || tail_rms >= prev_rms * 0.55 {
+    if prev_rms <= 1e-6 || tail_rms >= prev_rms * 0.72 {
         return false;
     }
     let mut flat_frames = 0usize;
@@ -166,7 +180,10 @@ fn is_release_tail(
         }
     }
     let tail_center = stable_pitch(tail_pitch, tail_energy);
-    flat_frames < 5 || (tail_rms < prev_rms * 0.45 && tail_center < prev_center)
+    let small_downward_sag = tail_center < prev_center && (prev_center - tail_center) <= 1.25;
+    (tail_rms < prev_rms * 0.55 && flat_frames < 5)
+        || (tail_rms < prev_rms * 0.45 && tail_center < prev_center)
+        || (small_downward_sag && tail_rms < prev_rms * 0.72 && n <= 18)
 }
 
 fn attack_strength(energy: &[f32], i: usize) -> f32 {
@@ -377,7 +394,7 @@ fn segment_voiced_run(
     flux: &[f32],
     energy: &[f32],
     preset: TranscriptionSensitivity,
-) -> Vec<(usize, usize)> {
+) -> Vec<(usize, usize, bool)> {
     let n = pitch.len();
     let (min_seg, dip_thresh) = match preset {
         TranscriptionSensitivity::Gentle => (11usize, 0.44_f32),
@@ -416,7 +433,7 @@ fn segment_voiced_run(
         // Reject a leading valley caused by an onset vocal scoop rather than a distinct syllable
         let right_end = (i + 25).min(n);
         let right_center = stable_pitch(&pitch[i..right_end], &energy[i..right_end]);
-        if i <= 20 && is_onset_scoop(&pitch[..i], right_center) {
+        if i <= 13 && is_onset_scoop(&pitch[..i], right_center) {
             continue;
         }
         forced_cuts.push(i);
@@ -433,16 +450,65 @@ fn segment_voiced_run(
         } else {
             SpanEnd::Reattack
         };
-        for (s, e) in segment_pitch_dp(&pitch[a0..b0], &energy[a0..b0], end_kind, preset, min_seg) {
-            spans.push((a0 + s, a0 + e));
+        for (idx, (s, e)) in
+            segment_pitch_dp(&pitch[a0..b0], &energy[a0..b0], end_kind, preset, min_seg)
+                .into_iter()
+                .enumerate()
+        {
+            spans.push((a0 + s, a0 + e, idx == 0));
         }
     }
     spans
 }
 
-/// Second pass: estimate uniform tuning and resolve adjacent unisons.
-/// A key signature must never influence which side of a semitone is heard.
-fn resolve_midi_pitches(segments: &mut [Segment]) {
+/// Detect a dominant 7-note diatonic scale from confident (non-boundary) sung notes only.
+/// Returns `Some(scale_mask)` when confident notes strongly agree on a diatonic collection
+/// (>= 82% of confident duration in-scale), so chromatic / atonal melodies remain untouched.
+fn confident_diatonic_mask(segments: &[Segment], weights: &[f32]) -> Option<u16> {
+    if segments.len() < 6 {
+        return None;
+    }
+    const MAJOR_INTERVALS: [u8; 7] = [0, 2, 4, 5, 7, 9, 11];
+    let mut pc_w = [0.0_f64; 12];
+    let mut total_w = 0.0_f64;
+    let mut confident_count = 0usize;
+    for (seg, &w) in segments.iter().zip(weights.iter()) {
+        let nearest = seg.pitch.round();
+        if (seg.pitch - nearest).abs() <= 0.28 {
+            let pc = (nearest.clamp(0.0, 127.0) as u8 % 12) as usize;
+            pc_w[pc] += f64::from(w);
+            total_w += f64::from(w);
+            confident_count += 1;
+        }
+    }
+    if confident_count < 4 || total_w <= 1e-6 {
+        return None;
+    }
+    let mut best_mask = 0u16;
+    let mut best_in = 0.0_f64;
+    for tonic in 0..12u8 {
+        let mut mask = 0u16;
+        let mut in_w = 0.0_f64;
+        for &iv in &MAJOR_INTERVALS {
+            let pc = (tonic + iv) % 12;
+            mask |= 1u16 << pc;
+            in_w += pc_w[pc as usize];
+        }
+        if in_w > best_in {
+            best_in = in_w;
+            best_mask = mask;
+        }
+    }
+    if best_in / total_w >= 0.82 {
+        Some(best_mask)
+    } else {
+        None
+    }
+}
+
+/// Second pass: estimate uniform tuning, break quarter-tone boundary ties cleanly, and resolve adjacent unisons.
+/// Confident chromatic notes (`|pitch - round(pitch)| < 0.28`) are never altered (`I-03`).
+fn resolve_midi_pitches(segments: &mut Vec<Segment>) {
     if segments.is_empty() {
         return;
     }
@@ -473,7 +539,28 @@ fn resolve_midi_pitches(segments: &mut [Segment]) {
         }
     }
 
-    let round_pitch = |p: f32| p.round().clamp(0.0, 127.0) as u8;
+    let scale_mask = confident_diatonic_mask(segments, &weights);
+    let round_pitch = |p: f32| -> u8 {
+        let nearest = p.round().clamp(0.0, 127.0) as u8;
+        if let Some(mask) = scale_mask {
+            let dist = (p - f32::from(nearest)).abs();
+            // Only break genuine quarter-tone boundary ambiguities (within 22 cents of midpoint)
+            // when exactly one neighboring semitone belongs to the confident diatonic scale.
+            if dist >= 0.28 {
+                let lo = p.floor().clamp(0.0, 127.0) as u8;
+                let hi = p.ceil().clamp(0.0, 127.0) as u8;
+                let lo_in = (mask & (1u16 << (lo % 12))) != 0;
+                let hi_in = (mask & (1u16 << (hi % 12))) != 0;
+                if lo_in && !hi_in {
+                    return lo;
+                }
+                if hi_in && !lo_in {
+                    return hi;
+                }
+            }
+        }
+        nearest
+    };
 
     // 2. Consecutive near-unison consistency
     let mut i = 0;
@@ -510,6 +597,28 @@ fn resolve_midi_pitches(segments: &mut [Segment]) {
         }
         i = j;
     }
+
+    // 3. Merge contiguous same-pitch segments that were split only by pitch-DP (no re-attack or gap).
+    let mut merged: Vec<Segment> = Vec::with_capacity(segments.len());
+    for seg in segments.drain(..) {
+        if let Some(prev) = merged.last_mut() {
+            if !seg.reattack_before
+                && prev.frames.end == seg.frames.start
+                && prev.midi_pitch == seg.midi_pitch
+            {
+                let w1 = prev.frames.len() as f32;
+                let w2 = seg.frames.len() as f32;
+                prev.frames.end = seg.frames.end;
+                prev.pitch = (prev.pitch * w1 + seg.pitch * w2) / (w1 + w2).max(1.0);
+                prev.deviation = prev.deviation.min(seg.deviation);
+                prev.vibrato |= seg.vibrato;
+                prev.octave_glitch |= seg.octave_glitch;
+                continue;
+            }
+        }
+        merged.push(seg);
+    }
+    *segments = merged;
 }
 
 pub(super) fn segment(
@@ -537,7 +646,7 @@ pub(super) fn segment(
         let rms = &energy[start..i];
         let glitches = repair_octaves(&mut pitch, rms);
         let spans = segment_voiced_run(&pitch, &flux[start..i], rms, preset);
-        for (a, b) in spans {
+        for (a, b, reattack_before) in spans {
             if b.saturating_sub(a) < preset.min_note_frames().min(6) {
                 continue;
             }
@@ -577,6 +686,7 @@ pub(super) fn segment(
                 deviation: variance.sqrt(),
                 vibrato: reversals >= 3,
                 octave_glitch: glitches.iter().any(|f| (a..b).contains(f)),
+                reattack_before,
             });
         }
     }

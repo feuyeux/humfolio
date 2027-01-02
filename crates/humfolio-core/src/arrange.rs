@@ -8,16 +8,16 @@ mod review;
 use std::collections::BTreeSet;
 
 use crate::arrange_patterns::{
-    render_role_bar, BarRenderCtx, BassPresence, MelodyActivity, PhrasePos,
+    render_role_bar, BarRenderCtx, BassPresence, MelodyActivity, MelodyShape, PhrasePos,
 };
 use crate::{
     default_instrumentation_for_style, ArrangeDensity, Arrangement, ArrangementTrack,
     BackingTrackSpec, ChordQuality, ChordSlot, ChordSymbol, ErrorCode, HarmonyFlavor,
-    HumfolioError, KeyMode, KeySignature, Melody, Result, Style, TrackRole, TrackTimbre,
+    HumfolioError, KeyMode, KeySignature, Melody, Result, ScoreNote, Style, TrackRole, TrackTimbre,
     TICKS_PER_QUARTER,
 };
 
-pub const TEMPLATE_VERSION: &str = "1.4.0";
+pub const TEMPLATE_VERSION: &str = "1.5.0";
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum FreezeMode {
@@ -65,14 +65,14 @@ pub fn estimate_key_signature(melody: &Melody) -> KeySignature {
     let last_idx = melody.notes().len().saturating_sub(1);
 
     for (idx, n) in melody.notes().iter().enumerate() {
-        let dur_beats = n.duration_tick as f64 / TICKS_PER_QUARTER as f64;
+        let dur_beats = (n.duration_tick as f64 / TICKS_PER_QUARTER as f64).min(2.0);
         let rel = n.onset_tick.saturating_sub(pickup);
         let strong_bonus = if rel.is_multiple_of(bar_ticks) {
-            1.4
+            1.3
         } else {
             1.0
         };
-        let cadence_bonus = if idx == last_idx { 2.0 } else { 1.0 };
+        let cadence_bonus = if idx == last_idx { 1.35 } else { 1.0 };
         pc_weights[(n.pitch % 12) as usize] += dur_beats * strong_bonus * cadence_bonus;
     }
 
@@ -92,12 +92,24 @@ pub fn estimate_key_signature(melody: &Melody) -> KeySignature {
             let mut score = 0.0;
             for (pc, &w) in pc_weights.iter().enumerate() {
                 let pc_u8 = pc as u8;
+                let triad_intervals: [u8; 3] = match mode {
+                    KeyMode::Major => [0, 4, 7],
+                    KeyMode::Minor => [0, 3, 7],
+                };
+                let rel_pc = (pc_u8 + 12 - tonic) % 12;
                 if pc_u8 == tonic {
                     score += w * 1.6;
                 } else if pc_u8 == (tonic + 7) % 12 {
                     score += w * 1.2;
                 } else if scale.contains(&pc_u8) {
                     score += w * 1.0;
+                    if triad_intervals.contains(&rel_pc) {
+                        score += w * 0.3;
+                    }
+                } else if mode == KeyMode::Minor && pc_u8 == (tonic + 11) % 12 {
+                    score += w * 0.25;
+                } else if mode == KeyMode::Minor && pc_u8 == (tonic + 9) % 12 {
+                    score += w * 0.15;
                 } else {
                     score -= w * 0.9;
                 }
@@ -279,7 +291,20 @@ pub fn generate_arrangement_with_options(
                         prev_c
                     };
                     let tr = chord_transition(previous, cand, key, params.style, harmony_profile);
-                    let sc = dp[t - 1][p_idx] + tr;
+                    // Penalize sterile 2-chord ping-ponging (A -> B -> A) on non-final bars
+                    // so multi-bar phrases develop genuine harmonic movement.
+                    let ping_pong_pen =
+                        if t >= 2 && t + 1 < n_bars && previous.root_pc != cand.root_pc {
+                            let prev_prev = candidates[back[t - 1][p_idx]];
+                            if prev_prev.root_pc == cand.root_pc {
+                                0.55
+                            } else {
+                                0.0
+                            }
+                        } else {
+                            0.0
+                        };
+                    let sc = dp[t - 1][p_idx] + tr - ping_pong_pen;
                     if sc > best_prev {
                         best_prev = sc;
                         best_p = p_idx;
@@ -659,6 +684,120 @@ fn resolve_instrumentation(
     Ok(deduped)
 }
 
+fn melody_shape(
+    bar_notes: &[ScoreNote],
+    all_notes: &[ScoreNote],
+    start: u64,
+    span: u64,
+    phrase_idx: u32,
+) -> MelodyShape {
+    let (gmin, gmax) = all_notes.iter().fold((127u8, 0u8), |(lo, hi), n| {
+        (lo.min(n.pitch), hi.max(n.pitch))
+    });
+    if bar_notes.is_empty() || span == 0 {
+        return MelodyShape {
+            contour: 0,
+            peak_off: 0,
+            gap_off: 0,
+            gap_len: span.min(960),
+            energy: 0,
+            climax: false,
+        };
+    }
+
+    let mut dur_sum = 0u64;
+    let mut pos_sum = 0f64;
+    for n in bar_notes {
+        let d = n.duration_tick.min(span);
+        let pos = if gmax > gmin {
+            f64::from(n.pitch.saturating_sub(gmin)) * 100.0 / f64::from(gmax - gmin)
+        } else {
+            50.0
+        };
+        pos_sum += pos * d as f64;
+        dur_sum += d;
+    }
+    let rel_pitch = if dur_sum > 0 {
+        pos_sum / dur_sum as f64
+    } else {
+        50.0
+    };
+
+    let first_pitch = bar_notes[0].pitch;
+    let last_note = bar_notes
+        .iter()
+        .max_by_key(|n| (n.onset_tick, n.pitch))
+        .unwrap_or(&bar_notes[bar_notes.len() - 1]);
+    let last_pitch = last_note.pitch;
+    let diff = i16::from(last_pitch) - i16::from(first_pitch);
+    let contour = if diff > 1 {
+        1
+    } else if diff < -1 {
+        -1
+    } else {
+        0
+    };
+
+    let peak_note = bar_notes.iter().max_by_key(|n| (n.pitch, n.duration_tick));
+    let peak_off = peak_note
+        .map(|n| {
+            n.onset_tick
+                .saturating_sub(start)
+                .min(span.saturating_sub(1))
+        })
+        .unwrap_or(0);
+    let climax = bar_notes.iter().any(|n| n.pitch >= gmax.saturating_sub(1));
+
+    // Real breath windows inside this chord slot, quantized inward to 16th-note bounds.
+    let mut covered: Vec<(u64, u64)> = bar_notes
+        .iter()
+        .filter_map(|n| {
+            let ns = n.onset_tick.max(start).min(start + span) - start;
+            let ne = (n.onset_tick + n.duration_tick)
+                .min(start + span)
+                .saturating_sub(start);
+            (ne > ns).then_some((ns, ne))
+        })
+        .collect();
+    covered.sort_unstable_by_key(|c| c.0);
+
+    let mut gaps: Vec<(u64, u64)> = Vec::new();
+    let mut cursor = 0u64;
+    for (cs, ce) in covered {
+        if cs > cursor {
+            gaps.push((cursor, cs));
+        }
+        cursor = cursor.max(ce);
+    }
+    if cursor < span {
+        gaps.push((cursor, span));
+    }
+
+    let mut best_gap = (0u64, 0u64, 0u64);
+    for (gs, ge) in gaps {
+        let g0 = gs.div_ceil(120) * 120;
+        let g1 = (ge / 120) * 120;
+        if g1 > g0 && g1 - g0 >= 240 {
+            let len = g1 - g0;
+            if (len, g0) > (best_gap.2, best_gap.1) {
+                best_gap = (g0, len, len);
+            }
+        }
+    }
+
+    let energy = ((rel_pitch - 50.0) / 10.0) as i16
+        + if climax { 4 } else { 0 }
+        + i16::from(phrase_idx >= 1);
+    MelodyShape {
+        contour,
+        peak_off,
+        gap_off: best_gap.0,
+        gap_len: best_gap.1,
+        energy: energy.clamp(-4, 10),
+        climax,
+    }
+}
+
 #[expect(
     clippy::too_many_arguments,
     reason = "internal track builder threads arrangement context, freeze mode, and bass presence explicitly"
@@ -713,55 +852,37 @@ fn build_track_with_local_freeze(
             PhrasePos::Inner
         };
 
-        let beats = slot.duration_tick / TICKS_PER_QUARTER;
+        let span = slot.duration_tick;
         let notes = melody.notes();
-        let slot_end = slot.onset_tick + slot.duration_tick;
-        let first = notes.partition_point(|n| n.onset_tick < slot.onset_tick);
+        let slot_end = slot.onset_tick + span;
+        let first = notes.partition_point(|n| n.onset_tick + n.duration_tick <= slot.onset_tick);
         let last = notes.partition_point(|n| n.onset_tick < slot_end);
         let bar_notes = &notes[first..last];
-        let busy = bar_notes.len() > beats as usize || melody.bpm() >= 140;
-        let half_tick = slot.onset_tick + slot.duration_tick / 2;
-        let has_second_half_onset = bar_notes.iter().any(|n| n.onset_tick >= half_tick);
-        let activity = if busy {
-            MelodyActivity::Busy
-        } else if !has_second_half_onset {
+        let shape = melody_shape(bar_notes, notes, slot.onset_tick, span, phrase_idx);
+        let note_density = bar_notes.len() as f64 * TICKS_PER_QUARTER as f64 / span as f64;
+        let busy = note_density > 2.4 || melody.bpm() >= 150;
+        let activity = if shape.gap_len >= 360 {
             MelodyActivity::OpenTail
+        } else if busy {
+            MelodyActivity::Busy
         } else {
             MelodyActivity::Calm
         };
-        let bar_melody_center = if bar_notes.is_empty() {
-            None
-        } else {
-            let sum: u32 = bar_notes.iter().map(|n| u32::from(n.pitch)).sum();
-            Some((sum / bar_notes.len() as u32) as u8)
-        };
-        let prev_chord = chords[..slot_idx]
-            .iter()
-            .rev()
-            .find(|c| c.bar_index != bar)
-            .map(|c| c.chord);
         let next_chord = chords.get(slot_idx + 1).map(|c| c.chord);
-
-        let acoustic = params.style == Style::AcousticGuitar;
-        let eff_density = if busy && density == ArrangeDensity::Balanced && !acoustic {
-            ArrangeDensity::Sparse
-        } else {
-            density
-        };
 
         let ctx = BarRenderCtx {
             slot,
             meter: melody.meter(),
             style: params.style,
-            density: eff_density,
+            density,
             timbre: spec.timbre,
             phrase_pos,
             phrase_idx,
             activity,
             bass_presence,
-            prev_chord,
             next_chord,
-            bar_melody_center,
+            shape,
+            notes: bar_notes,
             phrase_seed,
             bar_seed,
         };
@@ -771,6 +892,8 @@ fn build_track_with_local_freeze(
             e.duration_tick > 0
         });
         review::voice(melody, role, &events, &mut part);
+        part.sort_by_key(|e| (e.onset_tick, e.pitch, std::cmp::Reverse(e.duration_tick)));
+        part.dedup_by_key(|e| (e.onset_tick, e.pitch));
         events.extend(part);
     }
 
@@ -928,7 +1051,7 @@ fn chord_melody_fit(
 ) -> f64 {
     let chord_pcs = chord.pitch_classes();
     let scale = key.scale_pcs();
-    let is_diatonic_root = scale.contains(&chord.root_pc);
+    let is_diatonic_chord = chord_pcs.iter().all(|pc| scale.contains(pc));
     let mut strong_fit = 0.0;
     let mut long_fit = 0.0;
     let mut color_bonus = 0.0;
@@ -979,21 +1102,27 @@ fn chord_melody_fit(
             | ChordQuality::Major7
             | ChordQuality::Minor7
             | ChordQuality::Major9
-            | ChordQuality::Minor9 => 2.5,
+            | ChordQuality::Minor9 => 4.2,
             _ => 0.4,
         }
+    } else if is_final_bar {
+        -1.0
     } else {
         0.0
     };
 
-    // Harmonic flavor & profile coloring
+    // Harmonic flavor & profile coloring (mode-aware for both Major and Minor keys)
     let rel = (chord.root_pc + 12 - key.tonic_pc) % 12;
-    let profile_bias = match (harmony_profile, rel) {
-        (0, 0 | 5 | 7) => 0.45, // Classic bright I-IV-V
-        (1, 9 | 2) => 0.85,     // Emotional vi / ii bias
-        (2, 4 | 9) => 0.85,     // Lyrical mediant iii / vi bias
-        (3, 5 | 2) => 0.80,     // Warm subdominant IV / ii bias
-        (4, _)
+    let profile_bias = match (key.mode, harmony_profile, rel) {
+        (KeyMode::Major, 0, 0 | 5 | 7) => 0.45, // Classic bright I-IV-V
+        (KeyMode::Major, 1, 9 | 2) => 0.85,     // Emotional vi / ii bias
+        (KeyMode::Major, 2, 4 | 9) => 0.85,     // Lyrical mediant iii / vi bias
+        (KeyMode::Major, 3, 5 | 2) => 0.80,     // Warm subdominant IV / ii bias
+        (KeyMode::Minor, 0, 0 | 8 | 10) => 0.55, // Classic rock/pop i-VI-VII
+        (KeyMode::Minor, 1, 8 | 3 | 10) => 0.80, // Anthem VI-III-VII bias
+        (KeyMode::Minor, 2, 0 | 5 | 8) => 0.75, // Ballad i-iv-VI bias
+        (KeyMode::Minor, 3, 3 | 5 | 10) => 0.75, // Modal III-iv-VII bias
+        (_, 4, _)
             if matches!(
                 chord.quality,
                 ChordQuality::Major7
@@ -1062,7 +1191,7 @@ fn chord_melody_fit(
         _ => 0.0,
     };
 
-    let borrowed_tension = if is_diatonic_root { 0.0 } else { 0.55 };
+    let borrowed_tension = if is_diatonic_chord { 0.0 } else { 0.70 };
 
     strong_fit + long_fit + color_bonus + cadence_fit + profile_bias + exploration
         - clash
@@ -1095,6 +1224,10 @@ fn style_opening_prior(
     style: Style,
     harmony_profile: u8,
 ) -> f64 {
+    let scale = key.scale_pcs();
+    if !chord.pitch_classes().iter().all(|pc| scale.contains(pc)) {
+        return -0.9;
+    }
     let rel = (chord.root_pc + 12 - key.tonic_pc) % 12;
     let rich = matches!(
         chord.quality,
@@ -1105,6 +1238,32 @@ fn style_opening_prior(
             | ChordQuality::Sixth
             | ChordQuality::Add9
     );
+    if key.mode == KeyMode::Minor {
+        // Avoid opening bar 1 directly on a dominant V7/v unless the melody strongly requires it.
+        if rel == 7 {
+            return if chord.quality == ChordQuality::Dominant7 {
+                -1.1
+            } else {
+                -0.45
+            };
+        }
+        let base = match (style, rel) {
+            (Style::CityPop | Style::LofiChill, 8 | 5 | 0) if rich => 1.35,
+            (Style::JazzLounge, 0 | 5 | 8) if rich => 1.35,
+            (Style::Cinematic, 0 | 8 | 3) => 1.25,
+            (_, 0) => 1.3,
+            (Style::LightPop | Style::AcousticGuitar | Style::PianoBallad, 8 | 3) => 0.85,
+            (Style::PianoBallad | Style::WarmStrings, 5) => 0.70,
+            _ => 0.0,
+        };
+        let shift = match (harmony_profile, rel) {
+            (1, 8) => 0.80, // Start on VI
+            (2, 3) => 0.65, // Start on III
+            (3, 5) => 0.75, // Start on iv
+            _ => 0.0,
+        };
+        return base + shift;
+    }
     let base = match (style, rel) {
         (Style::CityPop | Style::LofiChill, 5 | 9 | 0) if rich => 1.35,
         (Style::CityPop | Style::LofiChill, 5 | 9) => 0.85,
@@ -1144,20 +1303,20 @@ fn chord_transition(
     };
     let frequent_change_cost = if prev == next {
         if harmony_profile == 5 {
-            0.45
+            0.85
         } else if matches!(style, Style::CityPop | Style::JazzLounge | Style::LofiChill) {
-            0.25
+            0.75
         } else if style == Style::LightPop {
-            0.15
+            0.70
         } else {
-            0.0
+            0.65
         }
     } else if harmony_profile == 5 {
-        0.05
+        0.02
     } else if matches!(style, Style::LightPop | Style::CityPop | Style::JazzLounge) {
-        0.24
+        0.08
     } else {
-        0.50
+        0.12
     };
 
     let v_to_i_bonus = if prev.root_pc == (key.tonic_pc + 7) % 12 && next.root_pc == key.tonic_pc {
@@ -1178,9 +1337,9 @@ fn chord_transition(
     };
     let plagal_borrowed_bonus = if key.mode == KeyMode::Major && next.root_pc == key.tonic_pc {
         if prev.root_pc == (key.tonic_pc + 5) % 12 && prev.quality == ChordQuality::Minor {
-            1.05
+            0.45
         } else if prev.root_pc == (key.tonic_pc + 10) % 12 && prev.quality == ChordQuality::Major {
-            0.80
+            0.40
         } else {
             0.0
         }
@@ -1189,12 +1348,38 @@ fn chord_transition(
     };
     let prev_rel = (prev.root_pc + 12 - key.tonic_pc) % 12;
     let next_rel = (next.root_pc + 12 - key.tonic_pc) % 12;
-    let functional_bonus = if key.mode == KeyMode::Major
-        && matches!((prev_rel, next_rel), (2, 7) | (5, 7) | (9, 5) | (4, 9))
-    {
-        0.35
-    } else {
-        0.0
+    let functional_bonus = match key.mode {
+        KeyMode::Major
+            if matches!(
+                (prev_rel, next_rel),
+                (2, 7) | (5, 7) | (9, 5) | (4, 9) | (0, 9) | (0, 5) | (7, 9)
+            ) =>
+        {
+            0.40
+        }
+        KeyMode::Minor
+            if matches!(
+                (prev_rel, next_rel),
+                (0, 8)
+                    | (8, 3)
+                    | (3, 10)
+                    | (10, 0)
+                    | (10, 3)
+                    | (8, 10)
+                    | (0, 10)
+                    | (10, 8)
+                    | (0, 5)
+                    | (5, 3)
+                    | (5, 10)
+                    | (5, 7)
+                    | (3, 7)
+                    | (8, 7)
+                    | (3, 5)
+            ) =>
+        {
+            0.55
+        }
+        _ => 0.0,
     };
     let circle_bonus = if interval == 5 { 0.35 } else { 0.0 };
     v_to_i_bonus + sec_dom_bonus + plagal_borrowed_bonus + functional_bonus + circle_bonus

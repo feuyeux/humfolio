@@ -4,8 +4,9 @@
 //! and expanded multi-kit drums with sectional crashes, ghost notes, and cascading tom fills.
 
 use crate::arrange_patterns::{
-    approach_pitch, chord_voicing, clamped_vel, phrase_lift, BarRenderCtx, MelodyActivity,
-    PhrasePos, VoicingSpread,
+    approach_pitch, chord_voicing, clamped_vel, onset_accent, overlaps_vocal, phrase_lift,
+    priority_pushes, push_cadence_tail_answer, push_gap_answer, BarRenderCtx, PhrasePos,
+    VoicingSpread,
 };
 use crate::{ArrangeDensity, Meter, Style, TrackEvent, TrackTimbre, TICKS_PER_QUARTER};
 
@@ -20,8 +21,8 @@ pub(crate) fn render_pad_bar(ctx: &BarRenderCtx<'_>) -> Vec<TrackEvent> {
         (ctx.phrase_seed % 2) as usize,
         VoicingSpread::Open,
     );
-    let lift = phrase_lift(ctx.phrase_idx, ctx.phrase_pos);
-    let vel = |b: i16| clamped_vel(b + lift, ctx.bar_seed, 5, 34, 86);
+    let lift = phrase_lift(ctx.phrase_idx, ctx.phrase_pos) + ctx.shape.energy;
+    let vel = |b: i16| clamped_vel(b + lift, ctx.bar_seed, 5, 34, 88);
     let base_v = match ctx.density {
         ArrangeDensity::Sparse => 46,
         ArrangeDensity::Balanced => 55,
@@ -60,8 +61,9 @@ pub(crate) fn render_pad_bar(ctx: &BarRenderCtx<'_>) -> Vec<TrackEvent> {
                 voicing.len().min(4)
             };
             for (i, &p) in voicing.iter().take(count).enumerate() {
+                let peak_aligned = (ctx.shape.peak_off / 240) * 240;
                 let bloom_off = if i >= 2 && ctx.density != ArrangeDensity::Sparse {
-                    480u64.min(bar_ticks / 2)
+                    peak_aligned.clamp(240, bar_ticks / 2)
                 } else {
                     0u64
                 };
@@ -127,11 +129,12 @@ pub(crate) fn render_pad_bar(ctx: &BarRenderCtx<'_>) -> Vec<TrackEvent> {
 /// ornaments, and warm marimba ostinatos.
 pub(crate) fn render_pluck_bar(ctx: &BarRenderCtx<'_>) -> Vec<TrackEvent> {
     let slot = ctx.slot;
+    let span = slot.duration_tick.min(ctx.meter.bar_ticks());
     let bar_ticks = ctx.meter.bar_ticks();
     let variant = (ctx.phrase_seed % 4) as usize;
     let voicing = chord_voicing(slot, 60, variant, VoicingSpread::Close);
-    let lift = phrase_lift(ctx.phrase_idx, ctx.phrase_pos);
-    let vel = |b: i16| clamped_vel(b + lift, ctx.bar_seed, 7, 40, 94);
+    let lift = phrase_lift(ctx.phrase_idx, ctx.phrase_pos) + ctx.shape.energy;
+    let vel = |b: i16| clamped_vel(b + lift, ctx.bar_seed, 7, 40, 96);
     let mut ev = Vec::new();
     let push = |ev: &mut Vec<TrackEvent>, pitch: u8, off: u64, dur: u64, v: u8| {
         if off < bar_ticks && dur > 0 {
@@ -176,18 +179,9 @@ pub(crate) fn render_pluck_bar(ctx: &BarRenderCtx<'_>) -> Vec<TrackEvent> {
         return ev;
     }
 
-    // Celesta music-box ornament concentrated in OpenTail & phrase ends (leaves vocal space!)
-    if ctx.timbre == TrackTimbre::Celesta && ctx.activity == MelodyActivity::OpenTail {
-        let off_base = 960u64.min(bar_ticks / 2);
-        let picks: &[(u64, usize)] = match ctx.density {
-            ArrangeDensity::Sparse => &[(0, 2)],
-            ArrangeDensity::Balanced => &[(0, 2), (240, 1), (480, 0)],
-            ArrangeDensity::Full => &[(0, 0), (120, 1), (240, 2), (480, 3)],
-        };
-        for &(rel, vi) in picks {
-            let p = voicing[vi % voicing.len()];
-            push(&mut ev, p, off_base + rel, 360, vel(56));
-        }
+    // Celesta music-box ornament answers inside the singer's actual breath window.
+    if ctx.timbre == TrackTimbre::Celesta && ctx.shape.gap_len >= 240 {
+        push_gap_answer(&mut ev, ctx, &voicing, 62 + lift, 3);
         return ev;
     }
 
@@ -226,41 +220,60 @@ pub(crate) fn render_pluck_bar(ctx: &BarRenderCtx<'_>) -> Vec<TrackEvent> {
         _ => 220u64,
     };
     for &(off, vi) in steps {
-        push(
-            &mut ev,
-            voicing[vi % voicing.len()],
-            off,
-            dur_base,
-            vel(if off == 0 { 66 } else { 56 }),
-        );
+        if off < span {
+            push(
+                &mut ev,
+                voicing[vi % voicing.len()],
+                off,
+                dur_base.min(span - off),
+                vel(if off == 0 { 66 } else { 56 } + onset_accent(ctx, off)),
+            );
+        }
+    }
+    if ctx.phrase_pos == PhrasePos::FinalCadence {
+        push_cadence_tail_answer(&mut ev, ctx, &voicing, 60 + lift);
+    } else if ctx.shape.gap_len >= 360 {
+        push_gap_answer(&mut ev, ctx, &voicing, 62 + lift, 3);
     }
     ev
 }
 
-/// Bass (Finger / Acoustic Upright / Synth Bass): walking jazz bass, funky CityPop octave bass,
-/// contrabass swells, and smooth approach tones leading cleanly into the next chord.
+/// Bass (Finger / Acoustic Upright / Synth Bass): walking jazz bass, melody-syncopated pop groove,
+/// contrabass swells, and approach tones leading cleanly into the next chord.
 pub(crate) fn render_bass_bar(ctx: &BarRenderCtx<'_>) -> Vec<TrackEvent> {
     let slot = ctx.slot;
     let bar_ticks = ctx.meter.bar_ticks();
+    let span = slot.duration_tick.min(bar_ticks);
     let beat = TICKS_PER_QUARTER;
-    let beats = slot.duration_tick / beat;
+    let beats = span / beat;
     let pcs = slot.chord.pitch_classes();
     let root = 36 + slot.chord.root_pc;
     let third = 36 + pcs.get(1).copied().unwrap_or(slot.chord.root_pc);
     let fifth = 36 + pcs.get(2).copied().unwrap_or(slot.chord.root_pc);
     let oct = root + 12;
     let variant = (ctx.phrase_seed % 4) as usize;
-    let lift = phrase_lift(ctx.phrase_idx, ctx.phrase_pos);
-    let velocity = clamped_vel(80 + lift, ctx.bar_seed, 5, 58, 102);
+    let lift = phrase_lift(ctx.phrase_idx, ctx.phrase_pos) + ctx.shape.energy;
+    let velocity = clamped_vel(82 + lift, ctx.bar_seed, 5, 60, 104);
 
     if ctx.phrase_pos == PhrasePos::FinalCadence {
-        return vec![TrackEvent {
+        let mut ev = vec![TrackEvent {
             bar_index: slot.bar_index,
             pitch: root,
             onset_tick: slot.onset_tick,
-            duration_tick: slot.duration_tick,
+            duration_tick: span,
             velocity,
         }];
+        // Support a held vocal climax with a gentle fifth pulse mid-bar.
+        if overlaps_vocal(ctx, span / 2, span / 4) && fifth < root + 24 {
+            ev.push(TrackEvent {
+                bar_index: slot.bar_index,
+                pitch: fifth,
+                onset_tick: slot.onset_tick + span / 2,
+                duration_tick: span - span / 2,
+                velocity: velocity.saturating_sub(8),
+            });
+        }
+        return ev;
     }
 
     let approach = ctx
@@ -268,20 +281,16 @@ pub(crate) fn render_bass_bar(ctx: &BarRenderCtx<'_>) -> Vec<TrackEvent> {
         .filter(|n| n.root_pc != slot.chord.root_pc && ctx.density != ArrangeDensity::Sparse)
         .map(|n| approach_pitch(slot.chord.root_pc, n.root_pc, 36));
 
-    // Steps are in eighth-note subdivisions (0..beats*2)
+    // Steps are in eighth-note subdivisions (0..beats*2).
     let mut steps: Vec<(u64, u8)> = match ctx.style {
         Style::JazzLounge => match (ctx.meter, ctx.density) {
-            (Meter::FourFour, ArrangeDensity::Sparse) => {
-                vec![(0, root), (4, fifth)]
-            }
-            (Meter::FourFour, ArrangeDensity::Balanced) => {
-                vec![
-                    (0, root),
-                    (2, third),
-                    (4, fifth),
-                    (6, approach.unwrap_or(third)),
-                ]
-            }
+            (Meter::FourFour, ArrangeDensity::Sparse) => vec![(0, root), (4, fifth)],
+            (Meter::FourFour, ArrangeDensity::Balanced) => vec![
+                (0, root),
+                (2, third),
+                (4, fifth),
+                (6, approach.unwrap_or(third)),
+            ],
             (Meter::FourFour, ArrangeDensity::Full) => vec![
                 (0, root),
                 (2, third),
@@ -321,7 +330,7 @@ pub(crate) fn render_bass_bar(ctx: &BarRenderCtx<'_>) -> Vec<TrackEvent> {
         },
         Style::Cinematic | Style::WarmStrings => {
             if ctx.density == ArrangeDensity::Sparse || ctx.phrase_idx == 0 {
-                vec![(0, root)]
+                vec![(0, root), (4, fifth)]
             } else {
                 vec![
                     (0, root),
@@ -333,68 +342,93 @@ pub(crate) fn render_bass_bar(ctx: &BarRenderCtx<'_>) -> Vec<TrackEvent> {
                             oct
                         },
                     ),
+                    (6, approach.unwrap_or(fifth)),
                 ]
             }
         }
         Style::LofiChill => match ctx.density {
-            ArrangeDensity::Sparse => vec![(0, root)],
+            ArrangeDensity::Sparse => vec![(0, root), (4, fifth)],
             ArrangeDensity::Balanced => vec![(0, root), (4, fifth), (7, approach.unwrap_or(root))],
-            ArrangeDensity::Full => vec![
-                (0, root),
-                (3, fifth),
-                (4, root),
-                (7, approach.unwrap_or(fifth)),
-            ],
+            ArrangeDensity::Full => {
+                vec![
+                    (0, root),
+                    (3, fifth),
+                    (4, root),
+                    (7, approach.unwrap_or(fifth)),
+                ]
+            }
         },
         _ => match (ctx.density, variant) {
-            (ArrangeDensity::Sparse, 0 | 2) => vec![(0, root)],
-            (ArrangeDensity::Sparse, _) => vec![(0, root), (6, fifth)],
+            (ArrangeDensity::Sparse, 0 | 2) => vec![(0, root), (4, fifth)],
+            (ArrangeDensity::Sparse, _) => vec![(0, root), (3, fifth), (4, root), (6, fifth)],
 
-            (ArrangeDensity::Balanced, 0) => vec![(0, root), (3, fifth), (4, root)],
-            (ArrangeDensity::Balanced, 1) => vec![(0, root), (3, fifth), (4, root), (6, fifth)],
+            (ArrangeDensity::Balanced, 0) => vec![(0, root), (3, fifth), (4, root), (6, fifth)],
+            (ArrangeDensity::Balanced, 1) => vec![(0, root), (2, fifth), (4, root), (6, oct)],
             (ArrangeDensity::Balanced, 2) => vec![(0, root), (2, third), (4, fifth), (6, third)],
-            (ArrangeDensity::Balanced, _) => vec![(0, root), (3, root), (4, oct), (6, fifth)],
+            (ArrangeDensity::Balanced, _) => vec![(0, root), (3, fifth), (4, oct), (6, fifth)],
 
             (ArrangeDensity::Full, 0) => {
                 vec![(0, root), (3, fifth), (5, oct), (6, root), (7, fifth)]
             }
-            (ArrangeDensity::Full, 1) => vec![
-                (0, root),
-                (2, fifth),
-                (3, root),
-                (4, third),
-                (6, fifth),
-                (7, root),
-            ],
-            (ArrangeDensity::Full, 2) => vec![
-                (0, root),
-                (2, third),
-                (4, fifth),
-                (5, oct),
-                (6, fifth),
-                (7, third),
-            ],
-            (ArrangeDensity::Full, _) => vec![
-                (0, root),
-                (1, root),
-                (3, fifth),
-                (4, oct),
-                (6, fifth),
-                (7, oct),
-            ],
+            (ArrangeDensity::Full, 1) => {
+                vec![
+                    (0, root),
+                    (2, fifth),
+                    (3, root),
+                    (4, third),
+                    (6, fifth),
+                    (7, root),
+                ]
+            }
+            (ArrangeDensity::Full, 2) => {
+                vec![
+                    (0, root),
+                    (2, third),
+                    (4, fifth),
+                    (5, oct),
+                    (6, fifth),
+                    (7, third),
+                ]
+            }
+            (ArrangeDensity::Full, _) => {
+                vec![
+                    (0, root),
+                    (1, root),
+                    (3, fifth),
+                    (4, oct),
+                    (6, fifth),
+                    (7, oct),
+                ]
+            }
         },
     };
 
-    if let (Some(appr), Some(last)) = (approach, steps.last_mut()) {
-        if last.0 >= 6 && !matches!(ctx.style, Style::Cinematic | Style::WarmStrings) {
-            last.1 = appr;
+    // Chromatic/diatonic approach into next chord on the last eighth note before a change.
+    if let Some(appr) = approach {
+        if !matches!(ctx.style, Style::Cinematic | Style::WarmStrings) && beats >= 2 {
+            let last_step = beats * 2 - 1;
+            if steps
+                .last()
+                .is_some_and(|last| last.0 >= last_step.saturating_sub(1))
+            {
+                if let Some(last) = steps.last_mut() {
+                    last.1 = appr;
+                    if last.0 < last_step {
+                        last.0 = last_step;
+                    }
+                }
+            } else {
+                steps.push((last_step, appr));
+                steps.sort_by_key(|s| s.0);
+            }
         }
     }
 
+    steps.dedup_by_key(|s| s.0);
     let mut events = Vec::with_capacity(steps.len());
     for (idx, &(step, pitch)) in steps.iter().enumerate() {
         let off = step * beat / 2;
-        if off >= slot.duration_tick || off >= bar_ticks || step >= beats * 2 {
+        if off >= span || step >= beats * 2 {
             break;
         }
         let next = steps
@@ -405,13 +439,45 @@ pub(crate) fn render_bass_bar(ctx: &BarRenderCtx<'_>) -> Vec<TrackEvent> {
             bar_index: slot.bar_index,
             pitch,
             onset_tick: slot.onset_tick + off,
-            duration_tick: ((next - step).min(5) * beat / 2).min(bar_ticks - off),
+            duration_tick: ((next - step).min(5) * beat / 2).max(120).min(span - off),
             velocity: if idx == 0 {
                 velocity
+            } else if off.is_multiple_of(beat) {
+                velocity.saturating_sub(4)
             } else {
-                velocity.saturating_sub(8)
+                velocity.saturating_sub(10)
             },
         });
+    }
+    // Lock bass pickups to exact syncopated sung entrances (16th or 8th offbeats).
+    if ctx.density != ArrangeDensity::Sparse
+        && !matches!(ctx.style, Style::JazzLounge | Style::LofiChill)
+    {
+        for (off, _) in priority_pushes(ctx, 2) {
+            if off < 120 || off + 120 > span {
+                continue;
+            }
+            let has_near = events
+                .iter()
+                .any(|e| e.onset_tick.abs_diff(slot.onset_tick + off) < 110);
+            if !has_near {
+                events.push(TrackEvent {
+                    bar_index: slot.bar_index,
+                    pitch: if ctx.shape.climax { oct } else { root },
+                    onset_tick: slot.onset_tick + off,
+                    duration_tick: (beat / 2).min(span - off),
+                    velocity: velocity.saturating_sub(6),
+                });
+            }
+        }
+        events.sort_by_key(|e| e.onset_tick);
+        for i in 0..events.len() {
+            let next_on = events
+                .get(i + 1)
+                .map_or(slot.onset_tick + span, |e| e.onset_tick);
+            let max_dur = next_on.saturating_sub(events[i].onset_tick);
+            events[i].duration_tick = events[i].duration_tick.min(max_dur);
+        }
     }
     events
 }
@@ -420,6 +486,96 @@ pub(crate) fn render_bass_bar(ctx: &BarRenderCtx<'_>) -> Vec<TrackEvent> {
 /// sectional crash cymbals, ghost snare notes, shaker layer, swung Jazz ride, CityPop funk,
 /// Lofi boom-bap, and cascading 3-tom phrase-end fills (`T-S01`: strictly bounded to bar end).
 pub(crate) fn render_drums_bar(ctx: &BarRenderCtx<'_>) -> Vec<TrackEvent> {
+    let span = ctx.slot.duration_tick.min(ctx.meter.bar_ticks());
+    let mut ev = render_drums_groove(ctx);
+    let energy = ctx.shape.energy;
+
+    // Final bars keep a gentle cymbal pulse under a sustained final vocal note.
+    if ctx.phrase_pos == PhrasePos::FinalCadence {
+        for off in [480u64, 960, 1440] {
+            if off + 120 <= span && overlaps_vocal(ctx, off, 120) {
+                ev.push(TrackEvent {
+                    bar_index: ctx.slot.bar_index,
+                    pitch: 51,
+                    onset_tick: ctx.slot.onset_tick + off,
+                    duration_tick: 120,
+                    velocity: (48 + energy).clamp(36, 66) as u8,
+                });
+            }
+        }
+        return ev;
+    }
+
+    // Kick-drum lift on the singer's sustained offbeat entrances (melody-groove lock).
+    if ctx.density != ArrangeDensity::Sparse
+        && !matches!(ctx.style, Style::JazzLounge | Style::LofiChill)
+    {
+        let mut added = 0;
+        for (off, _) in priority_pushes(ctx, 2) {
+            if added >= 2 || off + 120 > span {
+                continue;
+            }
+            let has_kick = ev.iter().any(|e| {
+                e.pitch == 36
+                    && (e.onset_tick as i64 - (ctx.slot.onset_tick + off) as i64).unsigned_abs()
+                        < 150
+            });
+            if !has_kick {
+                ev.push(TrackEvent {
+                    bar_index: ctx.slot.bar_index,
+                    pitch: 36,
+                    onset_tick: ctx.slot.onset_tick + off,
+                    duration_tick: 140,
+                    velocity: (78 + energy / 2).clamp(60, 96) as u8,
+                });
+                added += 1;
+            }
+        }
+    }
+
+    // Keep fills out of the singer's mouth: strip tom/ghost-snare ornaments that overlap vocal notes.
+    ev.retain(|e| {
+        let rel = e.onset_tick.saturating_sub(ctx.slot.onset_tick);
+        let is_fill = matches!(e.pitch, 45 | 47 | 50)
+            || (e.pitch == 38 && rel % TICKS_PER_QUARTER != 0)
+            || (e.pitch == 39 && rel % TICKS_PER_QUARTER != 0 && e.velocity < 60);
+        !(is_fill && overlaps_vocal(ctx, rel, e.duration_tick))
+    });
+
+    // Play a compact fill inside the real breath gap on phrase turns / second half of bar.
+    let g0 = ctx.shape.gap_off;
+    let g1 = (ctx.shape.gap_off + ctx.shape.gap_len).min(span);
+    if ctx.density != ArrangeDensity::Sparse
+        && g1.saturating_sub(g0) >= 240
+        && (ctx.phrase_pos == PhrasePos::PhraseEnd || g0 >= span / 2)
+        && g0 + 240 <= span
+    {
+        let base = (74 + energy).clamp(58, 92) as u8;
+        let offsets: &[(u64, u8)] = if g1 - g0 >= 480 {
+            &[(0, 50), (120, 47), (240, 45)]
+        } else {
+            &[(0, 50), (120, 38)]
+        };
+        for (i, &(rel, pitch)) in offsets.iter().enumerate() {
+            let off = g0 + rel;
+            if off + 110 <= g1 && !overlaps_vocal(ctx, off, 110) {
+                ev.push(TrackEvent {
+                    bar_index: ctx.slot.bar_index,
+                    pitch,
+                    onset_tick: ctx.slot.onset_tick + off,
+                    duration_tick: 110,
+                    velocity: base.saturating_sub((i as u8) * 2).min(108),
+                });
+            }
+        }
+    }
+
+    ev.sort_by_key(|e| (e.onset_tick, e.pitch));
+    ev.dedup_by_key(|e| (e.onset_tick, e.pitch));
+    ev
+}
+
+fn render_drums_groove(ctx: &BarRenderCtx<'_>) -> Vec<TrackEvent> {
     const KICK: u8 = 36;
     const RIM: u8 = 37;
     const SNARE: u8 = 38;
@@ -438,7 +594,7 @@ pub(crate) fn render_drums_bar(ctx: &BarRenderCtx<'_>) -> Vec<TrackEvent> {
     let bar_ticks = ctx.meter.bar_ticks();
     let variant = (ctx.phrase_seed % 4) as usize;
     let vel_j = ((ctx.bar_seed % 5) as i16) - 2;
-    let lift = phrase_lift(ctx.phrase_idx, ctx.phrase_pos);
+    let lift = phrase_lift(ctx.phrase_idx, ctx.phrase_pos) + ctx.shape.energy;
     let is_brush = ctx.timbre == TrackTimbre::SoftBrushKit;
     let is_elec = ctx.timbre == TrackTimbre::ElectronicKit;
     let backbeat = if is_brush {

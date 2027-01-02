@@ -83,34 +83,28 @@ impl Review<'_> {
     }
 }
 
-// Choose octave placements that keep each voice connected to the previous
-// attack without splitting chords unnecessarily or masking the lead melody.
-fn pitch_center(pitches: &[u8]) -> Option<u8> {
+// Choose octave placements that keep each voice in an idiomatic register while
+// preserving chord voicing shapes and pitch classes. Whole-voicing octave shifts
+// are preferred over scattered per-note jumps; semitone clusters and melody
+// semitone rubs are avoided without pushing chord tones out of unison.
+fn pitch_center(pitches: &[u8]) -> u8 {
     if pitches.is_empty() {
-        return None;
+        return 60;
     }
     let sum: u32 = pitches.iter().map(|&p| u32::from(p)).sum();
-    Some(((sum + pitches.len() as u32 / 2) / pitches.len() as u32) as u8)
+    ((sum + pitches.len() as u32 / 2) / pitches.len() as u32) as u8
 }
 
-fn nearest_prior_distance(pitch: u8, prior_voices: &[u8]) -> u32 {
-    prior_voices
-        .iter()
-        .map(|&prev| u32::from(pitch.abs_diff(prev)))
-        .min()
-        .unwrap_or(0)
-}
-
-fn octave_variants(original: u8, range: &std::ops::RangeInclusive<u8>) -> Vec<u8> {
-    [
-        Some(original),
-        original.checked_sub(12),
-        original.checked_add(12),
-    ]
-    .into_iter()
-    .flatten()
-    .filter(|p| range.contains(p))
-    .collect()
+fn octave_fold(mut pitch: i32, range: &std::ops::RangeInclusive<u8>) -> u8 {
+    let lo = i32::from(*range.start());
+    let hi = i32::from(*range.end());
+    while pitch < lo {
+        pitch += 12;
+    }
+    while pitch > hi {
+        pitch -= 12;
+    }
+    pitch.clamp(lo, hi) as u8
 }
 
 pub(super) fn voice(
@@ -119,45 +113,86 @@ pub(super) fn voice(
     previous: &[TrackEvent],
     events: &mut [TrackEvent],
 ) {
-    if role == TrackRole::Drums {
-        return;
-    }
     events.sort_by_key(|e| (e.onset_tick, e.pitch));
     let last = previous.last().map(|n| n.onset_tick);
-    let mut prev_voices: Vec<_> = previous
+    let mut prev_voices: Vec<u8> = previous
         .iter()
         .rev()
         .take_while(|e| Some(e.onset_tick) == last)
         .map(|n| n.pitch)
         .collect();
     prev_voices.sort_unstable();
-    let mut prev_center = pitch_center(&prev_voices);
-    let range = if role == TrackRole::Bass {
-        28..=53
-    } else {
-        36..=81
-    };
-    let spread_limit = match role {
-        TrackRole::Piano | TrackRole::Strings | TrackRole::Pad => 18u8,
-        TrackRole::Guitar | TrackRole::Pluck => 15u8,
-        _ => 12u8,
+
+    let lead_max = melody.notes().iter().map(|n| n.pitch).max().unwrap_or(67);
+    let (range, target_center, spread_limit) = match role {
+        TrackRole::Bass => (28..=55, 40u8, 24u8),
+        TrackRole::Piano => (33..=lead_max.saturating_add(18).clamp(76, 88), 62, 24),
+        TrackRole::Keyboard => (48..=lead_max.saturating_add(14).clamp(72, 80), 62, 19),
+        TrackRole::Guitar => (40..=lead_max.saturating_add(14).clamp(70, 76), 58, 18),
+        TrackRole::Pad => (44..=lead_max.saturating_add(16).clamp(74, 82), 60, 24),
+        TrackRole::Strings => (36..=lead_max.saturating_add(20).clamp(78, 86), 62, 24),
+        TrackRole::Pluck => (52..=lead_max.saturating_add(20).clamp(78, 86), 68, 19),
+        TrackRole::Drums | TrackRole::MelodyGuide => return,
     };
     let lead = melody.notes();
-    let collides = |pitch: u8, onset: u64, end: u64| {
+
+    // (unison penalty, semitone rub penalty, max overlapping lead pitch)
+    let lead_relation = |pitch: u8, onset: u64, end: u64| -> (u32, u32, Option<u8>) {
         let first = lead.partition_point(|n| n.onset_tick + n.duration_tick <= onset);
         let last_idx = lead.partition_point(|n| n.onset_tick < end);
-        lead[first..last_idx]
-            .iter()
-            .any(|n| pitch.abs_diff(n.pitch) <= POLICY.masking_distance)
-    };
-    let above_lead = |pitch: u8, onset: u64, end: u64| {
-        if role == TrackRole::Bass {
-            return false;
+        let mut unison = 0u32;
+        let mut rub = 0u32;
+        let mut max_lead = None;
+        for n in &lead[first..last_idx] {
+            let d = pitch.abs_diff(n.pitch);
+            if d == 0 {
+                unison += 14;
+            } else if d == 1 {
+                rub += 26;
+            }
+            max_lead = Some(max_lead.map_or(n.pitch, |m: u8| m.max(n.pitch)));
         }
-        let first = lead.partition_point(|n| n.onset_tick + n.duration_tick <= onset);
-        let last_idx = lead.partition_point(|n| n.onset_tick < end);
-        lead[first..last_idx].iter().any(|n| pitch > n.pitch)
+        (unison, rub, max_lead)
     };
+
+    let score_voicing =
+        |cand: &[u8], originals: &[u8], spans: &[(u64, u64)], prior: &[u8]| -> u32 {
+            let mut score = 0u32;
+            let mut lo = u8::MAX;
+            let mut hi = 0u8;
+            for (k, &p) in cand.iter().enumerate() {
+                let (onset, end) = spans[k];
+                let (unison, rub, max_lead) = lead_relation(p, onset, end);
+                score += unison + rub;
+                if let Some(ml) = max_lead {
+                    if p > ml + 7 {
+                        score += u32::from(p - ml - 7) * 8;
+                    }
+                }
+                score += u32::from(p.abs_diff(originals[k]) / 12) * 36;
+                if !prior.is_empty() {
+                    let motion = prior
+                        .iter()
+                        .map(|&q| u32::from(p.abs_diff(q)))
+                        .min()
+                        .unwrap_or(0);
+                    score += motion * 2;
+                }
+                for &q in &cand[..k] {
+                    let d = p.abs_diff(q);
+                    if d == 0 {
+                        score += 180;
+                    } else if d == 1 {
+                        score += 150;
+                    }
+                }
+                lo = lo.min(p);
+                hi = hi.max(p);
+            }
+            score += u32::from(hi.saturating_sub(lo).saturating_sub(spread_limit)) * 20;
+            score += u32::from(pitch_center(cand).abs_diff(target_center)) * 3;
+            score
+        };
 
     for attack in events.chunk_by_mut(|a, b| a.onset_tick == b.onset_tick) {
         let originals: Vec<u8> = attack.iter().map(|e| e.pitch).collect();
@@ -166,134 +201,62 @@ pub(super) fn voice(
             .map(|e| (e.onset_tick, e.onset_tick + e.duration_tick))
             .collect();
 
-        if attack.len() == 1 {
-            let orig = originals[0];
-            let (onset, end) = spans[0];
-            let best = octave_variants(orig, &range)
-                .into_iter()
-                .min_by_key(|&p| {
-                    let collision = u32::from(collides(p, onset, end)) * 200;
-                    let motion = prev_center.map_or(0, |c| u32::from(p.abs_diff(c)) * 3);
-                    let anchor = u32::from(p.abs_diff(orig));
-                    let register_bias = u32::from(above_lead(p, onset, end)) * 4;
-                    collision + motion + anchor + register_bias
-                })
-                .unwrap_or(orig);
-            attack[0].pitch = best;
-            prev_voices.clear();
-            prev_voices.push(best);
-            prev_center = Some(best);
-            continue;
-        }
+        let mut candidates: Vec<Vec<u8>> = Vec::new();
+        for shift in [0i32, -12, 12, -24, 24] {
+            let mut cand: Vec<u8> = originals
+                .iter()
+                .map(|&o| octave_fold(i32::from(o) + shift, &range))
+                .collect();
+            // Local octave-only refinement: fix clusters/dups without breaking the shape.
+            for _ in 0..2 {
+                for k in 0..cand.len() {
+                    let mut best_p = cand[k];
+                    let mut best_local = u32::MAX;
+                    for delta in [-12i32, 0, 12] {
+                        let p = octave_fold(i32::from(originals[k]) + delta, &range);
+                        let (onset, end) = spans[k];
+                        let (unison, rub, _ml) = lead_relation(p, onset, end);
+                        let mut local =
+                            unison + rub + u32::from(p.abs_diff(originals[k]) / 12) * 36;
 
-        let score_voicing = |cand: &[u8]| -> u32 {
-            let mut collisions = 0u32;
-            let mut unisons = 0u32;
-            let mut motion = 0u32;
-            let mut anchor = 0u32;
-            let mut register_bias = 0u32;
-            let mut lo = u8::MAX;
-            let mut hi = 0u8;
-            for (k, &p) in cand.iter().enumerate() {
-                let (onset, end) = spans[k];
-                collisions += u32::from(collides(p, onset, end)) * 200;
-                if cand[..k].contains(&p) {
-                    unisons += 300;
+                        for (j, &q) in cand.iter().enumerate() {
+                            if j == k {
+                                continue;
+                            }
+                            let d = p.abs_diff(q);
+                            if d == 0 {
+                                local += 180;
+                            } else if d == 1 {
+                                local += 150;
+                            }
+                        }
+                        if local < best_local {
+                            best_local = local;
+                            best_p = p;
+                        }
+                    }
+                    cand[k] = best_p;
                 }
-                if !prev_voices.is_empty() {
-                    motion += nearest_prior_distance(p, &prev_voices) * 3;
-                }
-                anchor += u32::from(p.abs_diff(originals[k]));
-                register_bias += u32::from(above_lead(p, onset, end)) * 4;
-                lo = lo.min(p);
-                hi = hi.max(p);
             }
-            let spread = u32::from(hi.saturating_sub(lo).saturating_sub(spread_limit)) * 10;
-            let center_motion = match (pitch_center(cand), prev_center) {
-                (Some(cur), Some(prev)) => u32::from(cur.abs_diff(prev)) * 2,
-                _ => 0,
-            };
-            collisions + unisons + spread + motion + center_motion + anchor + register_bias
+            candidates.push(cand);
+        }
+        candidates.push(originals.clone());
+
+        let best = {
+            candidates
+                .into_iter()
+                .min_by_key(|c| score_voicing(c, &originals, &spans, &prev_voices))
+                .unwrap_or_else(|| originals.clone())
         };
 
-        let mut candidates: Vec<Vec<u8>> = Vec::with_capacity(7);
-        for shift in [0i16, -12, 12] {
-            let shifted: Vec<u8> = originals
-                .iter()
-                .map(|&orig| {
-                    let target = i16::from(orig) + shift;
-                    if let Ok(p) = u8::try_from(target) {
-                        if range.contains(&p) {
-                            return p;
-                        }
-                    }
-                    // Bring out-of-range shifted notes back by octaves to preserve pitch class.
-                    if target < i16::from(*range.start()) {
-                        let mut p = orig;
-                        while p < *range.start() && p + 12 <= *range.end() {
-                            p += 12;
-                        }
-                        p
-                    } else {
-                        let mut p = orig;
-                        while p > *range.end() && p >= *range.start() + 12 {
-                            p -= 12;
-                        }
-                        p
-                    }
-                })
-                .collect();
-
-            // Produce a minimally adjusted variant for notes still masking the melody or clashing in unison.
-            let mut refined = shifted.clone();
-            let base_center = pitch_center(&shifted).unwrap_or(60);
-            for k in 0..refined.len() {
-                let (onset, end) = spans[k];
-                let dup = refined[..k].contains(&refined[k]);
-                if collides(refined[k], onset, end) || dup {
-                    let current = refined[k];
-                    let alt = octave_variants(originals[k], &range)
-                        .into_iter()
-                        .min_by_key(|&p| {
-                            let c = u32::from(collides(p, onset, end)) * 200;
-                            let d = u32::from(refined[..k].contains(&p)) * 300;
-                            let dist = u32::from(p.abs_diff(base_center));
-                            let stayed = u32::from(p.abs_diff(current)) / 6;
-                            c + d + dist + stayed
-                        })
-                        .unwrap_or(current);
-                    refined[k] = alt;
-                }
+        for ((event, &pitch), &(onset, end)) in attack.iter_mut().zip(&best).zip(&spans) {
+            event.pitch = pitch;
+            let (_, _, max_lead) = lead_relation(pitch, onset, end);
+            if role != TrackRole::Bass && max_lead.is_some_and(|ml| pitch > ml + 28) {
+                event.velocity = (u16::from(event.velocity) * 74 / 100).max(32) as u8;
             }
-            candidates.push(shifted);
-            candidates.push(refined);
         }
-
-        // Greedy per-note fallback handles dense chromatic melody clusters.
-        let mut greedy = Vec::with_capacity(attack.len());
-        for (k, &orig) in originals.iter().enumerate() {
-            let (onset, end) = spans[k];
-            let prior = prev_voices.get(k).copied().or(prev_center).unwrap_or(orig);
-            let picked = octave_variants(orig, &range)
-                .into_iter()
-                .min_by_key(|&p| {
-                    u32::from(collides(p, onset, end)) * 200
-                        + u32::from(greedy.contains(&p)) * 300
-                        + u32::from(p.abs_diff(prior)) * 2
-                        + u32::from(p.abs_diff(orig))
-                })
-                .unwrap_or(orig);
-            greedy.push(picked);
-        }
-        candidates.push(greedy);
-
-        if let Some(best) = candidates.into_iter().min_by_key(|c| score_voicing(c)) {
-            for (event, &pitch) in attack.iter_mut().zip(&best) {
-                event.pitch = pitch;
-            }
-            prev_voices = best;
-            prev_voices.sort_unstable();
-            prev_center = pitch_center(&prev_voices);
-        }
+        prev_voices = best;
+        prev_voices.sort_unstable();
     }
 }

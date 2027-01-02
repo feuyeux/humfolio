@@ -418,3 +418,86 @@ fn i18n_and_preferences_invariants() {
     assert!(t.ends_with('…'));
     assert!(t.is_char_boundary(t.len()));
 }
+
+/// Regression: chordal backing voices (Keyboard, Pad, Piano, Strings, Guitar, Pluck) must never
+/// transpose a bar's chord tones out of `slot.chord.pitch_classes()` across any style.
+#[test]
+fn arrangement_chord_voicings_preserve_chord_pitch_classes_across_all_styles() {
+    use humfolio_core::arrange::{generate_arrangement, ArrangeParams};
+    use humfolio_core::{Style, TrackRole};
+
+    let melody_notes: Vec<ScoreNote> = [60u8, 62, 64, 67, 69, 67, 64, 60]
+        .into_iter()
+        .enumerate()
+        .map(|(i, p)| ScoreNote {
+            event_id: format!("n{}", i + 1),
+            pitch: p,
+            onset_tick: i as u64 * 960,
+            duration_tick: 960,
+            source_event_ids: vec![format!("r{}", i + 1)],
+            source_frame_range: None,
+            spelling_override: None,
+            confirmed_doubt: false,
+            doubt_reasons: vec![],
+        })
+        .collect();
+    let draft = Draft {
+        draft_id: "d_voice".into(),
+        project_id: "p_voice".into(),
+        draft_rev: 1,
+        base_melody_id: None,
+        clip_id: "c_voice".into(),
+        meter: Meter::FourFour,
+        bpm: 96,
+        key_sig: KeySignature::C_MAJOR,
+        pickup_ticks: 0,
+        has_beat_grid: true,
+        notes: melody_notes,
+        manual_edit_ids: vec![],
+    };
+    let melody = Melody::lock_from_draft(&draft, "m_voice".into(), 1, 1).unwrap();
+
+    for style in Style::ALL {
+        let arr = generate_arrangement(
+            &melody,
+            &ArrangeParams {
+                arrangement_id: format!("a_{style:?}"),
+                style,
+                seed: 1,
+                fixed_bars: vec![],
+                target_bars: vec![],
+                parent: None,
+                created_at: 1,
+            },
+        )
+        .unwrap();
+        for track in &arr.tracks {
+            if !matches!(
+                track.role,
+                TrackRole::Keyboard | TrackRole::Pad | TrackRole::Guitar | TrackRole::Pluck
+            ) {
+                continue;
+            }
+            for ev in &track.events {
+                let slot = arr
+                    .chords
+                    .iter()
+                    .find(|s| {
+                        ev.onset_tick >= s.onset_tick
+                            && ev.onset_tick < s.onset_tick + s.duration_tick
+                    })
+                    .expect("event falls inside a chord slot");
+                let pcs = slot.chord.pitch_classes();
+                assert!(
+                    pcs.contains(&(ev.pitch % 12)),
+                    "style={style:?} track={} bar={} pitch={} (pc={}) not in chord {:?} (pcs={pcs:?})",
+                    track.name,
+                    ev.bar_index,
+                    ev.pitch,
+                    ev.pitch % 12,
+                    slot.chord
+                );
+            }
+        }
+    }
+}
