@@ -35,7 +35,7 @@ button.listen, .chip.multi { background: var(--wash); border-color: transparent;
 button.listen:hover:enabled { background: #d7ede4 }
 .icon { width: 17px; height: 17px; flex-shrink: 0; display: block }
 .shell { outline: none; min-height: 100vh }
-.topbar { display: grid; grid-template-columns: 1fr auto 1fr; align-items: center; gap: 12px; padding: 10px 24px; border-bottom: 1px solid var(--edge); background: #fff }
+.topbar { display: grid; grid-template-columns: 1fr auto 1fr; align-items: center; gap: 12px; padding: calc(10px + env(safe-area-inset-top, 0px)) 24px 10px; border-bottom: 1px solid var(--edge); background: #fff }
 .brand { font-size: 19px; font-weight: 700; letter-spacing: -.5px }
 .brand-logo { border-radius: 8px; width: 28px; height: 28px }
 .steps { justify-content: center; gap: 6px }
@@ -49,7 +49,7 @@ button.listen:hover:enabled { background: #d7ede4 }
 .step .icon { width: 14px; stroke-width: 2.6 }
 .connector { width: clamp(12px, 2vw, 32px); height: 1px; background: var(--edge) }
 .toolbar-right { justify-content: end; gap: 2px }
-.content { width: min(1312px, 100% - 36px); margin: 0 auto; padding: 12px 0 12px }
+.content { width: min(1312px, 100% - 36px); margin: 0 auto; padding: 12px 0 calc(16px + env(safe-area-inset-bottom, 0px)) }
 .workspace-header { display: flex; align-items: baseline; justify-content: space-between; gap: 12px; flex-wrap: wrap; margin-bottom: 10px }
 .workspace-header h1 { font-size: 22px; line-height: 1.25 }
 .workspace-header .subtitle { margin: 0; font-size: 13px }

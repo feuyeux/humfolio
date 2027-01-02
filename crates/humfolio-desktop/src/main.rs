@@ -12,12 +12,17 @@ mod arrange_viz;
 mod brand;
 mod cursor;
 mod modals;
+mod platform_io;
 mod record_view;
 mod styles;
 mod views;
 
+#[cfg(not(target_os = "ios"))]
 use dioxus::desktop::tao::window::Icon;
+#[cfg(not(target_os = "ios"))]
 use dioxus::desktop::{icon_from_memory, Config, WindowBuilder};
+#[cfg(target_os = "ios")]
+use dioxus::mobile::Config;
 use dioxus::prelude::*;
 use humfolio_core::{EditOp, KeySignature, Locale, Meter, BRAND_NAME};
 use humfolio_desktop::{is_allowed_local_webview_url, AppController, StepPage};
@@ -25,48 +30,56 @@ use humfolio_project::DataDir;
 
 use arrange_view::render_arrange_step;
 use arrange_viz::render_arrangement_timeline_svg;
-use brand::{topbar_logo_data_uri, APP_ICON_PNG};
+use brand::topbar_logo_data_uri;
+#[cfg(not(target_os = "ios"))]
+use brand::APP_ICON_PNG;
 use modals::{render_modals, ScoreSettings};
 use record_view::render_record_step;
 use styles::APP_CSS;
 use views::{go, icon, render_edit_step, render_export_step, UiSnapshot};
 
 fn main() {
-    if std::env::args_os()
-        .nth(1)
-        .is_some_and(|arg| arg == "--humfolio-infer-worker")
+    #[cfg(not(target_os = "ios"))]
     {
-        let code = humfolio_infer::worker_ipc::run_worker();
-        std::process::exit(i32::from(code != std::process::ExitCode::SUCCESS));
-    }
-    let mut cfg = Config::new()
-        .with_window(
-            WindowBuilder::new()
-                .with_title(BRAND_NAME)
-                .with_inner_size(dioxus::desktop::tao::dpi::LogicalSize::new(1360., 840.))
-                .with_min_inner_size(dioxus::desktop::tao::dpi::LogicalSize::new(960., 680.))
-                .with_resizable(true),
-        )
-        .with_navigation_handler(is_allowed_local_webview_url);
-    #[cfg(target_os = "windows")]
-    {
-        cfg = cfg.with_menu(None);
+        if std::env::args_os()
+            .nth(1)
+            .is_some_and(|arg| arg == "--humfolio-infer-worker")
+        {
+            let code = humfolio_infer::worker_ipc::run_worker();
+            std::process::exit(i32::from(code != std::process::ExitCode::SUCCESS));
+        }
+        let mut cfg = Config::new()
+            .with_window(
+                WindowBuilder::new()
+                    .with_title(BRAND_NAME)
+                    .with_inner_size(dioxus::desktop::tao::dpi::LogicalSize::new(1360., 840.))
+                    .with_min_inner_size(dioxus::desktop::tao::dpi::LogicalSize::new(960., 680.))
+                    .with_resizable(true),
+            )
+            .with_navigation_handler(is_allowed_local_webview_url);
+        #[cfg(target_os = "windows")]
+        {
+            cfg = cfg.with_menu(None);
+        }
+
+        match icon_from_memory::<Icon>(APP_ICON_PNG) {
+            Ok(icon) => cfg = cfg.with_icon(icon),
+            Err(error) => eprintln!("Humfolio could not decode embedded window icon: {error}"),
+        }
+
+        dioxus::LaunchBuilder::desktop().with_cfg(cfg).launch(App);
     }
 
-    match icon_from_memory::<Icon>(APP_ICON_PNG) {
-        Ok(icon) => cfg = cfg.with_icon(icon),
-        Err(error) => eprintln!("Humfolio could not decode embedded window icon: {error}"),
+    #[cfg(target_os = "ios")]
+    {
+        let cfg = Config::new().with_navigation_handler(is_allowed_local_webview_url);
+        dioxus::LaunchBuilder::mobile().with_cfg(cfg).launch(App);
     }
-
-    dioxus::LaunchBuilder::desktop().with_cfg(cfg).launch(App);
 }
 
 fn fail_startup(message: &str) -> ! {
     eprintln!("{message}");
-    rfd::MessageDialog::new()
-        .set_title("Humfolio could not start")
-        .set_description(message)
-        .show();
+    platform_io::show_startup_error(message);
     std::process::exit(1)
 }
 
@@ -83,20 +96,37 @@ fn App() -> Element {
         c
     });
     // Some native event loops terminate the process without dropping the root.
-    let window_id = dioxus::desktop::use_window().window.id();
-    dioxus::desktop::use_wry_event_handler(move |event, _| {
-        use dioxus::desktop::tao::event::{Event, WindowEvent};
-        if matches!(event, Event::LoopDestroyed)
-            || matches!(event, Event::WindowEvent { window_id: id, event: WindowEvent::CloseRequested, .. } if *id == window_id)
-        {
-            if let Err(err) = ctrl.write().cancel_async_job() {
-                eprintln!("Cancel at shutdown: {err}");
+    #[cfg(not(target_os = "ios"))]
+    {
+        let window_id = dioxus::desktop::use_window().window.id();
+        dioxus::desktop::use_wry_event_handler(move |event, _| {
+            use dioxus::desktop::tao::event::{Event, WindowEvent};
+            if matches!(event, Event::LoopDestroyed)
+                || matches!(event, Event::WindowEvent { window_id: id, event: WindowEvent::CloseRequested, .. } if *id == window_id)
+            {
+                if let Err(err) = ctrl.write().cancel_async_job() {
+                    eprintln!("Cancel at shutdown: {err}");
+                }
+                if let Err(err) = ctrl.write().service_mut().close_temp_session() {
+                    eprintln!("Temporary session cleanup failed: {err}");
+                }
             }
-            if let Err(err) = ctrl.write().service_mut().close_temp_session() {
-                eprintln!("Temporary session cleanup failed: {err}");
+        });
+    }
+    #[cfg(target_os = "ios")]
+    {
+        dioxus::mobile::use_wry_event_handler(move |event, _| {
+            use dioxus::mobile::tao::event::Event;
+            if matches!(event, Event::LoopDestroyed) {
+                if let Err(err) = ctrl.write().cancel_async_job() {
+                    eprintln!("Cancel at shutdown: {err}");
+                }
+                if let Err(err) = ctrl.write().service_mut().close_temp_session() {
+                    eprintln!("Temporary session cleanup failed: {err}");
+                }
             }
-        }
-    });
+        });
+    }
     let logo_uri = use_hook(topbar_logo_data_uri);
     let mut status_msg = use_signal(String::new);
     let mut live_tick = use_signal(|| 0u64);

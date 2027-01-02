@@ -19,7 +19,7 @@ use humfolio_audio::AuditionSource;
 
 pub fn render_record_step(
     mut ctrl: Signal<AppController>,
-    status_msg: Signal<String>,
+    mut status_msg: Signal<String>,
     ui: &UiSnapshot,
 ) -> Element {
     let locale = ui.cat.locale;
@@ -169,8 +169,14 @@ pub fn render_record_step(
                 div { class: "center alternatives",
                     button { class: "plain", title: "WAV · MP3 · M4A",
                         onclick: move |_| {
-                            if let Some(path) = rfd::FileDialog::new().add_filter("Audio", &["wav","mp3","m4a"]).pick_file() {
+                            if let Some(path) = crate::platform_io::pick_audio_file() {
                                 report(status_msg,ctrl.write().start_import_async(&path),locale);
+                            } else if cfg!(target_os = "ios") {
+                                status_msg.set(if is_zh {
+                                    "请先将 WAV/MP3/M4A 放入「文件 → Humfolio」目录，或直接点击「开始录音」/「体验示例」".into()
+                                } else {
+                                    "Add a WAV/MP3/M4A to Files → Humfolio, or tap Start recording / Try a demo".into()
+                                });
                             }
                         },
                         {icon("upload")} if is_zh {"导入音频"} else {"Import audio"}

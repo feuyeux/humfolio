@@ -112,6 +112,8 @@ pub fn render_modals(
     let active_locale = ui.cat.locale;
     let mut tap_beats_ms = use_signal(Vec::<u64>::new);
     let mut tap_beat_err = use_signal(|| Option::<String>::None);
+    #[cfg(target_os = "ios")]
+    let mut confirm_delete_id = use_signal(|| Option::<String>::None);
 
     rsx! {
         // Non-blocking background JobDialog (skip transient PreRenderCache refreshes so mixer stays live)
@@ -329,12 +331,16 @@ pub fn render_modals(
                         {
                             let pid_open = p.project_id.clone();
                             let pid_del = p.project_id.clone();
+                            #[cfg(not(target_os = "ios"))]
                             let question = if zh {
                                 format!("永久删除「{}」？此操作无法撤销。", p.title)
                             } else {
                                 format!("Permanently delete “{}”? This cannot be undone.", p.title)
                             };
+                            #[cfg(not(target_os = "ios"))]
                             let scope = ui.cat.delete_confirm_note;
+                            #[cfg(target_os = "ios")]
+                            let armed_delete = confirm_delete_id.read().as_deref() == Some(pid_del.as_str());
                             rsx! {
                                 div { class: "row-between lib-row",
                                     span { "{p.title}" }
@@ -350,23 +356,58 @@ pub fn render_modals(
                                         button {
                                             class: "danger",
                                             onclick: move |_| {
-                                                let decision = rfd::MessageDialog::new()
-                                                    .set_title(if zh { "确认删除作品" } else { "Confirm deletion" })
-                                                    .set_description(format!("{question}\n\n{scope}"))
-                                                    .set_level(rfd::MessageLevel::Warning)
-                                                    .set_buttons(rfd::MessageButtons::YesNo)
-                                                    .show();
-                                                let outcome = ctrl.write().delete_saved_project(&pid_del, decision);
-                                                crate::views::report(status_msg, outcome, active_locale);
+                                                #[cfg(not(target_os = "ios"))]
+                                                {
+                                                    let decision = rfd::MessageDialog::new()
+                                                        .set_title(if zh { "确认删除作品" } else { "Confirm deletion" })
+                                                        .set_description(format!("{question}\n\n{scope}"))
+                                                        .set_level(rfd::MessageLevel::Warning)
+                                                        .set_buttons(rfd::MessageButtons::YesNo)
+                                                        .show();
+                                                    let outcome = ctrl.write().delete_saved_project(&pid_del, decision);
+                                                    crate::views::report(status_msg, outcome, active_locale);
+                                                }
+                                                #[cfg(target_os = "ios")]
+                                                {
+                                                    if armed_delete {
+                                                        confirm_delete_id.set(None);
+                                                        let outcome = ctrl.write().delete_saved_project_confirmed(&pid_del);
+                                                        crate::views::report(status_msg, outcome, active_locale);
+                                                    } else {
+                                                        confirm_delete_id.set(Some(pid_del.clone()));
+                                                    }
+                                                }
                                             },
-                                            if zh {"删除"} else {"Delete"}
+                                            {
+                                                #[cfg(target_os = "ios")]
+                                                {
+                                                    if armed_delete {
+                                                        if zh { "确认删除？" } else { "Confirm?" }
+                                                    } else if zh {
+                                                        "删除"
+                                                    } else {
+                                                        "Delete"
+                                                    }
+                                                }
+                                                #[cfg(not(target_os = "ios"))]
+                                                {
+                                                    if zh { "删除" } else { "Delete" }
+                                                }
+                                            }
                                         }
                                     }
                                 }
                             }
                         }
                     }
-                    button { onclick: move |_| show_library.set(false), if zh {"关闭"} else {"Close"} }
+                    button {
+                        onclick: move |_| {
+                            #[cfg(target_os = "ios")]
+                            confirm_delete_id.set(None);
+                            show_library.set(false);
+                        },
+                        if zh {"关闭"} else {"Close"}
+                    }
                 }
             }
         }
@@ -402,11 +443,7 @@ pub fn export_with_dialog(
     ext: &str,
 ) {
     ctrl.write().stop_audio();
-    if let Some(raw_path) = rfd::FileDialog::new()
-        .set_file_name(default_name)
-        .add_filter(ext, &[ext])
-        .save_file()
-    {
+    if let Some(raw_path) = crate::platform_io::resolve_export_path(default_name, ext) {
         let safe_path = AppController::collision_safe_path(&raw_path.with_extension(ext));
         let mut c = ctrl.write();
         match c.start_export_async(fmt, &safe_path, None) {

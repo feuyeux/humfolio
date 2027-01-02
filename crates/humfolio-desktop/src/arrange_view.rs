@@ -441,11 +441,14 @@ pub fn render_arrange_step(
                             span { class: "muted", "{sf2_text}" }
                             button {
                                 onclick: move |_| {
-                                    if let Some(path) = rfd::FileDialog::new()
-                                        .add_filter("SoundFont", &["sf2"])
-                                        .pick_file()
-                                    {
+                                    if let Some(path) = crate::platform_io::pick_sf2_file() {
                                         report(status_msg,ctrl.write().start_soundfont_async(&path),locale);
+                                    } else if cfg!(target_os = "ios") {
+                                        status_msg.set(if is_zh {
+                                            "请先将 .sf2 音色库放入「文件 → Humfolio」目录，或继续使用内置音色".into()
+                                        } else {
+                                            "Place a .sf2 SoundFont in Files → Humfolio, or keep using the built-in synth".into()
+                                        });
                                     }
                                 },
                                 if is_zh { "加载 .sf2…" } else { "Load .sf2…" }

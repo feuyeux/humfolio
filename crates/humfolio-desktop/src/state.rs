@@ -185,10 +185,13 @@ impl AppController {
             recorder: None,
             playback_origin_sec: 0.0,
 
+            #[cfg(not(target_os = "ios"))]
             subprocess_worker: SubprocessWorkerClient::discover_sibling().or_else(|| {
                 let exe = std::env::current_exe().ok()?;
                 (exe.file_stem()? == "humfolio-desktop").then(|| SubprocessWorkerClient::new(exe))
             }),
+            #[cfg(target_os = "ios")]
+            subprocess_worker: None,
             jobs: Default::default(),
             stems: Default::default(),
             playback_position: Default::default(),
@@ -506,6 +509,7 @@ impl AppController {
     }
 
     /// Dismissing the native confirmation dialog must leave the project and playback intact.
+    #[cfg(not(target_os = "ios"))]
     pub fn delete_saved_project(
         &mut self,
         project_id: &str,
@@ -514,6 +518,11 @@ impl AppController {
         if decision != rfd::MessageDialogResult::Yes {
             return Ok(());
         }
+        self.delete_saved_project_confirmed(project_id)
+    }
+
+    /// Permanently delete a saved project after explicit user confirmation.
+    pub fn delete_saved_project_confirmed(&mut self, project_id: &str) -> Result<()> {
         if self.active_project_id.as_deref() == Some(project_id) {
             self.cancel_async_job()?;
         }
